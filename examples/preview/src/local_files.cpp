@@ -327,6 +327,8 @@ kit::AgentResult<kit::PreparedChange> Prepare(FileTool tool, const kit::ToolPrep
   }
   if (tool.operation == Operation::Find && args.value("query", std::string{}).empty())
     return Fail<kit::PreparedChange>(kit::ErrorCode::InvalidArgument, "Provide a search query");
+  if (!Writes(tool.operation))
+    change.conflict_keys = std::vector<kit::ToolResourceClaim>{{source.resource, kit::ResourceAccessMode::Read}};
   for (const auto& grant : context.readable) {
     if (tool.operation == Operation::Copy && grant.resource == source.resource) continue;
     change.targets.push_back({grant.resource, grant.current});
@@ -691,8 +693,10 @@ kit::ToolResourceResolver LocalFileResources(std::shared_ptr<CodeWorkspaces> wor
 kit::AgentResult<void> RegisterLocalFileTools(const std::shared_ptr<kit::AgentRuntime>& runtime,
     std::shared_ptr<LocalFileAccess> access, File pages) {
   for (const auto& tool : tools) {
+    const bool writes = Writes(tool.operation);
     auto result = runtime->RegisterTool({.id = {tool.name}, .version = 1, .description = tool.description,
-        .input_schema = InputSchema(tool.operation), .effect = Writes(tool.operation) ? kit::ToolEffect::WriteResource : kit::ToolEffect::Read,
+        .input_schema = InputSchema(tool.operation), .effect = writes ? kit::ToolEffect::WriteResource : kit::ToolEffect::Read,
+        .concurrency = writes ? kit::ToolConcurrency::Serial : kit::ToolConcurrency::ReadOnly,
         .prepare = [tool, access](kit::ToolPrepareContext context, kit::ToolRequest request) -> kit::Async<kit::PreparedChange> {
           co_return Prepare(tool, context, EncodeJson(request.arguments), *access->Current());
         },

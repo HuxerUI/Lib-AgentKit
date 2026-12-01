@@ -39,9 +39,11 @@
 #include <filesystem>
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdlib>
 #include <initializer_list>
 #include <iostream>
+#include <mutex>
 #include <set>
 #include <span>
 #include <thread>
@@ -58,6 +60,7 @@ huxerui::WindowHandle OpenPreviewArtifactReview(const huxerui::ApplicationHandle
     agentkit_preview::PresentationReviewPages initial_pages,
     std::optional<huxerui::State<huxerui::agentkit::AgentChatDraftSources>> draft_sources = {});
 huxerui::ApplicationHook MakePreviewInstaller(std::optional<huxerui::File> database, bool read_model_configuration);
+huxerui::agentkit::ModelRegistration LoadPreviewModelForTest(const huxerui::File& file);
 huxerui::ApplicationHook MakeModelEditingTestInstaller(huxerui::File database, std::function<huxerui::Task<void>(
     huxerui::agentkit::AgentResult<std::shared_ptr<huxerui::agentkit::AgentRuntime>>, agentkit_preview::EditModelProfile)> drive);
 using ConfiguredPreviewDriver = std::function<huxerui::Task<void>(
@@ -85,6 +88,29 @@ struct ConcurrentCodeEdit {
 };
 std::atomic<std::shared_ptr<const ConcurrentCodeEdit>> concurrent_code_edit;
 
+using ReadClock = std::chrono::steady_clock;
+
+struct CodeReadTrace {
+  struct Interval {
+    huxerui::agentkit::ToolCallId call;
+    ReadClock::time_point started;
+    std::optional<ReadClock::time_point> finished;
+  };
+
+  std::vector<Interval> Snapshot() {
+    const std::lock_guard lock(mutex);
+    return intervals;
+  }
+
+  std::mutex mutex;
+  std::condition_variable changed;
+  std::vector<Interval> intervals;
+  bool wait_for_overlap = false;
+  bool hold_after_first = false;
+};
+
+std::atomic<std::shared_ptr<CodeReadTrace>> code_read_trace;
+
 } // namespace
 
 namespace agentkit_preview {
@@ -94,6 +120,26 @@ void AfterCodeReplacementForTest(const huxerui::agentkit::ToolCallId& call, std:
   if (index == 0 && edit && edit->call == call && concurrent_code_edit.compare_exchange_strong(edit, {}) &&
       !edit->file.WriteString(edit->text)) {
     throw std::runtime_error("Could not simulate a concurrent edit in the patch fixture");
+  }
+}
+
+void TraceCodeReadForTest(const huxerui::agentkit::ToolCallId& call, bool starting, std::stop_token stop) {
+  const auto trace = code_read_trace.load();
+  if (!trace) return;
+  std::unique_lock lock(trace->mutex);
+  if (!starting) {
+    const auto found = std::ranges::find(trace->intervals, call, &CodeReadTrace::Interval::call);
+    if (found != trace->intervals.end()) found->finished = ReadClock::now();
+    return;
+  }
+  const bool first = trace->intervals.empty();
+  trace->intervals.push_back({call, ReadClock::now(), {}});
+  trace->changed.notify_all();
+  if (first && trace->wait_for_overlap) {
+    trace->changed.wait_for(lock, std::chrono::seconds(3), [&] { return trace->intervals.size() > 1; });
+  }
+  if (!first && trace->hold_after_first) {
+    while (!stop.stop_requested()) trace->changed.wait_for(lock, std::chrono::milliseconds(10));
   }
 }
 
@@ -7450,7 +7496,7 @@ public:
   explicit WorkspaceToolModel(std::shared_ptr<std::atomic<int>> released = {}) : released_(std::move(released)) {}
 
   kit::ModelCapabilities Capabilities() const override {
-    return {.text_stream = true, .tool_calls = true, .structured_output = true};
+    return {.text_stream = true, .tool_calls = true, .structured_output = true, .multi_tool_calls = true};
   }
 
   kit::Async<std::unique_ptr<kit::ModelTurnStream>> StartTurnAsync(kit::ModelTurnRequest request) override {
@@ -7486,7 +7532,8 @@ public:
         const auto* result = std::get_if<kit::ModelToolResult>(&item);
         if (!result) continue;
         if (result->error) co_return Result::Failure(*result->error);
-        if (index < expected.size() && (!result->value || EncodeJson(*result->value) != expected[index]))
+        if (index < expected.size() && (result->provider_call_id != "workspace-" + std::to_string(index) ||
+            !result->value || EncodeJson(*result->value) != expected[index]))
           co_return Result::Failure({.code = kit::ErrorCode::InvalidState, .message = "Unexpected workspace tool result"});
         ++index;
       }
@@ -7497,10 +7544,13 @@ public:
       });
       if (index < (layout ? 3 : names.size())) {
         if (layout && index == 2) events.emplace_back(kit::ModelTextDelta{"I found the configuration file."});
-        const auto call = "workspace-" + std::to_string(index);
-        events.emplace_back(kit::ModelToolStarted{call, names[index]});
-        events.emplace_back(kit::ModelToolArguments{call, arguments[index].dump()});
-        events.emplace_back(kit::ModelToolFinished{call});
+        const auto end = index == 0 ? (layout ? 2 : 3) : index + 1;
+        for (auto i = index; i < end; ++i) {
+          const auto call = "workspace-" + std::to_string(i);
+          events.emplace_back(kit::ModelToolStarted{call, names[i]});
+          events.emplace_back(kit::ModelToolArguments{call, arguments[i].dump()});
+          events.emplace_back(kit::ModelToolFinished{call});
+        }
         finish = kit::ModelFinishReason::ToolCalls;
       } else if (layout) {
         events.emplace_back(kit::ModelTextDelta{"## Workspace overview\n\nThe workspace contains a mode setting."});
@@ -7949,6 +7999,191 @@ void VerifyCodeGoalWorkflow(const File& root, bool live, std::string_view mode, 
   }
 }
 
+class ObservedParallelReadModel final : public kit::ModelProvider {
+public:
+  explicit ObservedParallelReadModel(std::shared_ptr<kit::ModelProvider> provider) : provider_(std::move(provider)) {}
+
+  kit::ModelCapabilities Capabilities() const override { return provider_->Capabilities(); }
+
+  kit::Async<std::unique_ptr<kit::ModelTurnStream>> StartTurnAsync(kit::ModelTurnRequest request) override {
+    std::vector<std::string> calls;
+    std::vector<std::string> results;
+    std::vector<kit::ToolCallId> delivered;
+    for (const auto& item : request.items) {
+      if (const auto* call = std::get_if<kit::ModelToolCall>(&item)) calls.push_back(call->provider_call_id);
+      if (const auto* result = std::get_if<kit::ModelToolResult>(&item)) {
+        results.push_back(result->provider_call_id);
+        if (result->call) delivered.push_back(*result->call);
+      }
+    }
+    if (!results.empty()) {
+      if (calls != results) co_return kit::AgentResult<std::unique_ptr<kit::ModelTurnStream>>::Failure({
+          .code = kit::ErrorCode::InvalidState, .message = "The model received tool results out of order"});
+      last_results = std::move(delivered);
+      if (first_results.empty()) first_results = last_results;
+    }
+    co_return co_await provider_->StartTurnAsync(std::move(request));
+  }
+
+  std::vector<kit::ToolCallId> first_results;
+  std::vector<kit::ToolCallId> last_results;
+
+private:
+  std::shared_ptr<kit::ModelProvider> provider_;
+};
+
+void VerifyLiveParallelReads(const File& root, const File& profile) {
+  using namespace agentkit_preview;
+  const auto workspace = root.Child("workspace");
+  const auto target = workspace.Child("summary.txt");
+  if (workspace.Exists() || !workspace.Child("scan").CreateDirectories())
+    throw std::runtime_error("Use a fresh parallel workspace acceptance directory");
+  WriteFixture(target, "state=pending\n");
+  const auto data = std::string(110 * 1024, 'a') + '\n';
+  for (int i = 0; i != 140; ++i) WriteFixture(workspace.Child("scan").Child("sample-" + std::to_string(i) + ".txt"), data);
+  WriteFixture(workspace.Child("scan").Child("target.txt"),
+      "PARALLEL_SCAN_ALPHA\nPARALLEL_SCAN_BETA\nPARALLEL_SCAN_GAMMA\n");
+
+  const auto reads = std::make_shared<CodeReadTrace>();
+  const auto cancelled_reads = std::make_shared<CodeReadTrace>();
+  cancelled_reads->hold_after_first = true;
+  code_read_trace = reads;
+  kit::SessionId chat;
+  kit::RunId original_run;
+  kit::InteractionId original_approval;
+  std::vector<kit::ToolCallId> completed_reads;
+  nlohmann::json evidence{{"reads", nlohmann::json::array()}};
+
+  for (const bool reopen : {false, true}) {
+    std::shared_ptr<ObservedParallelReadModel> observed;
+    std::exception_ptr failure;
+    bool passed = false;
+    const auto drive = [&, reopen](auto started, auto workspace_id, auto project) -> Task<void> {
+      const auto app = UseApplication();
+      std::shared_ptr<kit::AgentRuntime> runtime;
+      try {
+        runtime = LiveTake(std::move(started));
+        if (!workspace_id) throw std::runtime_error("The parallel acceptance workspace did not open");
+        constexpr auto prompt =
+            "This is an isolated tool integration test. The three searches are independent. Issue three native "
+            "search_files calls together in one tool response, all in directory 'scan', one call per literal query: "
+            "PARALLEL_SCAN_ALPHA, PARALLEL_SCAN_BETA, PARALLEL_SCAN_GAMMA. "
+            "Do not wait for one result before sending another. Use only search_files in this batch. "
+            "After receiving their results, use apply_patch to change summary.txt from 'state=pending\\n' to "
+            "'state=verified\\n'. After that tool succeeds give a short conclusion and use no further tools.";
+        auto session = reopen ? LiveTake(co_await runtime->Sessions().OpenAsync(chat)) :
+            co_await LiveConversation(runtime, project, *workspace_id, CodeAgent, "Parallel reads and verified patch", prompt);
+        const auto watching = co_await LiveObserve(session);
+        const auto approval = co_await LiveInteraction(session, "Review workspace changes", {}, 120s);
+        CheckText(target, "state=pending\n");
+        const auto snapshot = session->Snapshot();
+        if (reopen) {
+          if (approval.id != original_approval || approval.run != original_run || reads->Snapshot().size() != completed_reads.size())
+            throw std::runtime_error("Restart changed the approval or replayed a completed read");
+          co_await LiveApprove(session, approval);
+          co_await LiveRunCompleted(session, 90s);
+          CheckText(target, "state=verified\n");
+          if (reads->Snapshot().size() != completed_reads.size())
+            throw std::runtime_error("Finishing the resumed run replayed a completed read");
+          evidence["restored_run"] = original_run.value;
+          evidence["restored_approval"] = original_approval.value;
+
+          code_read_trace = cancelled_reads;
+          auto cancelled = co_await LiveConversation(runtime, project, *workspace_id, CodeAgent, "Cancel parallel reads",
+              "This is a read-only scheduling test. Issue exactly five independent search_files calls together in one "
+              "tool response, all in the 'scan' directory, one call per literal query: PARALLEL_SCAN_ALPHA, "
+              "PARALLEL_SCAN_BETA, PARALLEL_SCAN_GAMMA, PARALLEL_SCAN_DELTA, and PARALLEL_SCAN_EPSILON. "
+              "Use only search_files. Send all five calls before waiting for any result.");
+          const auto observing = co_await LiveObserve(cancelled);
+          const auto timeout = ReadClock::now() + 90s;
+          for (;;) {
+            const auto state = cancelled->Snapshot();
+            const auto started_reads = cancelled_reads->Snapshot();
+            const auto successes = std::ranges::count(state->tools, kit::ToolCallState::Succeeded, &kit::ToolCallSnapshot::state);
+            if (state->summary.active_run && state->tools.size() == 5 && started_reads.size() == 4 && successes == 1) {
+              LiveTake(co_await cancelled->CancelAsync(kit::NewCommandId(), *state->summary.active_run));
+              break;
+            }
+            if (ReadClock::now() >= timeout || (!state->summary.active_run && !state->runs.empty()))
+              throw std::runtime_error("The live model did not reach a cancellable five-read batch");
+            co_await Delay(10ms);
+          }
+          const auto stopping = ReadClock::now() + 10s;
+          while (cancelled->Snapshot()->summary.active_run && ReadClock::now() < stopping) co_await Delay(10ms);
+          const auto ended = cancelled->Snapshot();
+          if (ended->summary.active_run || ended->runs.back().state != kit::RunState::Cancelled ||
+              cancelled_reads->Snapshot().size() != 4 ||
+              std::ranges::count(ended->tools, kit::ToolCallState::Succeeded, &kit::ToolCallSnapshot::state) != 1 ||
+              std::ranges::count(ended->tools, kit::ToolCallState::Cancelled, &kit::ToolCallSnapshot::state) != 4) {
+            throw std::runtime_error("Cancellation reran a completed read, dispatched a pending read, or lost a cancelled call");
+          }
+          evidence["cancelled_run"] = ended->runs.back().id.value;
+          evidence["cancelled_reads"] = {{"completed", 1}, {"started", 4}, {"total", 5}};
+        } else {
+          chat = snapshot->summary.id;
+          original_run = approval.run.value();
+          original_approval = approval.id;
+          if (snapshot->tools.size() < 4 || snapshot->tools.back().tool.id != ApplyWorkspacePatch)
+            throw std::runtime_error("The live model did not issue the three requested searches and reach patch approval");
+          for (std::size_t i = 0; i + 1 < snapshot->tools.size(); ++i) {
+            const auto& tool = snapshot->tools[i];
+            const bool read = tool.tool.id == SearchWorkspaceFiles || tool.tool.id == ListWorkspaceFiles ||
+                tool.tool.id == ReadWorkspaceFiles;
+            if (!read || (i < 3 && tool.tool.id != SearchWorkspaceFiles) || tool.state != kit::ToolCallState::Succeeded)
+              throw std::runtime_error("The live model's read batch did not match the requested tools");
+            completed_reads.push_back(tool.id);
+          }
+          if (observed->last_results != completed_reads ||
+              !std::ranges::equal(observed->first_results, completed_reads | std::views::take(3))) {
+            throw std::runtime_error("The initial searches were not sent back to the model as one ordered batch");
+          }
+          const auto times = reads->Snapshot();
+          const bool overlapped = std::ranges::any_of(times, [&](const auto& earlier) {
+            return earlier.finished && std::ranges::any_of(times, [&](const auto& later) {
+              return &earlier != &later && earlier.started <= later.started && later.started < *earlier.finished;
+            });
+          });
+          if (times.size() != completed_reads.size() || !overlapped)
+            throw std::runtime_error("The real file operations did not overlap on their worker threads");
+          for (const auto& interval : times) {
+            const auto tool = std::ranges::find(snapshot->tools, interval.call, &kit::ToolCallSnapshot::id);
+            const auto elapsed = [&](auto time) {
+              return std::chrono::duration_cast<std::chrono::microseconds>(time - times.front().started).count();
+            };
+            evidence["reads"].push_back({{"tool", tool->tool.id.value}, {"call", interval.call.value},
+                {"started_us", elapsed(interval.started)}, {"finished_us", elapsed(interval.finished.value())}});
+          }
+          evidence["model_result_order"] = nlohmann::json::array();
+          for (const auto& call : completed_reads) evidence["model_result_order"].push_back(call.value);
+          std::cout << "The live model received all three results in order and the worker intervals overlapped." << std::endl;
+        }
+        passed = true;
+      } catch (...) { failure = std::current_exception(); }
+      if (runtime) static_cast<void>(co_await runtime->CloseAsync());
+      app.Quit();
+    };
+    const Application application{[]() -> View { return Spacer(); },
+        {.window = {.title = "GanWork Parallel Read Acceptance", .activatable = false}, .quit_on_last_window_closed = false,
+         .application_hooks = {[&](ApplicationContext& context) {
+           auto model = LoadPreviewModelForTest(profile);
+           evidence["model"] = model.endpoint.model;
+           observed = std::make_shared<ObservedParallelReadModel>(model.provider);
+           model.provider = observed;
+           MakeCodeTestInstaller(root.Child("sessions.sqlite3"), workspace, std::move(model), File(AGENTKIT_PREVIEW_CTEST),
+               {}, drive)(context);
+         }}}};
+    static_cast<void>(RunApplication());
+    if (failure) {
+      code_read_trace = nullptr;
+      std::rethrow_exception(failure);
+    }
+    if (!passed) throw std::runtime_error("The native parallel read acceptance did not finish");
+  }
+  code_read_trace = nullptr;
+  WriteFixture(root.Child("parallel-read-report.json"), evidence.dump(2));
+  std::cout << "Live workspace reads overlapped, model results remained ordered, and restart and cancellation did not replay calls\n";
+}
+
 void VerifyWorkspaceTools(const File& root) {
   const auto workspace = root.Child("workspace");
   const auto config = workspace.Child("src").Child("config.txt");
@@ -7973,7 +8208,14 @@ void VerifyWorkspaceTools(const File& root) {
     Wait(ui, [&] { return ShowsText(ui, "Workspace changes verified."); }, "The assistant did not complete its workspace changes", 15s);
     CheckText(config, "mode=enabled\n");
   };
+  const auto trace = std::make_shared<CodeReadTrace>();
+  trace->wait_for_overlap = true;
+  code_read_trace = trace;
   exercise("Find config.txt and change mode from disabled to enabled.");
+  code_read_trace = nullptr;
+  const auto reads = trace->Snapshot();
+  if (reads.size() != 3 || !reads.front().finished || reads[1].started >= *reads.front().finished)
+    throw std::runtime_error("GanWork did not execute workspace reads from the same model turn in parallel");
   for (const auto* assistant : {"Code", "PPT", "Design"}) {
     if (!config.WriteString("mode=disabled\n")) throw std::runtime_error("Could not reset the workspace");
     StartProjectDraft(ui, workspace);
@@ -11014,6 +11256,13 @@ int main(int argc, char** argv) {
       else VerifyWorkspaceTools(File(path.u8string()));
       return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << "\nFixture: " << path.string() << '\n'; return 1; }
+  }
+  if (argc == 4 && std::string_view(argv[1]) == "--workspace-parallel-live") {
+    try {
+      VerifyLiveParallelReads(File(std::filesystem::absolute(std::filesystem::u8path(argv[2])).u8string()),
+          File(std::filesystem::absolute(std::filesystem::u8path(argv[3])).u8string()));
+      return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
   }
   if (argc == 3 && std::string_view(argv[1]) == "--workspace-read") {
     const auto path = std::filesystem::absolute(std::filesystem::u8path(argv[2]));

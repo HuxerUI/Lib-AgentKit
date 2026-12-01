@@ -13,10 +13,12 @@
 #include <algorithm>
 #include <array>
 #include <set>
+#include <span>
 
 namespace agentkit_preview {
 #if defined(AGENTKIT_PREVIEW_TEST)
 void AfterCodeReplacementForTest(const huxerui::agentkit::ToolCallId& call, std::size_t index);
+void TraceCodeReadForTest(const huxerui::agentkit::ToolCallId& call, bool starting, std::stop_token stop);
 #endif
 
 namespace {
@@ -211,10 +213,39 @@ std::string ChangePreview(const Change& change) {
 
 using Grants = kit::AgentResult<std::vector<kit::ResourceAccess>>;
 
+std::vector<kit::ToolResourceClaim> ReadClaims(std::span<const kit::ResourceAccess> grants) {
+  std::vector<kit::ToolResourceClaim> claims;
+  for (const auto& grant : grants) {
+    if (std::ranges::find(claims, grant.resource, &kit::ToolResourceClaim::key) == claims.end())
+      claims.push_back({grant.resource, kit::ResourceAccessMode::Read});
+  }
+  return claims;
+}
+
+template<class Read, class... Args>
+auto RunCodeRead(const kit::ToolContext& context, Read read, Args&&... args) {
+  const auto stop = context.StopToken();
+#if defined(AGENTKIT_PREVIEW_TEST)
+  return RunWorker([read, call = context.CallId(), stop](auto&&... values) {
+    TraceCodeReadForTest(call, true, stop);
+    struct Trace {
+      const kit::ToolCallId& call;
+      std::stop_token stop;
+
+      ~Trace() { TraceCodeReadForTest(call, false, stop); }
+    } trace{call, stop};
+    return read(std::forward<decltype(values)>(values)..., stop);
+  }, std::forward<Args>(args)...);
+#else
+  return RunWorker(read, std::forward<Args>(args)..., stop);
+#endif
+}
+
 kit::AgentResult<kit::ToolExecutionResult> InspectWorkspace(File directory, JsonValue arguments,
     bool search, std::stop_token stop) {
   namespace fs = std::filesystem;
   using Result = kit::AgentResult<kit::ToolExecutionResult>;
+  if (stop.stop_requested()) return Result::Success({.outcome = kit::ToolOutcome::Cancelled});
   const CodeWorkspace scope{.root = fs::u8path(directory.Path())};
   const auto& parent = Field(arguments, "directory");
   const auto query = search ? Field(arguments, "query") : std::string{};
@@ -231,7 +262,7 @@ kit::AgentResult<kit::ToolExecutionResult> InspectWorkspace(File directory, Json
   std::size_t seen = 0;
   std::size_t bytes = 0;
   while (entry != end && seen < max_entries && items.size() < max_matches && bytes < max_search_bytes) {
-    if (stop.stop_requested()) return Fail<kit::ToolExecutionResult>(kit::ErrorCode::AlreadyClosed, "Workspace inspection cancelled");
+    if (stop.stop_requested()) return Result::Success({.outcome = kit::ToolOutcome::Cancelled});
     ++seen;
     const auto relative_path = entry->path().lexically_relative(scope.root).generic_u8string();
     const std::string relative(relative_path.begin(), relative_path.end());
@@ -278,6 +309,7 @@ kit::AgentResult<kit::ToolExecutionResult> InspectWorkspace(File directory, Json
   }
   std::vector<kit::ContentBlock> blocks;
   if (!listing.empty()) blocks.push_back({{kit::NewCommandId().value}, kit::TextBlock{std::move(listing), false}});
+  if (stop.stop_requested()) return Result::Success({.outcome = kit::ToolOutcome::Cancelled});
   return Result::Success({.outcome = kit::ToolOutcome::Succeeded, .model_value =
       JsonValue{JsonValue::Object{{"entries", JsonValue{std::move(items)}}, {"truncated", JsonValue{truncated}}}},
       .blocks = std::move(blocks)});
@@ -294,16 +326,18 @@ kit::AgentResult<void> RegisterWorkspaceInspection(const std::shared_ptr<kit::Ag
       .description = search ? "Search for a literal string in workspace text files under the directory; return paths and line numbers."
                             : "List files and subdirectories directly inside a workspace directory.",
       .input_schema = {ObjectSchema(std::move(fields))}, .effect = kit::ToolEffect::Read,
-      .prepare = [title](kit::ToolPrepareContext, kit::ToolRequest request) -> kit::Async<kit::PreparedChange> {
+      .concurrency = kit::ToolConcurrency::ReadOnly,
+      .prepare = [title](kit::ToolPrepareContext context, kit::ToolRequest request) -> kit::Async<kit::PreparedChange> {
         co_return kit::AgentResult<kit::PreparedChange>::Success({
-            .preview = {.title = title}, .execution_data = std::move(request.arguments)});
+            .preview = {.title = title}, .conflict_keys = ReadClaims(context.readable),
+            .execution_data = std::move(request.arguments)});
       },
       .execute = [search](kit::ToolContext context, kit::PreparedToolCall call) -> kit::Async<kit::ToolExecutionResult> {
         const auto grants = context.Resources();
         if (grants.size() != 1) co_return Fail<kit::ToolExecutionResult>(
             kit::ErrorCode::PermissionDenied, "No workspace directory is authorized");
-        co_return co_await RunWorker(InspectWorkspace, File(grants.front().resource.value),
-            std::move(call.change.execution_data), search, context.StopToken());
+        co_return co_await RunCodeRead(context, InspectWorkspace, File(grants.front().resource.value),
+            std::move(call.change.execution_data), search);
       }});
 }
 
@@ -435,13 +469,15 @@ Grants ResolveResources(CodeWorkspace workspace, kit::ToolInvocation invocation)
 }
 
 kit::AgentResult<kit::ToolExecutionResult> ReadFiles(std::vector<kit::ResourceAccess> grants, JsonValue arguments,
-    std::shared_ptr<CodeEditorDrafts> drafts) {
+    std::shared_ptr<CodeEditorDrafts> drafts, std::stop_token stop) {
+  using Result = kit::AgentResult<kit::ToolExecutionResult>;
   const auto& paths = Array(arguments);
   JsonValue::Array files;
   if (grants.size() != paths.size()) {
     return Fail<kit::ToolExecutionResult>(kit::ErrorCode::PermissionDenied, "Workspace access is incomplete");
   }
   for (std::size_t i = 0; i < grants.size(); ++i) {
+    if (stop.stop_requested()) return Result::Success({.outcome = kit::ToolOutcome::Cancelled});
     const auto& grant = grants[i];
     auto bytes = ReadWorkspaceText(File(grant.resource.value));
     if (!bytes.Succeeded()) return kit::AgentResult<kit::ToolExecutionResult>::Failure(bytes.Error());
@@ -458,7 +494,8 @@ kit::AgentResult<kit::ToolExecutionResult> ReadFiles(std::vector<kit::ResourceAc
         {"version", JsonValue{draft->version}}, {"disk", JsonValue{draft->disk_text}}}});
     files.push_back(JsonValue{std::move(file)});
   }
-  return kit::AgentResult<kit::ToolExecutionResult>::Success({
+  if (stop.stop_requested()) return Result::Success({.outcome = kit::ToolOutcome::Cancelled});
+  return Result::Success({
       .outcome = kit::ToolOutcome::Succeeded,
       .model_value = JsonValue{JsonValue::Object{{"files", JsonValue{std::move(files)}}}}});
 }
@@ -1388,13 +1425,14 @@ kit::AgentResult<void> RegisterCodeTools(const std::shared_ptr<kit::AgentRuntime
   kit::ToolDefinition read_definition{
       .id = ReadCodeFiles, .version = 1, .description = "Read the selected text files in the conversation workspace",
       .input_schema = CodeFileListSchema(), .output_schema = kit::JsonSchema{ObjectSchema({{"files", ArraySchema(std::move(file_schema))}})},
-      .effect = kit::ToolEffect::Read,
-      .prepare = [](kit::ToolPrepareContext, kit::ToolRequest request) -> kit::Async<kit::PreparedChange> {
+      .effect = kit::ToolEffect::Read, .concurrency = kit::ToolConcurrency::ReadOnly,
+      .prepare = [](kit::ToolPrepareContext context, kit::ToolRequest request) -> kit::Async<kit::PreparedChange> {
         co_return kit::AgentResult<kit::PreparedChange>::Success({
-            .preview = {.title = "Read selected files"}, .execution_data = std::move(request.arguments)});
+            .preview = {.title = "Read selected files"}, .conflict_keys = ReadClaims(context.readable),
+            .execution_data = std::move(request.arguments)});
       },
       .execute = [drafts = workspaces->Editor()](kit::ToolContext context, kit::PreparedToolCall call) -> kit::Async<kit::ToolExecutionResult> {
-        auto result = co_await RunWorker(ReadFiles, context.Resources(), std::move(call.change.execution_data), drafts);
+        auto result = co_await RunCodeRead(context, ReadFiles, context.Resources(), std::move(call.change.execution_data), drafts);
         if (call.request.tool == ReadWorkspaceFiles && result.Succeeded() && result.Value().model_value) {
           std::string paths;
           for (const auto& file : Array(Object(*result.Value().model_value).at("files"))) {

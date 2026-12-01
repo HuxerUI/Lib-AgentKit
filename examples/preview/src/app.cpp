@@ -1288,6 +1288,7 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
         if (invocation.tool.id == agentkit_preview::ExportReportChart) co_return co_await charts(std::move(invocation));
         co_return co_await presentations(std::move(invocation));
       },
+      .max_parallel_tools_per_turn = 3,
       .workspace = [worktrees](kit::WorkspaceRequest request) { return worktrees->AllocateAsync(std::move(request)); },
       .project = [workspaces](kit::ProjectId project) -> kit::Async<kit::ProjectBinding> {
         using Result = kit::AgentResult<kit::ProjectBinding>;
@@ -3601,6 +3602,13 @@ ApplicationHook MakePreviewInstaller(std::optional<File> database, bool read_mod
 #if defined(AGENTKIT_PREVIEW_TEST)
 using ConfiguredPreviewDriver = std::function<Task<void>(
     kit::AgentResult<std::shared_ptr<kit::AgentRuntime>>, std::optional<kit::WorkspaceId>, kit::ProjectId)>;
+
+kit::ModelRegistration LoadPreviewModelForTest(const File& file) {
+  const auto record = file.ReadString();
+  if (!record.Succeeded()) throw std::runtime_error("Could not load the saved acceptance model");
+  const auto profile = ReadModelProfile(nlohmann::json::parse(record.Value()));
+  return MakeProfileModel(profile, ModelKeyEnvironment(profile.api_key), kit::ModelProviderRef{{"preview.parallel.acceptance"}, 1});
+}
 
 ApplicationHook MakeModelEditingTestInstaller(File database, std::function<Task<void>(
     kit::AgentResult<std::shared_ptr<kit::AgentRuntime>>, agentkit_preview::EditModelProfile)> drive) {
