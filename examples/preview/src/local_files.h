@@ -8,8 +8,10 @@
 
 namespace agentkit_preview {
 
+enum class PermissionMode { Ask, AutoReview, FullAccess };
+
 struct LocalFilePermissions {
-  bool full_access = false;
+  PermissionMode mode = PermissionMode::Ask;
   std::vector<std::string> directories;
   std::string revision = "default";
 
@@ -28,7 +30,7 @@ public:
 
   std::shared_ptr<huxerui::FilePicker> DirectoryPicker() const;
 
-  huxerui::agentkit::PolicyDecision Decide(const huxerui::agentkit::PolicyRequest& request) const;
+  bool NeedsApproval(const huxerui::agentkit::ToolInvocation& invocation, const LocalFilePermissions& permissions) const;
 
   huxerui::File TaskDirectory(const huxerui::agentkit::RunId& run) const;
 

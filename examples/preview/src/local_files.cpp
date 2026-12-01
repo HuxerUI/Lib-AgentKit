@@ -519,35 +519,28 @@ kit::AgentResult<std::string> LocalFileAccess::ResolveTaskDirectory(const kit::R
   return kit::AgentResult<std::string>::Success(TextPath(path.Value()));
 }
 
-kit::PolicyDecision LocalFileAccess::Decide(const kit::PolicyRequest& request) const {
-  using kit::AccessDecision;
-  if (request.actor.principal != PreviewUser) return {AccessDecision::Deny, "File access belongs to another user"};
-  if (request.capability != kit::Capability::ExecuteTool || !request.invocation) return {AccessDecision::Allow, {}};
-  if (request.tool && request.tool->id == choose_directory) return {AccessDecision::RequireConfirmation, {}};
-  if (request.tool && request.tool->id == task_directory) return {AccessDecision::Allow, {}};
-  const auto permissions = Current();
-  if (permissions->full_access) return {AccessDecision::Allow, {}};
-  const auto& invocation = *request.invocation;
+bool LocalFileAccess::NeedsApproval(const kit::ToolInvocation& invocation, const LocalFilePermissions& permissions) const {
+  if (invocation.tool.id == choose_directory || invocation.tool.id == task_directory) return false;
   const auto scratch = ResolvePath(TaskDirectory(invocation.run).Path());
   if (scratch.Succeeded() && !invocation.prepared_targets.empty() &&
       std::ranges::all_of(invocation.prepared_targets, [&](const auto& target) {
         return Within(scratch.Value(), fs::u8path(target.target.value));
       })) {
     const auto* tool = FindTool(invocation.tool.id);
-    if (!tool || tool->operation != Operation::Copy) return {AccessDecision::Allow, {}};
+    if (!tool || tool->operation != Operation::Copy) return false;
     const auto source = ResolvePath(EncodeJson(invocation.arguments).at("path").get<std::string>());
-    if (source.Succeeded() && Within(scratch.Value(), source.Value())) return {AccessDecision::Allow, {}};
+    if (source.Succeeded() && Within(scratch.Value(), source.Value())) return false;
   }
   if (invocation.effect == kit::ToolEffect::Read && !invocation.prepared_targets.empty()) {
     const auto covered = std::ranges::all_of(invocation.prepared_targets, [&](const auto& target) {
-      return std::ranges::any_of(permissions->directories, [&](const auto& directory) {
+      return std::ranges::any_of(permissions.directories, [&](const auto& directory) {
         const auto root = LocalDirectory(File(directory));
         return root.Succeeded() && Within(fs::u8path(root.Value()), fs::u8path(target.target.value));
       });
     });
-    if (covered) return {AccessDecision::Allow, {}};
+    if (covered) return false;
   }
-  return {AccessDecision::RequireConfirmation, {}};
+  return true;
 }
 
 bool IsLocalFileTool(const kit::ToolId& id) {

@@ -550,7 +550,7 @@ kit::ToolResourceResolver HostToolResources(std::shared_ptr<CodeWorkspaces> work
 kit::AgentResult<void> RegisterHostTools(const std::shared_ptr<kit::AgentRuntime>& runtime,
     std::shared_ptr<LocalFileAccess> access, WebSearchConfiguration search) {
   auto shell = runtime->RegisterTool({.id = RunPowerShell, .version = 1,
-      .description = "Run a Windows PowerShell command after explicit approval. Returns exit_code, stdout, stderr, and truncated. "
+      .description = "Run a Windows PowerShell command. Returns exit_code, stdout, stderr, and truncated. "
           "The default working directory is the linked project or this run's private task directory.",
       .input_schema = Schema({{"command", {{"type", "string"}}}, {"working_directory", {{"type", "string"}}},
           {"timeout_seconds", {{"type", "integer"}, {"minimum", 1}, {"maximum", 120}}}}, "command"),
@@ -564,7 +564,7 @@ kit::AgentResult<void> RegisterHostTools(const std::shared_ptr<kit::AgentRuntime
       }});
   if (!shell.Succeeded()) return shell;
   auto fetch = runtime->RegisterTool({.id = WebFetch, .version = 1,
-      .description = "Read an approved HTTP or HTTPS page as plain text. Returns the URL, text, and whether the result was truncated.",
+      .description = "Read an HTTP or HTTPS page as plain text. Returns the URL, text, and whether the result was truncated.",
       .input_schema = Schema({{"url", {{"type", "string"}}}}, "url"), .effect = kit::ToolEffect::Read,
       .prepare = [access](kit::ToolPrepareContext, kit::ToolRequest request) {
         return PrepareWeb(*access, nullptr, std::move(request));
@@ -575,7 +575,7 @@ kit::AgentResult<void> RegisterHostTools(const std::shared_ptr<kit::AgentRuntime
       }});
   if (!fetch.Succeeded()) return fetch;
   return runtime->RegisterTool({.id = WebSearch, .version = 1,
-      .description = "Search the web using the configured provider after approval. Returns titles, URLs and short snippets.",
+      .description = "Search the web using the configured provider. Returns titles, URLs and short snippets.",
       .input_schema = Schema({{"query", {{"type", "string"}}},
           {"max_results", {{"type", "integer"}, {"minimum", 1}, {"maximum", 10}}}}, "query"), .effect = kit::ToolEffect::Read,
       .prepare = [access, search](kit::ToolPrepareContext, kit::ToolRequest request) {

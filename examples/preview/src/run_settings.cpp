@@ -3,8 +3,11 @@
 #include "run_settings.h"
 
 #include "code_tools.h"
+#include "code_tests.h"
 #include "general_workflow.h"
 #include "host_tools.h"
+#include "local_files.h"
+#include "presentation_tools.h"
 #include "preview_json.h"
 #include "preview_theme.h"
 #include "report_chart.h"
@@ -100,6 +103,7 @@ const ModelBrand* FindModelBrand(const std::string& model) {
 StringVariant ProfileLabel(const std::optional<kit::ExecutionProfileRef>& profile) {
   if (!profile || *profile == AskProfile) return ::app::strings::ui_ask;
   if (*profile == ReviewProfile) return ::app::strings::ui_auto_review;
+  if (*profile == FullAccessProfile) return ::app::strings::ui_full_access_mode;
   if (profile->id.value.starts_with(full_access_prefix)) return ::app::strings::ui_approve_project_edits;
   return ::app::strings::ui_unavailable_permissions;
 }
@@ -174,7 +178,8 @@ kit::Async<kit::ToolReviewResult> ReviewWithModel(const kit::ModelRegistration& 
 }
 
 bool ReviewableTool(const kit::ToolInvocation& call) {
-  return call.tool.id == ExportReportChart || call.tool.id == RunPowerShell ||
+  return call.tool.id == ExportReportChart || call.tool.id == ExportPresentation || call.tool.id == RunPowerShell ||
+      call.tool.id == RunCodeTests || call.tool.id == RunWorkspaceTests || call.tool.id.value == "agentkit/revert" ||
       (call.effect == kit::ToolEffect::WriteResource && (IsLocalFileTool(call.tool.id) || IsCodePatchTool(call.tool.id))) ||
       (call.tool.catalog && call.tool.catalog->value.starts_with("ganwork.mcp/"));
 }
@@ -338,58 +343,25 @@ std::string RunSettings::Describe(const kit::RunStartBinding& binding, const Res
   return resources.GetString(ModelLabel(binding.model)) + separator + resources.GetString(ProfileLabel(binding.execution_profile));
 }
 
-bool RunSettings::HasFullAccess(const kit::ExecutionProfileRef& profile, const std::optional<kit::WorkspaceId>& workspace) const {
-  const auto grant = full_access_.find(profile.id);
-  return grant != full_access_.end() && profile.version == 1 && workspace == grant->second;
+kit::ExecutionProfileRef PermissionProfile(PermissionMode mode) {
+  if (mode == PermissionMode::FullAccess) return FullAccessProfile;
+  if (mode == PermissionMode::AutoReview) return ReviewProfile;
+  return AskProfile;
 }
 
-kit::ExecutionProfileRef RunSettings::GrantFullAccess(kit::WorkspaceId workspace) {
-  kit::ExecutionProfileId id{std::string(full_access_prefix) + kit::NewCommandId().value};
-  full_access_.emplace(id, std::move(workspace));
-  return {std::move(id), 1};
+StringResource PermissionLabel(PermissionMode mode) {
+  if (mode == PermissionMode::FullAccess) return ::app::strings::ui_full_access_mode;
+  if (mode == PermissionMode::AutoReview) return ::app::strings::ui_auto_review;
+  return ::app::strings::ui_ask;
 }
 
-kit::AgentResult<kit::PolicyDecision> RunSettings::Decide(const kit::PolicyRequest& request, bool needs_confirmation,
-                                                        bool workspace_available, bool full_local_access) const {
-  using Result = kit::AgentResult<kit::PolicyDecision>;
-  const auto profile = request.run_configuration ? request.run_configuration->execution_profile : std::nullopt;
-  auto decision = needs_confirmation ? kit::AccessDecision::RequireConfirmation : kit::AccessDecision::Allow;
-  if (request.capability == kit::Capability::UseRunConfiguration && request.agent && request.agent->id == CodeAgent &&
-      request.run_configuration && request.run_configuration->model == DemoModel) {
-    return Result::Failure({.code = kit::ErrorCode::Unsupported, .message = "Choose a configured model for the code assistant"});
-  }
-  if (full_local_access && request.actor.principal == PreviewUser && workspace_available &&
-      request.capability == kit::Capability::ExecuteTool && request.tool && IsCodePatchTool(request.tool->id))
-    decision = kit::AccessDecision::Allow;
-  if (!profile || *profile == AskProfile) return Result::Success({decision, {}});
-  if (request.actor.principal != PreviewUser) {
-    return Result::Failure({.code = kit::ErrorCode::PermissionDenied, .message = "Permissions belong to another user"});
-  }
-  if (*profile == ReviewProfile) return Result::Success({decision, {}});
-  if (!profile->id.value.starts_with(full_access_prefix)) {
-    return Result::Failure({.code = kit::ErrorCode::Conflict, .message = "Permission preset changed. Choose permissions again."});
-  }
-  if (!HasFullAccess(*profile, request.workspace) || !request.agent) {
-    if (full_local_access) return Result::Success({decision, {}});
-    return Result::Failure({.code = kit::ErrorCode::Conflict, .message = "Full Access is unavailable for this task. Choose permissions again."});
-  }
-  if (!workspace_available) {
-    return Result::Failure({.code = kit::ErrorCode::PermissionDenied, .message = "Full Access workspace is unavailable"});
-  }
-  if (needs_confirmation && IsCodePatchTool(request.tool->id) && std::ranges::none_of(request.sources, [](const auto& slice) {
-        const auto* resource = std::get_if<kit::ResourceRef>(&slice.source);
-        return resource && resource->version.starts_with(CodeEditorVersionPrefix);
-      })) decision = kit::AccessDecision::Allow;
-  return Result::Success({decision, {}});
-}
-
-kit::PolicyDecision RouteToolReview(const kit::PolicyRequest& request, kit::PolicyDecision decision) {
-  if (decision.decision == kit::AccessDecision::RequireConfirmation && request.capability == kit::Capability::ExecuteTool &&
-      request.actor.principal == PreviewUser && request.run_configuration &&
-      request.run_configuration->execution_profile == ReviewProfile && request.invocation && ReviewableTool(*request.invocation)) {
-    decision.decision = kit::AccessDecision::AllowReview;
-  }
-  return decision;
+kit::PolicyDecision RouteToolReview(const kit::PolicyRequest& request, PermissionMode mode, bool needs_approval, bool requires_human) {
+  using kit::AccessDecision;
+  if (requires_human) return {AccessDecision::RequireConfirmation, {}};
+  if (!needs_approval || mode == PermissionMode::FullAccess) return {AccessDecision::Allow, {}};
+  if (mode == PermissionMode::AutoReview && request.invocation && ReviewableTool(*request.invocation))
+    return {AccessDecision::AllowReview, {}};
+  return {AccessDecision::RequireConfirmation, {}};
 }
 
 kit::ToolReviewer MakeToolReviewer(File export_folder, std::optional<kit::AgentResult<kit::ModelRegistration>> model,
@@ -987,14 +959,11 @@ View RunOptionTrigger(std::string value, StringResource label, std::string key, 
 
 [[huxerui::composable]]
 View RunSettingsControls(std::shared_ptr<RunSettings> settings, State<kit::UserRunOptions> next, kit::AgentId agent,
-    std::optional<kit::WorkspaceId> workspace, std::optional<File> workspace_root,
-    std::function<void()> changed, std::optional<View> extra_action, AddModelProfile add_model, bool show_permissions,
-    bool full_local_access, kit::ExecutionProfileRef default_profile) {
+    std::function<void()> changed, std::optional<View> extra_action, AddModelProfile add_model,
+    std::optional<PermissionMode> permission) {
   const auto model_menu = UseMenu();
-  const auto permission_menu = UseMenu();
   const auto dialogs = UseDialog();
   const auto model_anchor = UseViewHandle();
-  const auto permission_anchor = UseViewHandle();
   const auto colors = UseTheme().colors;
   const auto choices = settings->Models(agent);
   const auto chosen_model = agent == CodeAgent && next->model == DemoModel ? std::nullopt : settings->CurrentModel(next->model);
@@ -1002,21 +971,21 @@ View RunSettingsControls(std::shared_ptr<RunSettings> settings, State<kit::UserR
   const bool replace_model = (next->model && !chosen_model) || (!next->model && settings->HasRetiredDefault(agent));
   // The code assistant rejects the demo model. Keep that explicit binding when its last model is removed.
   const auto apply_model = !replace_model ? chosen_model : effective_model.value_or(DemoModel);
-  Lifecycle([next, apply_model, changed] {
-    if (next->model == apply_model) return;
+  const auto profile = permission ? std::optional{PermissionProfile(*permission)} : next->execution_profile;
+  Lifecycle([next, apply_model, profile, changed] {
+    if (next->model == apply_model && next->execution_profile == profile) return;
     auto value = next.Get();
+    const bool model_changed = value.model != apply_model;
     value.model = apply_model;
+    value.execution_profile = profile;
     next = std::move(value);
-    if (changed) changed();
-  }, apply_model, next->model);
+    if (model_changed && changed) changed();
+  }, apply_model, profile, next->model, next->execution_profile);
   const auto selected = effective_model ? std::ranges::find(choices, *effective_model, &ModelChoice::ref) : choices.end();
   const auto* selected_brand = selected == choices.end() ? nullptr : FindModelBrand(selected->connection.model);
   auto model = effective_model == DemoModel ? UseString(::app::strings::ui_local_demo_model) :
       selected != choices.end() ? selected->name : effective_model ? UseString(::app::strings::ui_unavailable_model) :
       UseString(::app::strings::ui_select_model);
-  const auto effective_profile = next->execution_profile.value_or(default_profile);
-  const bool full_access = workspace && workspace_root;
-  const bool full_access_selected = full_access && settings->HasFullAccess(effective_profile, workspace);
   const auto select_model = [next, changed](kit::ModelProviderRef ref) {
     auto selected = next.Get();
     selected.model = std::move(ref);
@@ -1040,55 +1009,17 @@ View RunSettingsControls(std::shared_ptr<RunSettings> settings, State<kit::UserR
     }
     if (!items.empty()) model_menu.Show(model_anchor, std::move(items), {.placement = {AnchorSide::Above, AnchorAlignment::Start}});
   };
-  const auto choose_permission = [permission_menu, permission_anchor, dialogs, settings, next, effective_profile, full_access, full_access_selected,
-                                  workspace, workspace_root, changed] {
-    const auto set = [next, changed](kit::ExecutionProfileRef profile) {
-      auto selected = next.Get();
-      selected.execution_profile = std::move(profile);
-      next = std::move(selected);
-      if (changed) changed();
-    };
-    permission_menu.Show(permission_anchor, {
-        MenuItem(::app::strings::ui_ask, [set] { set(AskProfile); }).Checked(effective_profile == AskProfile),
-        MenuItem(::app::strings::ui_auto_review, [set] { set(ReviewProfile); }).Checked(effective_profile == ReviewProfile),
-        MenuItem(::app::strings::ui_approve_project_edits, [dialogs, settings, workspace, workspace_root, set, full_access_selected] {
-          if (!workspace || !workspace_root || full_access_selected) return;
-          ShowPreviewDialog(dialogs, DialogFactory{[settings, workspace = *workspace, root = *workspace_root, set](DialogContext dialog) {
-            const auto colors = UseTheme().colors;
-            const auto style = UseEnvironment<ButtonStyle>();
-            return Column{
-                Text(::app::strings::ui_allow_patches_in_this_workspace, TextRole::Title),
-                Text(root.Path()),
-                Text(::app::strings::ui_full_access_description),
-                Row{Spacer(),
-                    ProvideEnvironment(PreviewSecondaryButton(style, colors),
-                        Button(::app::strings::ui_cancel).OnClick([dialog] { dialog.Dismiss(); })),
-                    ProvideEnvironment(PreviewPrimaryButton(style, colors),
-                        Button(::app::strings::ui_allow_full_access).OnClick([settings, workspace, set, dialog] {
-                          set(settings->GrantFullAccess(workspace));
-                          dialog.Dismiss();
-                        }))}.With(Spacing(8.0F)),
-            }.With(Frame{.max_width = 470.0F}, Padding(20.0F), Spacing(12.0F));
-          }});
-        }).Checked(full_access_selected).Enabled(full_access),
-    }, {.placement = {AnchorSide::Above, AnchorAlignment::Start}});
-  };
-  auto permission = effective_profile.id.value.starts_with(full_access_prefix) && !full_access_selected
-      ? UseString(::app::strings::ui_confirm_project_edits) : UseString(ProfileLabel(effective_profile));
-  const auto permission_ink = full_access_selected ? colors.on_primary_container : colors.on_surface_variant;
   std::vector<View> controls{
       RunOptionTrigger(std::move(model), ::app::strings::ui_model, "run-model", model_anchor, choose_model,
           colors.on_surface_variant, !choices.empty() || bool(add_model), selected_brand),
   };
-  if (show_permissions && full_local_access) {
+  if (permission) {
+    const auto ink = *permission == PermissionMode::FullAccess ? colors.on_primary_container : colors.on_surface_variant;
     controls.push_back(Row{
-        Image(::app::images::shield).Tint(colors.on_primary_container).With(Frame{.width = 14.0F, .height = 14.0F}),
-        Text(::app::strings::ui_full_access_mode).Style({Font::System(12.0F).WithWeight(FontWeight::Medium), colors.on_primary_container}),
+        Image(::app::images::shield).Tint(ink).With(Frame{.width = 14.0F, .height = 14.0F}),
+        Text(PermissionLabel(*permission)).Style({Font::System(12.0F).WithWeight(FontWeight::Medium), ink}),
     }.With(Frame{.min_height = 32.0F}, Padding(EdgeInsets::Symmetric(8.0F, 3.0F)), Spacing(5.0F),
-        CrossAlign(CrossAxisAlignment::Center), Tooltip(::app::strings::ui_local_full_access_help)).Key("run-global-full-access"));
-  } else if (show_permissions) {
-    controls.push_back(RunOptionTrigger(std::move(permission), ::app::strings::ui_permissions,
-        "run-permissions", permission_anchor, choose_permission, permission_ink, true, nullptr, true));
+        CrossAlign(CrossAxisAlignment::Center), Tooltip(::app::strings::ui_execution_mode_help)).Key("run-permissions"));
   }
   if (extra_action) {
     auto style = UseEnvironment<ButtonStyle>();

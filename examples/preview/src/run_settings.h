@@ -13,6 +13,13 @@ inline const huxerui::agentkit::PrincipalId PreviewUser{"preview.user"};
 inline const huxerui::agentkit::ModelProviderRef DemoModel{{"preview.local"}, 1};
 inline const huxerui::agentkit::ExecutionProfileRef AskProfile{{"preview.ask"}, 1};
 inline const huxerui::agentkit::ExecutionProfileRef ReviewProfile{{"preview.auto-review"}, 1};
+inline const huxerui::agentkit::ExecutionProfileRef FullAccessProfile{{"ganwork.full-access"}, 1};
+
+enum class PermissionMode;
+
+huxerui::agentkit::ExecutionProfileRef PermissionProfile(PermissionMode mode);
+
+huxerui::StringResource PermissionLabel(PermissionMode mode);
 
 struct ComposerDraft {
   huxerui::State<huxerui::TextEditingValue> text{huxerui::TextEditingValue::FromText({})};
@@ -110,12 +117,6 @@ public:
   huxerui::agentkit::ModelCapabilities Capabilities(const std::optional<huxerui::agentkit::ModelProviderRef>& ref,
       const huxerui::agentkit::AgentId& agent) const;
   std::string Describe(const huxerui::agentkit::RunStartBinding& binding, const huxerui::Resources& resources) const;
-  bool HasFullAccess(const huxerui::agentkit::ExecutionProfileRef& profile,
-                    const std::optional<huxerui::agentkit::WorkspaceId>& workspace) const;
-
-  huxerui::agentkit::ExecutionProfileRef GrantFullAccess(huxerui::agentkit::WorkspaceId workspace);
-  huxerui::agentkit::AgentResult<huxerui::agentkit::PolicyDecision> Decide(
-      const huxerui::agentkit::PolicyRequest& request, bool needs_confirmation, bool workspace_available, bool full_local_access) const;
 
 private:
   std::vector<ModelChoice> models_;
@@ -124,20 +125,18 @@ private:
   huxerui::State<std::size_t> model_revision_{std::size_t{0}};
   huxerui::agentkit::ModelProviderRef general_ = DemoModel;
   std::optional<huxerui::agentkit::ModelProviderRef> code_;
-  std::map<huxerui::agentkit::ExecutionProfileId, huxerui::agentkit::WorkspaceId, std::less<>> full_access_;
 };
 
 huxerui::agentkit::PolicyDecision RouteToolReview(const huxerui::agentkit::PolicyRequest& request,
-    huxerui::agentkit::PolicyDecision decision);
+    PermissionMode mode, bool needs_approval, bool requires_human);
 
 huxerui::agentkit::ToolReviewer MakeToolReviewer(huxerui::File export_folder,
     std::optional<huxerui::agentkit::AgentResult<huxerui::agentkit::ModelRegistration>> model,
     std::shared_ptr<std::weak_ptr<huxerui::agentkit::AgentRuntime>> runtime);
 huxerui::View RunSettingsControls(std::shared_ptr<RunSettings> settings,
     huxerui::State<huxerui::agentkit::UserRunOptions> next, huxerui::agentkit::AgentId agent,
-    std::optional<huxerui::agentkit::WorkspaceId> workspace, std::optional<huxerui::File> workspace_root,
     std::function<void()> changed = {},
-    std::optional<huxerui::View> extra_action = {}, AddModelProfile add_model = {}, bool show_permissions = true,
-    bool full_local_access = false, huxerui::agentkit::ExecutionProfileRef default_profile = AskProfile);
+    std::optional<huxerui::View> extra_action = {}, AddModelProfile add_model = {},
+    std::optional<PermissionMode> permission = {});
 
 } // namespace agentkit_preview

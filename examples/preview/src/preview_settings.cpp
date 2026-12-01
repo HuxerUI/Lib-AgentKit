@@ -298,9 +298,9 @@ View RemoveModelDialog(DialogContext dialog, ModelChoice model, RemoveModelProfi
 
 } // namespace
 
-kit::Async<PreviewSettings> ReadPreviewSettings(File file) {
+kit::Async<PreviewSettings> ReadPreviewSettings(File file, PermissionMode default_mode) {
   using Result = kit::AgentResult<PreviewSettings>;
-  if (!file.Exists()) co_return Result::Success({});
+  if (!file.Exists()) co_return Result::Success({.file_access = {.mode = default_mode}});
   const auto raw = co_await file.ReadStringAsync();
   if (!raw.Succeeded()) co_return Result::Failure({
       .code = kit::ErrorCode::PersistenceFailure, .message = "Could not read Preview settings."});
@@ -317,9 +317,13 @@ kit::Async<PreviewSettings> ReadPreviewSettings(File file) {
     const auto generation = doc.find("image_generation_model");
     const auto image_generation_model = generation != doc.end() && generation->is_string()
         ? std::nullopt : ReadModel(doc, "image_generation_model");
-    LocalFilePermissions file_access;
+    LocalFilePermissions file_access{.mode = default_mode};
     if (const auto access = doc.find("file_access"); access != doc.end()) {
-      file_access.full_access = access->at("full_access").get<bool>();
+      const auto mode = access->value("mode", std::string{});
+      if (mode == "ask") file_access.mode = PermissionMode::Ask;
+      else if (mode == "auto-review") file_access.mode = PermissionMode::AutoReview;
+      else if (mode == "full-access") file_access.mode = PermissionMode::FullAccess;
+      else if (access->contains("mode")) throw std::invalid_argument("Invalid execution mode");
       file_access.directories = access->at("directories").get<std::vector<std::string>>();
       file_access.revision = access->at("revision").get<std::string>();
       if (file_access.revision.empty() || file_access.directories.size() > 64)
@@ -362,7 +366,9 @@ kit::Async<void> SavePreviewSettings(File file, PreviewSettings settings) {
       {"review_model", ModelRecord(settings.review_model)},
       {"image_generation_model", ModelRecord(settings.image_generation_model)},
       {"mcp_servers", std::move(mcp_servers)}, {"file_access", {
-        {"full_access", settings.file_access.full_access}, {"directories", std::move(settings.file_access.directories)},
+        {"mode", settings.file_access.mode == PermissionMode::FullAccess ? "full-access" :
+                 settings.file_access.mode == PermissionMode::AutoReview ? "auto-review" : "ask"},
+        {"directories", std::move(settings.file_access.directories)},
         {"revision", std::move(settings.file_access.revision)}}}}.dump();
   if (!co_await temporary.WriteStringAsync(std::move(contents)) || !co_await temporary.MoveToAsync(file, true)) {
     static_cast<void>(co_await temporary.DeleteAsync());
@@ -442,10 +448,13 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
       if (access_changed) value.file_access.revision = kit::NewCommandId().value;
       auto saved = co_await SavePreviewSettings(file, value);
       if (saved.Succeeded()) {
-        if (mcp && value.mcp_servers != current->mcp_servers) {
+        const bool mcp_changed = mcp && value.mcp_servers != current->mcp_servers;
+        const bool raises_mode = value.file_access.mode > current->file_access.mode;
+        const auto withdraw_connections = [&]() -> Task<void> {
           auto updated = co_await mcp->Apply(value.mcp_servers);
           if (!updated.Succeeded()) error = updated.Error().message;
-        }
+        };
+        if (mcp_changed && raises_mode) co_await withdraw_connections();
         if (access_changed) {
           auto updated = co_await apply_file_access(value.file_access);
           if (!updated.Succeeded()) error = updated.Error().message;
@@ -453,6 +462,7 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
           current_draft.file_access.revision = value.file_access.revision;
           draft = std::move(current_draft);
         }
+        if (mcp_changed && !raises_mode) co_await withdraw_connections();
         ClearRetiredModelRoles(value, *models);
         current = std::move(value);
       } else error = saved.Error().message;
@@ -590,26 +600,32 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
     }, colors));
     break;
   case SettingsSection::Permissions: {
-    const auto revise = [draft](bool full_access) {
+    const auto revise = [draft](PermissionMode mode) {
       auto value = draft.Get();
-      value.file_access.full_access = full_access;
+      value.file_access.mode = mode;
       draft = std::move(value);
     };
-    auto access = Checkbox(::app::strings::ui_local_full_access, draft->file_access.full_access)
-        .OnChanged([dialog, revise](bool enabled) {
-          if (!enabled) { revise(false); return; }
+    constexpr std::array modes{PermissionMode::Ask, PermissionMode::AutoReview, PermissionMode::FullAccess};
+    auto access = Select(modes, static_cast<std::size_t>(draft->file_access.mode),
+            [](PermissionMode mode) { return Text(PermissionLabel(mode)); })
+        .Label(::app::strings::ui_execution_mode).OnChanged([dialog, revise, current](std::size_t index) {
+          const auto mode = static_cast<PermissionMode>(index);
+          if (mode != PermissionMode::FullAccess || current->file_access.mode == mode) { revise(mode); return; }
           ShowPreviewDialog(dialog, DialogFactory{[revise](DialogContext dialog) {
             const auto color = UseTheme().colors;
             const auto style = UseEnvironment<ButtonStyle>();
-            return PreviewFormDialog(::app::strings::ui_local_full_access,
-                Text(::app::strings::ui_local_full_access_confirmation).With(Padding(EdgeInsets::Symmetric(20.0F, 14.0F))),
+            return PreviewFormDialog(::app::strings::ui_full_access_mode,
+                Text(::app::strings::ui_execution_full_access_confirmation).With(Padding(EdgeInsets::Symmetric(20.0F, 14.0F))),
                 Row{Spacer(), ProvideEnvironment(PreviewSecondaryButton(style, color),
                     Button(::app::strings::ui_cancel).OnClick([dialog] { dialog.Dismiss(); })),
                     ProvideEnvironment(PreviewPrimaryButton(style, color),
-                    Button(::app::strings::ui_allow_full_access).OnClick([dialog, revise] { revise(true); dialog.Dismiss(); }))}
+                    Button(::app::strings::ui_allow_full_access).OnClick([dialog, revise] {
+                      revise(PermissionMode::FullAccess);
+                      dialog.Dismiss();
+                    }))}
                     .With(Spacing(8.0F)), color, 510.0F);
           }});
-        }).With(Enabled(!busy.Get())).Key("settings-local-full-access");
+        }).With(Enabled(!busy.Get())).Key("settings-execution-mode");
     const auto add_directory = [draft, busy, error, tasks, picker] {
       if (busy.Get() || draft->file_access.directories.size() >= 64) return;
       busy = true;
@@ -627,7 +643,7 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
         draft = std::move(value);
       });
     };
-    std::vector<View> rows{SettingsRow(::app::strings::ui_local_full_access, ::app::strings::ui_local_full_access_help,
+    std::vector<View> rows{SettingsRow(::app::strings::ui_execution_mode, ::app::strings::ui_execution_mode_help,
         std::move(access), stack_fields, colors)};
     rows.push_back(SettingsRow(::app::strings::ui_authorized_directories, ::app::strings::ui_authorized_directories_help,
         Row{ProvideEnvironment(secondary, Button(::app::strings::ui_add_directory).OnClick(add_directory)

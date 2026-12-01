@@ -197,9 +197,9 @@ Git worktree 用例可执行 `ctest --test-dir build/acceptance -R huxerui_agent
 
 饼图界面回归可执行 `ctest --test-dir build/acceptance -R huxerui_agentkit_report_chart_tests --output-on-failure`。使用 `huxerui_agentkit_preview_tests.exe --report-chart <验收目录>` 可保留 SQLite、原表单与审批记录和实际导出的 `exports/团队构成.csv`。
 
-独立模型审查使用 `huxerui_agentkit_preview_tests.exe --configured-preview <验收目录> <阶段>`。先在新的验收目录创建 `code` 子目录，分别配置能完成饼图任务的对话端点和独立审查端点。阶段为 `review-approve`、`review-deny`、`review-manual` 或 `review-ask`，每次使用独立目录。回环验收用结构化的 `approve`、`deny` 或 `defer` 控制决定，也可模拟截断、过量字段、HTTP 失败和超时。核对 SQLite 中的计划、审查结果及导出实际内容。
+独立模型审查使用 `huxerui_agentkit_preview_tests.exe --configured-preview <验收目录> <阶段>`。先在新的验收目录创建 `code` 子目录，分别配置能完成饼图任务的对话端点和独立审查端点。阶段为 `review-approve`、`review-deny`、`review-manual` 或 `review-ask`，每次使用独立目录。在设置中为前三个阶段选择「自动审阅」，为 `review-ask` 选择「先询问」。回环验收用结构化的 `approve`、`deny` 或 `defer` 控制决定，也可模拟截断、过量字段、HTTP 失败和超时。核对 SQLite 中的计划、审查结果及导出实际内容。
 
-发布演示 Skill 的界面回归可执行 `ctest --test-dir build/acceptance -R huxerui_agentkit_release_skill_tests --output-on-failure`。用 `huxerui_agentkit_preview_tests.exe --release-skill <新验收目录>` 可保留两条路径的 SQLite 与导出文件。真实模型实测通过 `--configured-preview <验收目录> skill-prepare` 保存等待中的激活，再在同一目录运行 `skill-finish`，核对两个进程打印的激活 ID 和最终 `exports/LiveReleaseSkill.pptx`。
+发布演示 Skill 的界面回归可执行 `ctest --test-dir build/acceptance -R huxerui_agentkit_release_skill_tests --output-on-failure`。用 `huxerui_agentkit_preview_tests.exe --release-skill <新验收目录>` 可保留两条路径的 SQLite 与导出文件。真实模型实测通过 `--configured-preview <验收目录> skill-prepare` 保存等候填写的演示需求，再在同一目录运行 `skill-finish`，核对两个进程打印的表单 ID 和最终 `exports/LiveReleaseSkill.pptx`。
 
 模型和权限时序回归可执行 `ctest --test-dir build/acceptance -R huxerui_agentkit_run_settings_tests --output-on-failure`。使用 `huxerui_agentkit_preview_tests.exe --run-settings <验收目录>` 可保留 SQLite、工作区修改后的 `project/config.txt` 和规则审查生成的 `exports/Report chart.csv`。
 在另一进程用 `huxerui_agentkit_preview_tests.exe --reload-run-settings <同一验收目录>` 可单独核对持久化的偏好、原拒绝记录和可编辑引用。

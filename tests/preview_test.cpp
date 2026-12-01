@@ -1303,6 +1303,9 @@ Task<void> RunConfiguredChartReview(const std::shared_ptr<kit::AgentRuntime>& ru
   const bool manual = ask || phase == "review-manual";
   const bool denied = phase == "review-deny";
   if (!manual && !denied && phase != "review-approve") throw std::runtime_error("Unknown chart review acceptance phase");
+  const auto settings = LiveTake(co_await ReadPreviewSettings(data.Child("settings.json")));
+  if (settings.file_access.mode != (ask ? PermissionMode::Ask : PermissionMode::AutoReview))
+    throw std::runtime_error("Set the global execution mode to match the chart review acceptance phase");
   const auto output = data.Child("exports").Child("Review acceptance.csv");
   if (output.Exists()) throw std::runtime_error("Choose a fresh chart review acceptance directory");
 
@@ -1517,11 +1520,9 @@ Task<void> RunConfiguredReleaseSkill(const std::shared_ptr<kit::AgentRuntime>& r
   }
   const auto chat = co_await LiveConversation(runtime, project, workspace, GeneralAgent, title, std::move(prompt));
   auto watching = co_await LiveObserve(chat);
-  auto activation = co_await LiveInteraction(chat, "Activate Skill");
-  std::cout << "Skill activation " << activation.id.value << '\n';
+  const auto brief = co_await LiveInteraction(chat, "Presentation brief");
+  std::cout << "Presentation brief " << brief.id.value << '\n';
   if (phase == "skill-finish") {
-    co_await LiveApprove(chat, activation);
-    auto brief = co_await LiveInteraction(chat, "Presentation brief");
     Value answers{Value::Object{{"audience", Value{std::string("Release team")}}, {"style", Value{std::string("Concise")}},
         {"length", Value{std::string("Exactly 2 slides")}},
         {"reference_notes", Value{std::string("Use the section titles from the template verbatim and in their original order.")}}}};
@@ -2738,7 +2739,6 @@ void VerifyReleaseSkill(const File& root, bool selected_by_user) {
     return *found;
   };
   kit::RunId original;
-  std::optional<kit::InteractionId> activation;
   kit::InteractionId export_approval;
   kit::SkillRef skill;
   const auto review = [&](UiTest& preview) {
@@ -2790,31 +2790,13 @@ void VerifyReleaseSkill(const File& root, bool selected_by_user) {
            "The chosen version was not attached to the draft");
     }
     SendNewConversation(preview, report);
-    if (selected_by_user) {
-      OpenPptForm(preview, UiSelector::Key("ppt-audience"));
-      Wait(preview, [&] { return preview.Find(UiSelector::Key("ppt-audience")).Exists(); }, "Selected Skill did not start the brief");
-      original = snapshot(preview)->runs.back().id;
-      review(preview);
-    } else {
-      Wait(preview, [&] { return preview.Find(UiSelector::Text("Activate Skill")).Exists(); }, "The model did not propose Skill activation");
-      auto view = snapshot(preview);
-      original = view->runs.back().id;
-      activation = approval(*view, "Activate Skill").id;
-      if (!view->runs.back().active_skills.empty()) throw std::runtime_error("Model activated the Skill without confirmation");
-    }
-    close(preview);
-  }
-  if (!selected_by_user) {
-    runtime.reset();
-    tasks.reset();
-    UiTest preview(app, options);
-    auto row = PendingConversation(preview, title);
-    Wait(preview, [&] { return row.Exists(); }, "Pending Skill session did not reopen");
-    row.Tap();
-    Wait(preview, [&] { return preview.Find(UiSelector::Text("Activate Skill")).Exists(); }, "Activation approval was lost across restart");
-    if (approval(*snapshot(preview), "Activate Skill").id != activation)
-      throw std::runtime_error("Restart replaced the Skill approval");
-    preview.Find(ButtonText("Approve")).Tap();
+    OpenPptForm(preview, UiSelector::Key("ppt-audience"));
+    auto active = snapshot(preview);
+    original = active->runs.back().id;
+    if (std::ranges::any_of(active->interactions, [](const auto& item) {
+          const auto* approval = std::get_if<kit::OperationApproval>(&item.body);
+          return approval && approval->preview.title == "Activate Skill";
+        })) throw std::runtime_error("An enabled Skill required an extra activation approval");
     review(preview);
     close(preview);
   }
@@ -4178,6 +4160,32 @@ std::vector<kit::ModelRegistration> SettingsModels(std::shared_ptr<std::vector<S
   return models;
 }
 
+void SelectExecutionMode(UiTest& ui, const char* mode) {
+  const auto trigger = UiSelector::Key("settings-execution-mode");
+  if (ui.Find(trigger).Find(UiSelector::Text(mode)).Exists()) return;
+  TapControl(ui, trigger, "Open execution mode");
+  TapControl(ui, UiSelector::Text(mode), mode);
+  if (std::string_view(mode) == "Full Access") {
+    TapFormButton(ui, "Allow");
+    Wait(ui, [&] { return !ui.Find(ButtonText("Allow")).Exists(); }, "Execution mode confirmation did not close");
+  }
+}
+
+void SetExecutionMode(UiTest& ui, const char* mode) {
+  const auto open = ui.Find(UiSelector::Key("open-settings"));
+  Wait(ui, [&] { return open.Exists() && open.One().in_viewport; }, "Open settings");
+  ClickPreviewMouse(ui, open.One().visible_bounds);
+  const auto permissions = ui.Find(UiSelector::Key("settings-section-permissions"));
+  Wait(ui, [&] { return permissions.Exists() && permissions.One().in_viewport; }, "Open permissions");
+  permissions.Tap();
+  SelectExecutionMode(ui, mode);
+  const auto save = ui.Find(ButtonText("Save settings"));
+  if (save.One().enabled) TapFormButton(ui, "Save settings");
+  Wait(ui, [&] { return save.Exists() && !save.One().enabled; }, "Execution mode was not saved");
+  TapControl(ui, UiSelector::Key("close-settings"), "Close settings");
+  ui.Pump(250ms);
+}
+
 void VerifyPreviewRunSettings(const File& root) {
   const auto workspace = root.Child("project");
   if (workspace.Exists() || !workspace.CreateDirectories()) throw std::runtime_error("Use a fresh run configuration fixture");
@@ -4209,14 +4217,6 @@ void VerifyPreviewRunSettings(const File& root) {
         "Selecting an option did not close the setting menu");
     preview.Pump(250ms);
   };
-  const auto grant = [&] {
-    choose("run-permissions", "Allow project edits");
-    auto dialog = preview.Find(ButtonText("Allow"));
-    Wait(preview, [&] { return dialog.Exists(); }, "Full Access did not ask for explicit confirmation");
-    dialog.Tap();
-    Wait(preview, [&] { return !dialog.Exists(); }, "Full Access dialog did not close");
-    preview.Pump(250ms);
-  };
   const auto enter = [&](const char* text, const char* button) {
     auto input = preview.Find(UiSelector::Key("composer"));
     FocusPreviewEditor(preview, input, "Conversation editor did not receive focus");
@@ -4245,7 +4245,7 @@ void VerifyPreviewRunSettings(const File& root) {
   Wait(preview, [&] { return preview.Find(UiSelector::Key("code-scope")).Exists(); }, "Model A run did not wait for file scope");
 
   choose("run-model", "Model B");
-  choose("run-permissions", "Auto Review");
+  SetExecutionMode(preview, "Auto Review");
   if (preview.Find(UiSelector::Key("active-run-settings")).Exists())
     throw std::runtime_error("The composer displayed a separate active binding");
   enter("Keep the current file scope", "Send");
@@ -4259,8 +4259,8 @@ void VerifyPreviewRunSettings(const File& root) {
        "Queued input did not display its original settings");
 
   choose("run-model", "Model C");
-  grant();
-  choose("run-permissions", "Allow project edits");
+  SetExecutionMode(preview, "Full Access");
+  SetExecutionMode(preview, "Full Access");
   if (preview.Find(ButtonText("Allow")).Exists())
     throw std::runtime_error("Selecting an already confirmed Full Access mode asked again");
   preview.Pump(16ms);
@@ -4271,8 +4271,15 @@ void VerifyPreviewRunSettings(const File& root) {
   Wait(preview, [&] { return quote.Exists(); }, "The selected range could not be quoted");
   quote.Tap();
   Wait(preview, [&] { return preview.Find(ButtonText("Remove quote")).Exists(); }, "The queued draft did not include its quote");
+  if (!preview.Find(ButtonText("Queue message")).Exists()) {
+    auto input = preview.Find(UiSelector::Key("composer"));
+    FocusPreviewEditor(preview, input, "The quoted draft did not receive focus");
+    input.ReplaceText("Recover this input");
+    choose("send-mode", "Queue");
+  }
   enter("Recover this input", "Queue message");
   Wait(preview, [&] { return ShowsText(preview, "2 queued"); }, "Full Access request did not enter the queue");
+  SetExecutionMode(preview, "Ask");
   preview.Pump(31min);
   scope();
   Wait(preview, [&] { return ShowsText(preview, "Review workspace changes"); }, "Model A did not produce a patch");
@@ -4290,6 +4297,7 @@ void VerifyPreviewRunSettings(const File& root) {
   if (calls->size() != 2 || calls->at(0).model != models[0].ref || !calls->at(0).has_supplement ||
       calls->at(1).model != models[1].ref) throw std::runtime_error("Direct or queued model call used the wrong binding");
 
+  SetExecutionMode(preview, "Full Access");
   scope();
   Wait(preview, [&] { return !preview.Find(UiSelector::Key("agent-chat-stop")).Exists(); }, "Queued Full Access did not settle", 25s);
   CheckText(config, "mode=C\n");
@@ -4347,7 +4355,7 @@ void VerifyPreviewRunSettings(const File& root) {
   preview.Find(UiSelector::Key("new-conversation")).Tap();
   ChooseDraftAssistant(preview, "General");
   choose("run-model", "Local demo model");
-  choose("run-permissions", "Auto Review");
+  SetExecutionMode(preview, "Auto Review");
   SendNewConversation(preview, "Pie chart:\n"
       R"({"title":"Team allocation","categories":[{"label":"Operations","value":6},{"label":"Product","value":2}]})");
   auto csv = preview.Find(ButtonText("Export CSV"));
@@ -4374,7 +4382,6 @@ void VerifyPreviewRunSettings(const File& root) {
   preview.Find(UiSelector::Text("Configuration timing")).Tap();
   Wait(preview, [&] { return preview.Find(UiSelector::Value("Draft preserved by session")).Exists(); }, "Session switch lost the existing draft");
   choose("run-model", "Model B");
-  choose("run-permissions", "Auto Review");
   bool saved = false;
   tasks->Launch([&]() -> Task<void> {
     auto stores = LiveTake(co_await OpenPreviewStoresAsync(root.Child("sessions.sqlite3")));
@@ -4445,9 +4452,9 @@ void VerifyRunSettingsReload(const File& root) {
   UiTest preview(application, {.viewport = {1100.0F, 940.0F},
       .resource_provider = std::make_shared<PreviewTestResources>()});
   const auto remembered = preview.Find(UiSelector::Key("draft-assistant")).Find(UiSelector::Text("Code"));
-  const auto default_permissions = preview.FindSemantics(UiSemanticSelector::AllOf(
-      UiSemanticSelector::Role(SemanticRole::Button), UiSemanticSelector::Label("Permissions")));
-  Wait(preview, [&] { return remembered.Exists() && default_permissions.Exists() && default_permissions.One().value == "Auto Review"; },
+  const auto permissions = preview.Find(UiSelector::Key("run-permissions"));
+  const auto shows_auto_review = [&] { return permissions.Exists() && permissions.Find(UiSelector::Text("Auto Review")).Exists(); };
+  Wait(preview, [&] { return remembered.Exists() && shows_auto_review(); },
       "New conversations did not retain the last assistant and approval choice after restart");
   auto conversation = preview.Find(UiSelector::Text("Configuration timing"));
   Wait(preview, [&] { return conversation.Exists(); }, "The persisted code conversation was not available");
@@ -4455,10 +4462,7 @@ void VerifyRunSettingsReload(const File& root) {
   Wait(preview, [&] {
     const auto options = preview.FindSemantics(UiSemanticSelector::AllOf(
         UiSemanticSelector::Role(SemanticRole::Button), UiSemanticSelector::Label("Model")));
-    const auto permission = preview.FindSemantics(UiSemanticSelector::AllOf(
-        UiSemanticSelector::Role(SemanticRole::Button), UiSemanticSelector::Label("Permissions")));
-    return options.Exists() && options.One().value.find("Model B") != std::string::npos &&
-           permission.Exists() && permission.One().value == "Auto Review";
+    return options.Exists() && options.One().value.find("Model B") != std::string::npos && shows_auto_review();
   }, "Reopening used a default or the last run binding instead of the saved preferences");
   if (preview.Find(ButtonText("Edit queued input")).Exists() || !calls->empty())
     throw std::runtime_error("Reopening repeated processed queue items");
@@ -6779,8 +6783,8 @@ void VerifyCodeEditorBaseline(const File& directory, EditorBaselineCase scenario
     for (const auto& interaction : snapshot->interactions) {
       const auto* approval = std::get_if<kit::ToolApproval>(&interaction.body);
       if (interaction.state == kit::InteractionState::Pending && approval && approval->preview.title == "Review workspace changes" && interaction.run) {
-        if (scenario == EditorBaselineCase::FullAccess && (!snapshot->runs.back().execution_profile ||
-            !snapshot->runs.back().execution_profile->id.value.starts_with("preview.full/"))) {
+        if (scenario == EditorBaselineCase::FullAccess &&
+            snapshot->runs.back().execution_profile != agentkit_preview::FullAccessProfile) {
           throw std::runtime_error("The editor approval was not tested in Full Access");
         }
         return snapshot->summary.id.value + '\n' + interaction.run->value + '\n' + interaction.id.value + '\n' +
@@ -6832,14 +6836,7 @@ void VerifyCodeEditorBaseline(const File& directory, EditorBaselineCase scenario
   } else {
     ChooseDraftAssistant(preview, "Code");
     if (scenario == EditorBaselineCase::FullAccess) {
-      auto permissions = preview.Find(UiSelector::Key("run-permissions"));
-      Wait(preview, [&] { return permissions.Exists() && permissions.One().in_viewport; }, "Code permission control did not mount");
-      ClickPreviewMouse(preview, permissions.One().visible_bounds);
-      auto full_access = preview.Find(UiSelector::Text("Allow project edits"));
-      Wait(preview, [&] { return full_access.Exists() && full_access.One().enabled; }, "Full Access was unavailable");
-      full_access.Tap();
-      TapFormButton(preview, "Allow");
-      Wait(preview, [&] { return !preview.Find(ButtonText("Allow")).Exists(); }, "Full Access confirmation did not close");
+      SetExecutionMode(preview, "Full Access");
     }
     SendNewConversation(preview, title);
     if (scenario == EditorBaselineCase::Current && stage == EditorAcceptanceStage::Complete) {
@@ -6885,8 +6882,10 @@ void VerifyCodeEditorBaseline(const File& directory, EditorBaselineCase scenario
   if (scenario == EditorBaselineCase::DiskChanged) WriteFixture(config, external);
   TapFormButton(preview, "Approve");
   if (scenario == EditorBaselineCase::Current || scenario == EditorBaselineCase::FullAccess) {
-    Wait(preview, [&] { return ShowsText(preview, "Run workspace tests"); }, "Approved editor patch did not request verification");
-    TapFormButton(preview, "Approve");
+    if (scenario == EditorBaselineCase::Current) {
+      Wait(preview, [&] { return ShowsText(preview, "Run workspace tests"); }, "Approved editor patch did not request verification");
+      TapFormButton(preview, "Approve");
+    }
     Wait(preview, [&] { return marker.Exists() && !preview.Find(UiSelector::Key("agent-chat-stop")).Exists(); }, "Workspace verification did not finish");
     CheckText(config, "mode=enabled\nowner=preview\n");
     CheckText(settings, SettingsPage(true));
@@ -8322,31 +8321,17 @@ void VerifyWorkspaceTools(const File& root) {
       .changed_button = PointerButton::Primary});
   Wait(ui, [&] { return list.Exists(); }, "The completed work group did not expand");
 
-  const auto set_full_access = [&](bool enable) {
-    TapControl(ui, UiSelector::Key("open-settings"), "Open settings");
-    TapControl(ui, UiSelector::Key("settings-section-permissions"), "Open file permissions");
-    TapControl(ui, UiSelector::Key("settings-local-full-access"), "Change global file access");
-    if (enable) {
-      TapFormButton(ui, "Allow");
-      Wait(ui, [&] { return !ui.Find(ButtonText("Allow")).Exists(); }, "Global permission confirmation did not close");
-    }
-    TapFormButton(ui, "Save settings");
-    const auto saved = ui.Find(ButtonText("Save settings"));
-    Wait(ui, [&] { return saved.Exists() && !saved.One().enabled; }, "Global file permissions were not saved");
-    TapControl(ui, UiSelector::Key("close-settings"), "Close settings");
-  };
-  set_full_access(true);
+  SetExecutionMode(ui, "Full Access");
   StartProjectDraft(ui, workspace);
   const auto assistant = ui.Find(UiSelector::Key("draft-assistant")).Find(UiSelector::Text("Code"));
-  const auto full = ui.Find(UiSelector::Key("run-global-full-access"));
-  const auto scoped = ui.Find(UiSelector::Key("run-permissions"));
-  Wait(ui, [&] { return assistant.Exists() && full.Exists() && !scoped.Exists(); },
+  const auto full = ui.Find(UiSelector::Key("run-permissions")).Find(UiSelector::Text("Full Access"));
+  Wait(ui, [&] { return assistant.Exists() && full.Exists(); },
       "New conversations did not inherit the assistant or global permission");
   SendNewConversation(ui, "Apply a workspace patch using global file access.");
   Wait(ui, [&] { return ShowsText(ui, "Workspace changes verified."); }, "Global file access did not authorize the workspace patch");
-  if (approve.Exists() || scoped.Exists()) throw std::runtime_error("Full Access still offered a separate approval for local edits");
+  if (approve.Exists()) throw std::runtime_error("Full Access still offered a separate approval for local edits");
   CheckText(config, "mode=enabled\n");
-  set_full_access(false);
+  SetExecutionMode(ui, "Ask");
   WriteFixture(config, "mode=disabled\n");
   StartProjectDraft(ui, workspace);
   exercise("Check that revoking global file access restores patch confirmation.");
@@ -8480,7 +8465,6 @@ void VerifyLocalFiles(const File& root, bool launch_page = false) {
   UiTest ui(application, {.viewport = {1160.0F, 900.0F}, .resource_provider = std::make_shared<PreviewTestResources>()});
   const auto open = ui.Find(UiSelector::Key("open-settings"));
   const auto settings_panel = ui.Find(UiSelector::Key("settings-file-access"));
-  const auto full_access = ui.Find(UiSelector::Key("settings-local-full-access"));
   const auto permissions = [&] {
     open.Tap();
     ui.Find(UiSelector::Key("settings-section-permissions")).Tap();
@@ -8499,17 +8483,15 @@ void VerifyLocalFiles(const File& root, bool launch_page = false) {
   };
   Wait(ui, [&] { return runtime && open.Exists(); }, "Settings did not mount");
   permissions();
-  full_access.Tap();
-  TapFormButton(ui, "Allow");
-  Wait(ui, [&] { return !ui.Find(ButtonText("Allow")).Exists(); }, "The access confirmation did not close");
+  SelectExecutionMode(ui, "Full Access");
   ui.Pump(250ms);
   save_and_close();
   ui.Find(UiSelector::Key("new-conversation")).Tap();
   ChooseDraftAssistant(ui, "Code");
   SendNewConversation(ui, "Local files: edit and search");
   Wait(ui, [&] { return ShowsText(ui, "Local file request completed."); }, "Standalone file tool sequence did not complete", 20s);
-  if (!ui.Find(UiSelector::Key("run-global-full-access")).Exists() || ui.Find(UiSelector::Key("run-permissions")).Exists())
-    throw std::runtime_error("Standalone full file access still showed a separate permission selector");
+  if (!ui.Find(UiSelector::Key("run-permissions")).Find(UiSelector::Text("Full Access")).Exists())
+    throw std::runtime_error("The standalone session did not show the global execution mode");
   const auto written = directory.Child("new");
   CheckText(written.Child("renamed.txt"), "edited content\n");
   if (written.Child("original.txt").Exists() || written.Child("copy.txt").Exists())
@@ -8523,7 +8505,7 @@ void VerifyLocalFiles(const File& root, bool launch_page = false) {
   if (summary->workspace) throw std::runtime_error("The file tools bound the standalone conversation to a workspace");
 
   permissions();
-  full_access.Tap();
+  SelectExecutionMode(ui, "Ask");
   save_and_close();
   ui.Find(UiSelector::Key("new-conversation")).Tap();
   SendNewConversation(ui, "Local files: use authorized directory");
@@ -8695,7 +8677,7 @@ private:
   bool search_enabled_;
 };
 
-void VerifyHostTools(const File& root, std::string url) {
+void VerifyHostTools(const File& root, std::string url, bool full_access = false) {
   const auto workspace = root.Child("project");
   if (!workspace.CreateDirectories()) throw std::runtime_error("Could not create the host tools workspace");
   std::vector<HostToolCase> cases{
@@ -8717,6 +8699,10 @@ void VerifyHostTools(const File& root, std::string url) {
         {"Denied page", "web_fetch", "Read a web page", {{"url", url + "/denied"}}, true},
     });
   }
+  if (full_access) {
+    WriteFixture(root.Child("settings.json"), R"({"file_access":{"mode":"full-access","directories":[],"revision":"fixture-full"}})");
+    std::erase_if(cases, [](const auto& scenario) { return scenario.denied; });
+  }
   kit::ModelRegistration model{{{"host-tools-fixture"}, 1}, {"fixture", "host-tools", "script", {}},
       std::make_shared<HostToolModel>(cases, !url.empty())};
   bool done = false;
@@ -8732,17 +8718,22 @@ void VerifyHostTools(const File& root, std::string url) {
                 .initial = kit::SendInput{.text = scenario.name}}));
             auto session = LiveTake(co_await runtime->Sessions().OpenAsync(std::get<kit::SessionCreated>(created.outcome).session));
             const auto subscription = co_await LiveObserve(session);
-            const auto approval = co_await LiveInteraction(session, scenario.approval);
-            const auto& detail = std::get<kit::ToolApproval>(approval.body).preview.summary;
-            const auto field = scenario.arguments.contains("command") ? "command" : scenario.arguments.contains("query") ? "query" : "url";
-            if (detail.find(scenario.arguments.at(field).get<std::string>()) == std::string::npos || workspace.Child("denied.txt").Exists() ||
-                (scenario.name == "PowerShell process result" && workspace.Child("approved.txt").Exists()))
-              throw std::runtime_error("The user could not review the exact request before the action");
-            if (scenario.denied) {
-              LiveTake(co_await session->SubmitAsync(kit::NewCommandId(), {approval.id, approval.version, kit::ApprovalDecision::Deny}));
-            } else {
-              co_await LiveApprove(session, approval);
+             if (!full_access) {
+               const auto approval = co_await LiveInteraction(session, scenario.approval);
+               const auto& detail = std::get<kit::ToolApproval>(approval.body).preview.summary;
+               const auto field = scenario.arguments.contains("command") ? "command" : scenario.arguments.contains("query") ? "query" : "url";
+               if (detail.find(scenario.arguments.at(field).get<std::string>()) == std::string::npos || workspace.Child("denied.txt").Exists() ||
+                   (scenario.name == "PowerShell process result" && workspace.Child("approved.txt").Exists()))
+                 throw std::runtime_error("The user could not review the exact request before the action");
+               if (scenario.denied) {
+                 LiveTake(co_await session->SubmitAsync(kit::NewCommandId(), {approval.id, approval.version, kit::ApprovalDecision::Deny}));
+               } else {
+                 co_await LiveApprove(session, approval);
+               }
             }
+             if (full_access && std::ranges::any_of(session->Snapshot()->interactions, [](const auto& interaction) {
+                   return std::holds_alternative<kit::ToolApproval>(interaction.body);
+                 })) throw std::runtime_error("Full Access requested another host tool approval");
             if (scenario.timed_out) {
               const auto deadline = std::chrono::steady_clock::now() + 20s;
               while (session->Snapshot()->summary.active_run && std::chrono::steady_clock::now() < deadline) co_await Delay(25ms);
@@ -8773,7 +8764,7 @@ void VerifyHostTools(const File& root, std::string url) {
     throw std::runtime_error("Standalone PowerShell did not write to its own task directory");
 }
 
-void VerifyToolAutoReview(const File& root, bool include_timeout) {
+void VerifyToolAutoReview(const File& root, bool include_timeout, bool full_access = false) {
   using namespace agentkit_preview;
   using Outcome = kit::ToolReviewOutcome;
   struct ReviewCase {
@@ -8789,8 +8780,8 @@ void VerifyToolAutoReview(const File& root, bool include_timeout) {
   const auto add = [&](std::string operation, bool timeout) {
     for (const auto& [suffix, outcome] : {std::pair{"allowed", Outcome::Approved},
              {"denied", Outcome::Denied}, {"manual", Outcome::Escalated}}) {
-      if (timeout && outcome != Outcome::Escalated) continue;
-      const auto marker = operation + (timeout ? "-timeout" : "-" + std::string(suffix));
+      if ((timeout && outcome != Outcome::Escalated) || (full_access && outcome != Outcome::Approved)) continue;
+      const auto marker = operation + (full_access ? "-full-access" : timeout ? "-timeout" : "-" + std::string(suffix));
       const auto path = marker + ".txt";
       std::string action;
       const char* tool;
@@ -8820,8 +8811,10 @@ void VerifyToolAutoReview(const File& root, bool include_timeout) {
           std::move(arguments), outcome == Outcome::Denied});
     }
   };
-  add("file", false);
-  add("powershell", false);
+  if (!full_access) {
+    add("file", false);
+    add("powershell", false);
+  }
   add("mcp", false);
   if (include_timeout) add("file", true);
 
@@ -8849,7 +8842,7 @@ void VerifyToolAutoReview(const File& root, bool include_timeout) {
         auto created = LiveTake(co_await runtime->Sessions().CreateAsync(kit::NewCommandId(), {
             .options = {.agent = CodeAgent, .project = project, .workspace = workspace_id, .title = check.marker},
             .initial = kit::SendInput{.text = call.name},
-            .user_start = {.execution_profile = ReviewProfile}}));
+            .user_start = {.execution_profile = full_access ? FullAccessProfile : ReviewProfile}}));
         auto session = LiveTake(co_await runtime->Sessions().OpenAsync(std::get<kit::SessionCreated>(created.outcome).session));
         const auto observed = co_await LiveObserve(session);
         std::optional<kit::InteractionSnapshot> approval;
@@ -8864,6 +8857,13 @@ void VerifyToolAutoReview(const File& root, bool include_timeout) {
         co_await LiveRunCompleted(session, 25s);
         const auto snapshot = session->Snapshot();
         const auto used = std::ranges::find_if(snapshot->tools, [&](const auto& tool) { return tool.tool.id.value == call.tool; });
+        if (full_access) {
+          if (!effect_observed() || used == snapshot->tools.end() || used->state != kit::ToolCallState::Succeeded ||
+              used->review || std::ranges::any_of(snapshot->interactions, [](const auto& item) {
+                return std::holds_alternative<kit::ToolApproval>(item.body);
+              })) throw std::runtime_error("Full Access did not run the enabled MCP tool directly");
+          continue;
+        }
         if (used == snapshot->tools.end() || !used->review || used->review->plan != used->plan ||
             used->review->reviewer != "ganwork.tool-review.model/v1" || used->review->outcome != check.outcome ||
             (check.timeout && used->review->reason != "Tool review timed out"))
@@ -8909,18 +8909,18 @@ void VerifyNativeDirectoryPicker(const File& root) {
             const auto app = UseApplication();
             try {
               auto runtime = LiveTake(std::move(started));
-              const auto title = UseService<Resources>()->GetString(::app::strings::ui_local_choose_directory);
               for (const auto* prompt : {"Local files: pick directory", "Local files: pick directory and cancel"}) {
                 const auto created = LiveTake(co_await runtime->Sessions().CreateAsync(kit::NewCommandId(), {
                     .options = {.agent = agentkit_preview::CodeAgent, .title = prompt}, .initial = kit::SendInput{.text = prompt}}));
                 const auto id = std::get<kit::SessionCreated>(created.outcome).session;
                 const auto session = LiveTake(co_await runtime->Sessions().OpenAsync(id));
                 const auto watching = co_await LiveObserve(session);
-                const auto approval = co_await LiveInteraction(session, title);
                 std::cout << (prompt == std::string_view{"Local files: pick directory"} ? "Select " + folder.Path() : "Cancel the picker")
                           << std::endl;
-                co_await LiveApprove(session, approval);
                 co_await LiveRunCompleted(session, 120s);
+                 if (std::ranges::any_of(session->Snapshot()->interactions, [](const auto& interaction) {
+                       return std::holds_alternative<kit::ToolApproval>(interaction.body);
+                     })) throw std::runtime_error("Opening the directory picker showed an extra approval");
                 if (session->Snapshot()->summary.workspace)
                   throw std::runtime_error("Directory selection bound the standalone conversation");
               }
@@ -11110,9 +11110,11 @@ void VerifyLocalization(const File& root) {
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
-  if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--tool-auto-review") {
+  if ((argc == 3 || argc == 4) && (std::string_view(argv[1]) == "--tool-auto-review" ||
+      std::string_view(argv[1]) == "--mcp-full-access")) {
     try {
-      VerifyToolAutoReview(File(std::filesystem::absolute(std::filesystem::u8path(argv[2])).u8string()), argc == 4);
+      VerifyToolAutoReview(File(std::filesystem::absolute(std::filesystem::u8path(argv[2])).u8string()), argc == 4,
+          std::string_view(argv[1]) == "--mcp-full-access");
       return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
   }
@@ -11142,9 +11144,11 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  if ((argc == 3 || argc == 4) && std::string_view(argv[1]) == "--host-tools") {
+  if ((argc == 3 || argc == 4) && (std::string_view(argv[1]) == "--host-tools" ||
+      std::string_view(argv[1]) == "--host-tools-full-access")) {
     try {
-      VerifyHostTools(File(std::filesystem::absolute(std::filesystem::u8path(argv[2])).u8string()), argc == 4 ? argv[3] : "");
+      VerifyHostTools(File(std::filesystem::absolute(std::filesystem::u8path(argv[2])).u8string()), argc == 4 ? argv[3] : "",
+          std::string_view(argv[1]) == "--host-tools-full-access");
       std::cout << "Native PowerShell and web tools passed their approval cases.\n";
       return 0;
     } catch (const std::exception& error) {

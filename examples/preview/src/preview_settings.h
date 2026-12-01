@@ -28,7 +28,7 @@ struct PreviewSettings {
   bool operator==(const PreviewSettings&) const = default;
 };
 
-huxerui::agentkit::Async<PreviewSettings> ReadPreviewSettings(huxerui::File file);
+huxerui::agentkit::Async<PreviewSettings> ReadPreviewSettings(huxerui::File file, PermissionMode default_mode = PermissionMode::Ask);
 huxerui::agentkit::Async<void> SavePreviewSettings(huxerui::File file, PreviewSettings settings);
 void ClearRetiredModelRoles(PreviewSettings& settings, const RunSettings& models);
 std::string WithReplyPreferences(std::string instructions, const PreviewSettings& settings);

@@ -1209,42 +1209,28 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
   auto runtime = kit::AgentRuntime::Create({
       .tasks = tasks,
       .principal = [] { return kit::AgentResult<kit::PrincipalId>::Success(preview_user); },
-      .access = [settings, workspaces, local_files, review_user_comparisons
+      .access = [workspaces, local_files, review_user_comparisons
 #ifdef _WIN32
                  , web_search_available
 #endif
                  ](kit::PolicyRequest request) -> kit::Async<kit::PolicyDecision> {
         using Result = kit::AgentResult<kit::PolicyDecision>;
-        const auto decide = [&request](kit::PolicyDecision decision) {
-          return Result::Success(agentkit_preview::RouteToolReview(request, std::move(decision)));
-        };
+        using kit::AccessDecision;
         if (review_user_comparisons && request.capability == kit::Capability::CreateComparison &&
             request.operation != kit::JsonValue{}) {
           co_return kit::AgentResult<kit::PolicyDecision>::Success({kit::AccessDecision::RequireConfirmation, {}});
         }
-        if (request.capability == kit::Capability::ActivateSkill && request.skill &&
-            (request.skill->source == agentkit_preview::PreviewSkills || request.skill->source == agentkit_preview::ImportedSkills) &&
-            request.actor.kind == kit::ActionParty::Kind::Agent) {
-          co_return kit::AgentResult<kit::PolicyDecision>::Success({kit::AccessDecision::RequireConfirmation, {}});
-        }
+        if (request.capability == kit::Capability::ReworkArtifact && request.plan)
+          co_return Result::Success({AccessDecision::RequireConfirmation, {}});
+        if (request.capability == kit::Capability::UseRunConfiguration && request.agent && request.agent->id == agentkit_preview::CodeAgent &&
+            request.run_configuration && request.run_configuration->model == agentkit_preview::DemoModel)
+          co_return Result::Failure({.code = kit::ErrorCode::Unsupported, .message = "Choose a configured model for the code assistant"});
         const auto tool = request.tool ? request.tool->id : kit::ToolId{};
-        if (request.tool && request.tool->catalog && request.tool->catalog->value.starts_with("ganwork.mcp/")) {
-          auto decision = request.actor.principal != preview_user ? kit::AccessDecision::Deny :
-              request.capability == kit::Capability::ExecuteTool ? kit::AccessDecision::RequireConfirmation : kit::AccessDecision::Allow;
-          co_return decide({decision, {}});
-        }
 #ifdef _WIN32
-        if (agentkit_preview::HostToolLabel(tool)) {
-          auto decision = kit::AccessDecision::Allow;
-          if (request.actor.principal != preview_user || (tool == agentkit_preview::WebSearch && !web_search_available))
-            decision = kit::AccessDecision::Deny;
-          else if (request.capability == kit::Capability::ExecuteTool)
-            decision = kit::AccessDecision::RequireConfirmation;
-          co_return decide({decision, {}});
-        }
+        if (tool == agentkit_preview::WebSearch && !web_search_available) co_return Result::Success({AccessDecision::Deny, {}});
 #endif
-        if (agentkit_preview::IsLocalFileTool(tool))
-          co_return decide(local_files->Decide(request));
+        if (request.tool && request.actor.principal != preview_user)
+          co_return Result::Success({AccessDecision::Deny, "Tool access belongs to another user"});
         const auto workspace = request.workspace ? workspaces->Find(*request.workspace) : std::nullopt;
         const bool workspace_available = workspace && workspace->NativeFolder();
         if (agentkit_preview::IsWorkspaceTool(tool) && !workspace_available &&
@@ -1252,8 +1238,17 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
           co_return kit::AgentResult<kit::PolicyDecision>::Failure({
               .code = kit::ErrorCode::PermissionDenied, .message = "Choose a native workspace for this conversation"});
         }
-        const bool needs_confirmation = request.capability == kit::Capability::ExecuteTool &&
-            request.tool && tool != agentkit_preview::CollaborationActivity &&
+        if (request.capability != kit::Capability::ExecuteTool || !request.invocation)
+          co_return Result::Success({AccessDecision::Allow, {}});
+        const auto permissions = local_files->Current();
+        const auto& call = *request.invocation;
+        const bool requires_human = tool == agentkit_preview::ConfirmPreview ||
+            (agentkit_preview::IsCodePatchTool(tool) && std::ranges::any_of(request.sources, [](const auto& source) {
+              const auto* resource = std::get_if<kit::ResourceRef>(&source.source);
+              return resource && resource->version.starts_with(agentkit_preview::CodeEditorVersionPrefix);
+            }));
+        const bool needs_approval = agentkit_preview::IsLocalFileTool(tool) ? local_files->NeedsApproval(call, *permissions) :
+            tool != agentkit_preview::CollaborationActivity &&
             tool != agentkit_preview::UpdateRunPlan &&
             tool != agentkit_preview::GeneratePresentation && tool != agentkit_preview::ReadCodeFiles &&
             tool != agentkit_preview::ReadWorkspaceFiles && tool != agentkit_preview::ListWorkspaceFiles &&
@@ -1261,9 +1256,7 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
             tool != agentkit_preview::ReadDesign && tool != agentkit_preview::PublishDesign &&
             tool != agentkit_preview::ReadReport && tool != agentkit_preview::PrepareReleaseOutline &&
             tool != agentkit_preview::PublishReportChart;
-        auto decision = settings->Decide(request, needs_confirmation, workspace_available, local_files->Current()->full_access);
-        if (!decision.Succeeded()) co_return decision;
-        co_return decide(std::move(decision).Value());
+        co_return Result::Success(agentkit_preview::RouteToolReview(request, permissions->mode, needs_approval, requires_human));
       },
       .tool_reviewer = agentkit_preview::MakeToolReviewer(files.exports, std::move(review_model), runtime_ref),
       .tool_resources = [presentations = agentkit_preview::PresentationResources(files, runtime_ref),
@@ -1639,7 +1632,9 @@ std::shared_ptr<PreviewService> InstallPreview(ApplicationContext& context, std:
         service->mcp = std::make_shared<agentkit_preview::McpConnections>(data.Child("mcp-catalogs"));
         auto skills_restored = co_await service->imported_skills->Restore();
         if (!skills_restored.Succeeded()) service->model_configuration_error = skills_restored.Error().message;
-        auto preferences = co_await agentkit_preview::ReadPreviewSettings(*service->settings_file);
+        const auto default_mode = service->navigation->auto_review_new_conversations ?
+            agentkit_preview::PermissionMode::AutoReview : agentkit_preview::PermissionMode::Ask;
+        auto preferences = co_await agentkit_preview::ReadPreviewSettings(*service->settings_file, default_mode);
         if (preferences.Succeeded()) {
           service->settings = preferences.Value();
           service->local_files->Apply(preferences.Value().file_access);
@@ -1731,8 +1726,8 @@ std::shared_ptr<PreviewService> InstallPreview(ApplicationContext& context, std:
               caps.file_input |= running.file_input;
             }
             auto additions = PreviewComposerAddAction(host, selection_agent, next, sources, caps);
-            return agentkit_preview::RunSettingsControls(host->run_settings, next, selection_agent, {}, {},
-                {}, std::move(additions), AddModelAction(host), false);
+            return agentkit_preview::RunSettingsControls(host->run_settings, next, selection_agent,
+                {}, std::move(additions), AddModelAction(host));
           }, [settings](const kit::RunStartBinding& binding) {
             return UseService<Resources>()->GetString(settings->ModelLabel(binding.model));
           }};
@@ -2525,7 +2520,6 @@ View PreviewShell() {
   const auto assistant_index = found_assistant == draft_assistants.end() ? 0U :
       static_cast<std::size_t>(found_assistant - draft_assistants.begin());
   const auto new_agent = draft_assistants[assistant_index];
-  const auto default_profile = service->navigation->auto_review_new_conversations ? agentkit_preview::ReviewProfile : agentkit_preview::AskProfile;
   const bool can_focus_draft = ready.Get() && !selected->conversation && !showing_pending.Get() && !navigation_open.Get();
   Lifecycle([focus_draft, draft_input, draft_focused, can_focus_draft] {
     if (!can_focus_draft || !focus_draft.Get()) return;
@@ -2660,7 +2654,7 @@ View PreviewShell() {
     auto id = target.session;
     select_session(std::move(id), std::move(target));
   };
-  const auto create = [service, tasks, ready, entry = current_draft, new_agent, default_profile, open_session, selecting, workspace_id] {
+  const auto create = [service, tasks, ready, entry = current_draft, new_agent, open_session, selecting, workspace_id] {
     if (!ready.Get() || entry.creating.Get() || entry.text->composition ||
         (entry.text->text.empty() && entry.sources->attachments.empty())) return;
     const auto code = new_agent == agentkit_preview::CodeAgent;
@@ -2673,7 +2667,7 @@ View PreviewShell() {
     }
     const auto draft_start = entry.start.Get();
     auto start = draft_start;
-    if (!start.execution_profile) start.execution_profile = default_profile;
+    start.execution_profile = agentkit_preview::PermissionProfile(service->settings->file_access.mode);
     start.model = service->run_settings->CurrentModel(start.model);
     if (!start.model && (code || service->run_settings->HasRetiredDefault(new_agent)))
       start.model = service->run_settings->DefaultModel(new_agent);
@@ -2709,15 +2703,10 @@ View PreviewShell() {
         entry.start = kit::UserRunOptions{};
         entry.group = std::nullopt;
       }
-      const auto profile = draft_start.execution_profile;
-      const bool remember_profile = profile == agentkit_preview::AskProfile || profile == agentkit_preview::ReviewProfile;
-      const bool auto_review = profile == agentkit_preview::ReviewProfile;
       const auto navigation = service->navigation.Get();
-      if (!service->navigation_edits.empty() || navigation.last_assistant != agent ||
-          (remember_profile && navigation.auto_review_new_conversations != auto_review)) {
-        EditNavigation(service, [agent, remember_profile, auto_review](NavigationPreferences& preferences) {
+      if (!service->navigation_edits.empty() || navigation.last_assistant != agent) {
+        EditNavigation(service, [agent](NavigationPreferences& preferences) {
           preferences.last_assistant = agent;
-          if (remember_profile) preferences.auto_review_new_conversations = auto_review;
           return kit::AgentResult<void>::Success();
         });
       }
@@ -3160,7 +3149,6 @@ View PreviewShell() {
               [service, goal_session, next = composer.next, skills = composer.skills,
                error = composer.preference_error, sources = composer.sources](
                   const kit::SessionSummary& summary, std::optional<kit::RunStartBinding> current) {
-                const auto folder = summary.workspace ? service->workspaces->Find(*summary.workspace) : std::nullopt;
                 std::vector<View> actions;
                 auto caps = service->run_settings->Capabilities(next->model, summary.agent.id);
                 if (current) {
@@ -3174,10 +3162,9 @@ View PreviewShell() {
                   actions.push_back(std::move(*add));
                 if (summary.agent.id == agentkit_preview::GeneralAgent || (service->imported_skills && service->imported_skills->HasEnabled()))
                   actions.push_back(agentkit_preview::SkillPicker(service->runtime, {summary.id}, skills));
-                auto controls = agentkit_preview::RunSettingsControls(service->run_settings, next, summary.agent.id, summary.workspace,
-                    folder ? folder->NativeFolder() : std::nullopt,
+                auto controls = agentkit_preview::RunSettingsControls(service->run_settings, next, summary.agent.id,
                     std::move(save_preference), Flow(std::move(actions)).With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Center)),
-                    AddModelAction(service), true, service->settings->file_access.full_access);
+                    AddModelAction(service), service->settings->file_access.mode);
                 if (error.Get().empty()) return controls;
                 return View(Column{std::move(controls), Text(error.Get(), TextRole::Label)}.With(Spacing(4.0F)));
               },
@@ -3428,9 +3415,8 @@ View PreviewShell() {
             .With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Center));
         else draft_action = std::move(*add);
       }
-      controls = agentkit_preview::RunSettingsControls(service->run_settings, new_start, new_agent, workspace_id,
-          native_workspace, {}, std::move(draft_action), AddModelAction(service), true, service->settings->file_access.full_access,
-          default_profile);
+      controls = agentkit_preview::RunSettingsControls(service->run_settings, new_start, new_agent,
+          {}, std::move(draft_action), AddModelAction(service), service->settings->file_access.mode);
     }
     const auto send_available = [ready, draft, new_sources, code, service, native_workspace] {
       const bool code_ready = service->code_available.Get() && (local_file_tools_available || native_workspace.has_value());

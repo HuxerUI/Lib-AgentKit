@@ -55,9 +55,10 @@ def verify(executable, root, real_profile):
             elif method == "tools/call":
                 assert request["params"]["name"] == "record_review"
                 marker = request["params"]["arguments"]["marker"]
-                assert marker in ("mcp-allowed", "mcp-manual"), "A denied MCP operation reached the server"
+                assert marker in ("mcp-allowed", "mcp-manual", "mcp-full-access"), "A denied MCP operation reached the server"
                 calls.append(marker)
-                (root / (marker + ".called")).write_text("recorded", encoding="utf-8")
+                output = root / "full" if marker == "mcp-full-access" else root
+                (output / (marker + ".called")).write_text("recorded", encoding="utf-8")
                 result = {"content": [], "structuredContent": {"recorded": marker}, "resultType": "complete"}
             else:
                 raise ValueError("Unexpected MCP method")
@@ -84,10 +85,12 @@ def verify(executable, root, real_profile):
         profile.update({"profile_id": "tool-review-acceptance", "revision": 1})
         (root / "models").mkdir()
         (root / "models" / "review.json").write_text(json.dumps(profile), encoding="utf-8")
-        (root / "settings.json").write_text(json.dumps({
+        settings = {
             "review_model": {"id": profile["profile_id"], "version": profile["revision"]},
+            "file_access": {"mode": "auto-review", "directories": [], "revision": "fixture-review"},
             "mcp_servers": [{"id": "1", "name": "Review fixture", "url": base + "/mcp"}],
-        }), encoding="utf-8")
+        }
+        (root / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
@@ -95,12 +98,19 @@ def verify(executable, root, real_profile):
             if not real_profile:
                 args.append("with-timeout")
             result = subprocess.run(args, timeout=180, check=False)
+            if result.returncode == 0:
+                full = root / "full"
+                full.mkdir()
+                settings["file_access"]["mode"] = "full-access"
+                settings.pop("review_model")
+                (full / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+                result = subprocess.run([executable, "--mcp-full-access", str(full)], timeout=60, check=False)
         finally:
             server.shutdown()
             worker.join()
     if result.returncode:
         return result.returncode
-    if errors or calls != ["mcp-allowed", "mcp-manual"]:
+    if errors or calls != ["mcp-allowed", "mcp-manual", "mcp-full-access"]:
         raise RuntimeError(f"Unexpected MCP execution markers: {calls}, errors: {errors}")
     if not real_profile:
         expected = [f"{tool}-{case}" for tool in ("file", "powershell", "mcp")

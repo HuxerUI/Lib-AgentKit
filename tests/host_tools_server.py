@@ -51,6 +51,9 @@ def verify(executable, root):
     environment.pop("GANWORK_WEB_SEARCH_API_KEY", None)
     environment.pop("GANWORK_WEB_SEARCH_ENDPOINT", None)
     (root / "no-search").mkdir()
+    (root / "no-search" / "settings.json").write_text(json.dumps({
+        "file_access": {"full_access": True, "directories": [], "revision": "legacy-file-access"},
+    }), encoding="utf-8")
     subprocess.run([executable, "--host-tools", str(root / "no-search")], env=environment, timeout=60, check=True)
 
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
@@ -62,13 +65,16 @@ def verify(executable, root):
         try:
             subprocess.run([executable, "--host-tools", str(root / "with-search"), base],
                            env=environment, timeout=60, check=True)
+            (root / "full-access").mkdir()
+            subprocess.run([executable, "--host-tools-full-access", str(root / "full-access"), base],
+                           env=environment, timeout=60, check=True)
         finally:
             server.shutdown()
             worker.join()
 
     expected = [("/search", {"q": ["GanWork \u6d4b\u8bd5 + &"], "count": ["1"]}, token),
                 ("/page", {}, None), ("/redirect", {}, None)]
-    if calls != expected:
+    if calls != expected * 2:
         raise RuntimeError(f"Unexpected web requests: {calls}")
 
 

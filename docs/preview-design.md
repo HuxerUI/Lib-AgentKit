@@ -8,17 +8,23 @@ Preview 的主题、设置、助手定义、工具及业务视图由参考应用
 | --- | --- | --- |
 | 工作区、归类、新建与标题 | [导航、新建与工作区](design.md#导航新建与工作区) | [导航与工作区](api-design.md#preview-导航与工作区) · [创建和首条消息](api-design.md#创建和首条消息) · [会话标题](api-design.md#会话标题) |
 | 会话菜单、复制与 worktree | [会话菜单、复制与删除](design.md#会话菜单复制与删除) | [复制会话与 worktree](api-design.md#复制会话与-worktree) |
-| 模型、权限和运行中发送 | [输入、模型与权限](design.md#输入模型与权限) | [模型与权限选择](api-design.md#preview-的模型与权限选择) · [审批预设](api-design.md#审批预设的宿主绑定) · [运行中发送与补充](api-design.md#运行中发送与补充) |
+| 模型、权限和运行中发送 | [GanWork 执行模式](#ganwork-执行模式) · [输入和运行中发送](design.md#输入模型与权限) | [审批预设](api-design.md#审批预设的宿主绑定) · [运行中发送与补充](api-design.md#运行中发送与补充) |
 | 审阅、选区和旁聊 | [审阅、引用与旁聊](design.md#审阅引用与旁聊) | [审阅与待办](api-design.md#preview-导航与工作区) · [来源选区与旁聊](api-design.md#来源选区与旁聊) |
 | 分叉候选与采纳 | [分叉方案审阅与应用](design.md#分叉方案审阅与应用) | [分叉审阅和合入](api-design.md#分叉审阅和合入) |
 | 持续目标和跨领域协作 | [持续目标与共享上下文](design.md#持续目标任务依赖与项目共享上下文) · [完整版端到端验收](design.md#完整版端到端验收) | [跨会话协作与子 Run](api-design.md#跨会话协作与子-run) · [Goal 宿主界面](api-design.md#goal-模式的宿主界面) |
 | 失败行为、验收与实施 | [首版端到端验收](design.md#首版端到端验收) · [实施顺序](design.md#实施顺序) | [失败与重试](api-design.md#失败与重试表) · [端到端用例](api-design.md#端到端用例) |
 
+## GanWork 执行模式
+
+设置中的执行模式适用于所有对话。先询问模式让已授权的读取直接执行，需审批的调用按具体计划等待用户。自动审阅可先审阅文件写入、命令、MCP 和导出计划，无法判断或超时时转人工。完全访问免去这些工具的逐次审批。用户需明确确认扩展的权限，旧版本地文件授权不会自动扩展到命令、网络和 MCP。
+
+工具执行前重新检查当前权限。目录路径有歧义时直接打开目录选择器。未保存草稿、产物返工与候选采纳仍审阅具体内容。已启用的 Skill 可以直接使用，其工具仍按当前模式执行。
+
 ## Windows 原生工具
 
-GanWork 使用现有工具审批确认 PowerShell 命令、搜索词和页面地址。PowerShell 默认在当前项目目录运行，独立对话使用任务专属目录。命令以当前 Windows 账户运行，审批会显示命令和工作目录。
+PowerShell 默认在当前项目目录运行，独立对话使用任务专属目录。命令以当前 Windows 账户运行，审批时展示命令和工作目录。
 
-启动 GanWork 前设置 `GANWORK_WEB_SEARCH_API_KEY` 可启用 Brave 网页搜索。兼容的 HTTPS 服务可通过 `GANWORK_WEB_SEARCH_ENDPOINT` 指定完整搜索端点。页面读取可直接打开 HTTP(S) 文本内容，包含重定向的请求需要另行审批目标地址。
+启动 GanWork 前设置 `GANWORK_WEB_SEARCH_API_KEY` 可启用 Brave 网页搜索。兼容的 HTTPS 服务可通过 `GANWORK_WEB_SEARCH_ENDPOINT` 指定完整搜索端点。先询问和自动审阅模式下，网页工具仍向用户展示外发的查询或 URL。完全访问免逐次审批，重定向的目标地址需要单独请求。
 
 ## 会话时间线设计
 
