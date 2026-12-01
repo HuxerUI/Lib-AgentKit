@@ -990,8 +990,10 @@ SessionData* RuntimeState::FinishGoalRun(const RunSnapshot& run) {
     view.reason = "Goal budget exhausted";
     ++view.revision;
   } else if (!run.parent && run.goal == view.ref && view.state == GoalState::Active && run.session == session.summary.id) {
-    view.state = GoalState::Blocked;
-    view.reason = run.failure ? run.failure->message : "Goal is waiting for evidence or additional input";
+    if (run.trigger != RunTrigger::Goal || run.state != RunState::Succeeded || !run.result || !run.result->continue_goal) {
+      view.state = GoalState::Blocked;
+      view.reason = run.failure ? run.failure->message : "Goal is waiting for evidence or additional input";
+    }
     ++view.revision;
   }
   return &session;

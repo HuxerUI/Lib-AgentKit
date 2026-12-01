@@ -236,6 +236,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
             examples/preview/src/code_tools.cpp
             examples/preview/src/code_tests.cpp
             examples/preview/src/code_workflow.cpp
+            examples/preview/src/code_goal.cpp
             examples/preview/src/design.cpp
             examples/preview/src/design_view.cpp
             examples/preview/src/fork_review_view.cpp
@@ -305,6 +306,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
     add_test(NAME huxerui_agentkit_workspace_tools_tests COMMAND huxerui_agentkit_preview_tests --workspace-tools)
     add_test(NAME huxerui_agentkit_code_task_plan_tests COMMAND huxerui_agentkit_preview_tests --code-task-plan)
     add_test(NAME huxerui_agentkit_general_task_plan_tests COMMAND huxerui_agentkit_preview_tests --general-task-plan)
+    add_test(NAME huxerui_agentkit_code_goal_tests COMMAND huxerui_agentkit_preview_tests --code-goal)
     add_test(NAME huxerui_agentkit_local_files_tests COMMAND huxerui_agentkit_preview_tests --local-files)
     if (HUXERUI_AGENTKIT_TEST_BROWSER)
         add_test(NAME huxerui_agentkit_goal_completion_revision_tests COMMAND huxerui_agentkit_preview_tests --goal-completion-revision)

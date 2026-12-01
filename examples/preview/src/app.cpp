@@ -5,6 +5,7 @@
 #include "code_tools.h"
 #include "attachment_imports.h"
 #include "code_tests.h"
+#include "code_goal.h"
 #include "code_workflow.h"
 #include "conversation_collaboration.h"
 #include "design.h"
@@ -40,6 +41,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <ranges>
 #include <set>
 #include <variant>
 #include <nlohmann/json.hpp>
@@ -1300,8 +1302,11 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
         }
         co_return Result::Failure({.code = kit::ErrorCode::NotFound, .message = "Project directory is unavailable"});
       },
-      .verify = [runtime_ref, workspaces, files](kit::VerificationRequest request) {
-        return agentkit_preview::VerifyWorkspaceRelease(runtime_ref->lock(), workspaces, files, std::move(request));
+      .verify = [runtime_ref, workspaces, files](kit::VerificationRequest request) -> kit::Async<kit::VerificationResult> {
+        const kit::GoalDefinition definition{.completion_conditions = request.conditions};
+        if (std::holds_alternative<kit::GoalRef>(request.subject) && !agentkit_preview::IsWorkspaceRelease(definition))
+          co_return co_await agentkit_preview::VerifyCodeGoal(runtime_ref->lock(), *workspaces, std::move(request));
+        co_return co_await agentkit_preview::VerifyWorkspaceRelease(runtime_ref->lock(), workspaces, files, std::move(request));
       },
       .artifact_store = agentkit_preview::WithLocalPages(agentkit_preview::WithAttachmentImports(agentkit_preview::WithWorkspaceEvidence(
           agentkit_preview::WithDesignArtifacts(agentkit_preview::PresentationArtifactStore(files), designs), evidence),
@@ -1428,7 +1433,7 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
             .instructions = instructions("Use the linked project directory when specified. Respect the approvals for local paths."),
             .model = std::move(code_provider), .tools = std::move(tools), .context = {agentkit_preview::CodeEditorContext},
             .collaboration_targets = std::move(targets),
-            .capabilities = {kit::Capability::ReadGoal, kit::Capability::ReadProject, kit::Capability::ManageTask,
+            .capabilities = {kit::Capability::ReadGoal, kit::Capability::CompleteGoal, kit::Capability::ReadProject, kit::Capability::ManageTask,
                 kit::Capability::DiscoverSession, kit::Capability::ReadSession, kit::Capability::CreateSession,
                 kit::Capability::SendMessage, kit::Capability::Reply, kit::Capability::WaitForResult},
             .requires_model = {.text_stream = true, .structured_output = true}},
@@ -1663,6 +1668,21 @@ std::shared_ptr<PreviewService> InstallPreview(ApplicationContext& context, std:
             if (!std::filesystem::u8path(executable).is_absolute()) throw std::invalid_argument("Use an absolute CTest path");
             test_runner = File(executable);
           }
+#ifdef _WIN32
+          if (!test_runner) {
+            const auto path = Environment("PATH");
+            for (const auto entry : path | std::views::split(';')) {
+              const auto directory = std::filesystem::u8path(entry.begin(), entry.end());
+              if (!directory.is_absolute()) continue;
+              const auto candidate = directory / "ctest.exe";
+              std::error_code error;
+              if (std::filesystem::is_regular_file(candidate, error)) {
+                test_runner = File(candidate.u8string());
+                break;
+              }
+            }
+          }
+#endif
 #endif
         }
         service->workspace_evidence = data.Child("workspace-evidence");

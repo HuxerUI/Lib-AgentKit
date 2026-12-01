@@ -482,6 +482,12 @@ kit::AgentResult<kit::ToolExecutionResult> Execute(FileTool tool, kit::PreparedT
 
 } // namespace
 
+bool MatchesLocalFileVersion(const File& file, std::string_view expected) {
+  std::error_code error;
+  const auto current = FileVersion(fs::u8path(file.Path()), {file.Path()}, error);
+  return current && current->version == expected;
+}
+
 LocalFileAccess::LocalFileAccess(File temporary_directory)
     : task_files_(temporary_directory.Child("ganwork-task-files")) {}
 

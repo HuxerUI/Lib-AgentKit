@@ -274,7 +274,8 @@ kit::AgentResult<void> RegisterCodeTests(
     const std::shared_ptr<kit::AgentRuntime>& runtime, File executable, File logs, File evidence) {
   kit::ToolDefinition definition{
       .id = RunCodeTests, .version = 1, .description = "Run the workspace's configured CTest suite",
-      .input_schema = {JsonValue{JsonValue::Object{{"enum", JsonValue{JsonValue::Array{JsonValue{}, JsonValue{true}, VerifyCandidateTests}}}}}},
+      .input_schema = {JsonValue{JsonValue::Object{{"enum",
+          JsonValue{JsonValue::Array{JsonValue{}, JsonValue{true}, VerifyCandidateTests, VerifyCodeGoalTests}}}}}},
       .effect = kit::ToolEffect::ExternalSubmit,
       .prepare = [executable, weak = std::weak_ptr<kit::AgentRuntime>(runtime)](
                      kit::ToolPrepareContext context, kit::ToolRequest request) -> kit::Async<kit::PreparedChange> {
@@ -286,7 +287,31 @@ kit::AgentResult<void> RegisterCodeTests(
         kit::PreparedChange plan{.preview = {.title = "Run workspace tests", .summary = std::move(command)},
             .execution_data = JsonValue{executable.Path()}};
         const bool capture = request.arguments == JsonValue{true};
-        if (capture || request.arguments == VerifyCandidateTests) {
+        if (request.arguments == VerifyCodeGoalTests) {
+          auto owner = weak.lock();
+          if (!owner || !context.actor.session || !context.actor.run)
+            co_return Prepared::Failure({.code = kit::ErrorCode::InvalidState, .message = "The code goal Run is unavailable"});
+          auto session = co_await owner->Sessions().OpenAsync(*context.actor.session);
+          if (!session.Succeeded()) co_return Prepared::Failure(session.Error());
+          const auto snapshot = session.Value()->Snapshot();
+          if (!snapshot) co_return Prepared::Failure({.code = kit::ErrorCode::NotFound, .message = "The code goal session is unavailable"});
+          const auto run = std::ranges::find(snapshot->runs, *context.actor.run, &kit::RunSnapshot::id);
+          if (run == snapshot->runs.end() || !run->goal || run->trigger != kit::RunTrigger::Goal || run->agent.id != CodeAgent)
+            co_return Prepared::Failure({.code = kit::ErrorCode::Conflict, .message = "The implemented goal Run is unavailable"});
+          const auto prior = std::ranges::find_if(snapshot->runs | std::views::reverse, [&](const auto& entry) {
+            return entry.goal == run->goal && entry.trigger == kit::RunTrigger::Goal && entry.agent.id == CodeAgent &&
+                entry.state == kit::RunState::Succeeded && entry.result && entry.result->continue_goal && entry.result->structured;
+          });
+          if (prior == snapshot->runs.rend())
+            co_return Prepared::Failure({.code = kit::ErrorCode::Conflict, .message = "The implemented goal Run is unavailable"});
+          const auto& implementation = *prior->result->structured;
+          auto current = co_await RunWorker(VerifyWorkspaceVersions, File(cwd), implementation);
+          if (!current.Succeeded()) co_return Prepared::Failure(current.Error());
+          plan.preview.artifacts = prior->result->artifacts;
+          for (const auto& artifact : prior->result->artifacts) plan.inputs.push_back({artifact});
+          plan.execution_data = JsonValue{JsonValue::Object{{"executable", JsonValue{executable.Path()}},
+              {"implementation", implementation}, {"capture_png", JsonValue{false}}}};
+        } else if (capture || request.arguments == VerifyCandidateTests) {
           auto owner = weak.lock();
           if (!owner) co_return Prepared::Failure({.code = kit::ErrorCode::RuntimeClosed, .message = "Agent runtime closed"});
           kit::ArtifactRef artifact;
@@ -322,7 +347,7 @@ kit::AgentResult<void> RegisterCodeTests(
       .execute = [executable, logs, evidence](kit::ToolContext context, kit::PreparedToolCall call) -> kit::Async<kit::ToolExecutionResult> {
         const auto* fields = std::get_if<JsonValue::Object>(&call.change.execution_data.value);
         const bool capture = call.request.arguments == JsonValue{true};
-        const bool verify = capture || call.request.arguments == VerifyCandidateTests;
+        const bool verify = capture || call.request.arguments == VerifyCandidateTests || call.request.arguments == VerifyCodeGoalTests;
         if (static_cast<bool>(fields) != verify ||
             (fields && (!fields->contains("executable") || !fields->contains("implementation") ||
                 !fields->contains("capture_png") || fields->at("capture_png") != JsonValue{capture}))) {

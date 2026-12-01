@@ -82,4 +82,8 @@ huxerui::agentkit::AgentResult<void> RegisterCodeTools(
 huxerui::agentkit::AgentResult<void> VerifyWorkspaceVersions(
     const huxerui::File& root, const huxerui::agentkit::JsonValue& document);
 
+huxerui::agentkit::AgentResult<huxerui::agentkit::JsonValue> CaptureCodeGoalVersions(
+    const CodeWorkspace& workspace, huxerui::agentkit::RunId run,
+    const std::vector<huxerui::agentkit::ResourceRef>& outputs);
+
 } // namespace agentkit_preview

@@ -48,6 +48,8 @@ std::vector<huxerui::agentkit::ToolId> LocalFileTools();
 
 huxerui::agentkit::AgentResult<std::string> LocalDirectory(const huxerui::File& directory);
 
+bool MatchesLocalFileVersion(const huxerui::File& file, std::string_view expected);
+
 huxerui::agentkit::ToolResourceResolver LocalFileResources(std::shared_ptr<CodeWorkspaces> workspaces);
 
 bool IsLocalPageArtifact(const huxerui::agentkit::ArtifactRef& artifact);

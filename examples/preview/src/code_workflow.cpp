@@ -4,6 +4,7 @@
 
 #include "code_workflow.h"
 
+#include "code_goal.h"
 #include "code_tools.h"
 #include "code_tests.h"
 #include "design.h"
@@ -276,6 +277,12 @@ kit::Async<kit::RunCompletion> RunCode(
   if (checkpoint && checkpoint->stage == WorkspaceAnswerStage &&
       (checkpoint->schema_version == 1 || checkpoint->schema_version == 2))
     co_return co_await AnswerWithWorkspaceTools(context, checkpoint->state == JsonValue{true}, true, {}, checkpoint->schema_version == 2);
+  if (input.goal && input.trigger == kit::RunTrigger::Goal &&
+      (!checkpoint || checkpoint->stage.starts_with("code-goal-"))) {
+    auto allowed = co_await AllowsWorkspaceTools(context, CodeAgent, runtime, *settings);
+    if (!allowed.Succeeded()) co_return Completion::Failure(allowed.Error());
+    co_return co_await RunCodeGoal(context, *input.goal, std::move(checkpoint), tests_configured, runtime.lock(), *workspaces, allowed.Value());
+  }
   if (!checkpoint && !input.work_request && !input.artifact_action && input.trigger != kit::RunTrigger::ForkComparison) {
     auto allowed = co_await AllowsWorkspaceTools(context, CodeAgent, runtime, *settings);
     if (!allowed.Succeeded()) co_return Completion::Failure(allowed.Error());

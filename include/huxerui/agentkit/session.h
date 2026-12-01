@@ -818,6 +818,9 @@ struct RunCompletion {
   std::optional<JsonValue> structured;
   /// Exact output versions associated with completion.
   std::vector<ArtifactRef> artifacts;
+  /// Requests another Run for the same active goal after this successful goal Run is committed.
+  /// Applies only to the current definition in its owning session. Pause, budgets and queued work still apply.
+  bool continue_goal = false;
 };
 
 /// @brief Origin of a skill activation in the Run.

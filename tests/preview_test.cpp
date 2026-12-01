@@ -7720,6 +7720,235 @@ void VerifyTaskPlan(const File& root, const kit::AgentId& agent, bool live) {
   }
 }
 
+class CodeGoalModel final : public kit::ModelProvider {
+public:
+  kit::ModelCapabilities Capabilities() const override {
+    return {.text_stream = true, .tool_calls = true, .structured_output = true};
+  }
+
+  kit::Async<std::unique_ptr<kit::ModelTurnStream>> StartTurnAsync(kit::ModelTurnRequest request) override {
+    using Result = kit::AgentResult<std::unique_ptr<kit::ModelTurnStream>>;
+    using nlohmann::json;
+    std::size_t index = 0;
+    for (const auto& item : request.items) {
+      if (const auto* result = std::get_if<kit::ModelToolResult>(&item)) {
+        if (result->error) co_return Result::Failure(*result->error);
+        ++index;
+      }
+    }
+    std::vector<kit::ModelEvent> events;
+    if (index < 2) {
+      const auto name = index == 0 ? "read_files" : "apply_patch";
+      const auto arguments = index == 0 ? json{{"paths", {"normalize.cmake", "verify.cmake"}}} :
+          json{{"changes", json::array({{{"path", "normalize.cmake"}, {"before", plan_before}, {"after", plan_after}}})}};
+      const auto call = "code-goal-fixture-" + std::to_string(index);
+      events.emplace_back(kit::ModelToolStarted{call, name});
+      events.emplace_back(kit::ModelToolArguments{call, arguments.dump()});
+      events.emplace_back(kit::ModelToolFinished{call});
+      events.emplace_back(kit::ModelFinished{kit::ModelFinishReason::ToolCalls, {}});
+    } else {
+      events.emplace_back(kit::ModelTextDelta{"The workspace normalizer now lowercases the result."});
+      events.emplace_back(kit::ModelFinished{kit::ModelFinishReason::Completed, {}});
+    }
+    co_return Result::Success(std::make_unique<WorkspaceToolStream>(std::move(events)));
+  }
+};
+
+void VerifyCodeGoalWorkflow(const File& root, bool live, std::string_view mode, std::string_view live_phase = {}) {
+  using namespace agentkit_preview;
+  const bool prepare_only = live_phase == "prepare";
+  const bool restore_only = live_phase == "restore";
+  const auto workspace = root.Child("workspace");
+  const auto source = workspace.Child("normalize.cmake");
+  if (!restore_only) {
+    if (workspace.Exists() || !workspace.CreateDirectories()) throw std::runtime_error("Use a fresh code goal fixture");
+    WriteFixture(source, plan_before);
+    const auto expected = mode == "failed-tests" ? "wrong label" : "mixed label";
+    WriteFixture(workspace.Child("verify.cmake"), std::string("include(\"${CMAKE_CURRENT_LIST_DIR}/normalize.cmake\")\n"
+        "normalize(actual \"  MiXeD Label  \")\n") + "if(NOT actual STREQUAL \"" + expected + "\")\n"
+        "  message(FATAL_ERROR \"Wrong normalization: ${actual}\")\nendif()\n");
+    WriteFixture(workspace.Child("CTestTestfile.cmake"),
+        "add_test(check-normalize \"" AGENTKIT_PREVIEW_CMAKE "\" \"-P\" \"verify.cmake\")\n");
+  }
+  const auto database = root.Child("sessions.sqlite3");
+  const File ctest(AGENTKIT_PREVIEW_CTEST);
+  const kit::ModelRegistration fixture{{{"code-goal-fixture"}, 1}, {"test", "code-goal", "script", {}}, std::make_shared<CodeGoalModel>()};
+  constexpr auto title = "Normalize workspace names as a goal";
+  constexpr auto task = "Read normalize.cmake and verify.cmake. Update normalize.cmake to trim and lowercase the input, "
+      "keeping the existing function signature. Only edit normalize.cmake using apply_patch. "
+      "The existing CTest suite must pass. It is already configured. Make the code change through the tool.";
+  const bool recovery = mode == "recovery";
+  kit::RunId implementation;
+  kit::RunId verification;
+  kit::InteractionId approval;
+  kit::GoalRef goal;
+  const auto recorded_ids = root.Child("goal-acceptance.json");
+  if (restore_only) {
+    auto saved = recorded_ids.ReadString();
+    if (!saved.Succeeded()) throw std::runtime_error("The first process did not record the goal and approval IDs");
+    const auto ids = nlohmann::json::parse(saved.Value());
+    implementation = kit::RunId{ids.at("implementation").get<std::string>()};
+    verification = kit::RunId{ids.at("verification").get<std::string>()};
+    approval = kit::InteractionId{ids.at("approval").get<std::string>()};
+    goal = {{ids.at("goal").get<std::string>()}, ids.at("version").get<kit::Revision>()};
+  }
+  for (const bool reopen : {false, true}) {
+    if (reopen && (!recovery || prepare_only)) break;
+    if (!reopen && restore_only) continue;
+    bool pending_test = false;
+    bool allow_close = false;
+    bool done = false;
+    std::exception_ptr failure;
+    const auto drive = [&](auto started, auto workspace_id, auto project) -> Task<void> {
+      const auto app = UseApplication();
+      try {
+        auto runtime = LiveTake(std::move(started));
+        if (!workspace_id) throw std::runtime_error("The code goal workspace is unavailable");
+        if (!reopen) {
+          LiveTake(co_await runtime->Sessions().CreateAsync(kit::NewCommandId(),
+              {.options = {.agent = CodeAgent, .project = project, .workspace = *workspace_id, .title = title}}));
+        }
+        auto chat = co_await LiveConversation(runtime, project, *workspace_id, CodeAgent, title);
+        auto watch = co_await LiveObserve(chat);
+        auto goals = chat->Goals();
+        if (!reopen) {
+          kit::Budget budget;
+          if (mode == "budget") budget.tool_calls = 5;
+          LiveTake(co_await goals.UpdateAsync(kit::NewCommandId(), kit::ProposeGoal{{
+              {.objective = task, .completion_conditions = kit::JsonValue{std::string("The CTest normalizer test passes")}}, budget}}));
+          auto current = LiveTake(co_await goals.ReadAsync()).value();
+          goal = current.ref;
+          LiveTake(co_await goals.UpdateAsync(kit::NewCommandId(), kit::ChangeGoal{goal.id, current.revision, kit::EnableGoal{}}));
+          auto patch = co_await LiveInteraction(chat, "Review workspace changes", {}, 140s);
+          implementation = patch.run.value();
+          CheckText(source, plan_before);
+          if (mode == "pause") {
+            current = LiveTake(co_await goals.ReadAsync()).value();
+            LiveTake(co_await goals.UpdateAsync(kit::NewCommandId(), kit::ChangeGoal{goal.id, current.revision, kit::PauseGoal{}}));
+          }
+          co_await LiveApprove(chat, patch);
+        }
+        if (mode == "pause" || mode == "budget") {
+          co_await LiveRunCompleted(chat);
+          co_await Delay(100ms);
+          const auto current = LiveTake(co_await goals.ReadAsync()).value();
+          const auto expected_stop = mode == "pause" ? kit::GoalState::Paused : kit::GoalState::BudgetLimited;
+          if (current.state != expected_stop || current.runs != std::vector{implementation} || chat->Snapshot()->summary.active_run)
+            throw std::runtime_error("The stopped goal started another Run");
+          CheckText(source, plan_after);
+          if (mode == "pause") {
+            LiveTake(co_await goals.UpdateAsync(kit::NewCommandId(), kit::ChangeGoal{goal.id, current.revision, kit::ResumeGoal{}}));
+          }
+        }
+        if (mode != "budget") {
+          const auto until = std::chrono::steady_clock::now() + 120s;
+          while (chat->Snapshot()->runs.size() < 2 && std::chrono::steady_clock::now() < until) {
+            const auto current = LiveTake(co_await goals.ReadAsync()).value();
+            if (current.state != kit::GoalState::Active)
+              throw std::runtime_error(current.reason.value_or("The goal did not advance"));
+            co_await Delay(25ms);
+          }
+          const auto tests = co_await LiveInteraction(chat, "Run workspace tests", {}, 120s);
+          const auto before = chat->Snapshot();
+          if (!tests.run || *tests.run == implementation || before->runs.size() != 2 ||
+              before->runs.front().id != implementation || before->runs.front().state != kit::RunState::Succeeded ||
+              before->runs.front().goal != goal || before->runs.back().goal != goal || before->runs.back().trigger != kit::RunTrigger::Goal ||
+              (live && before->runs.front().model == DemoModel))
+            throw std::runtime_error("The goal did not automatically advance into a second Run");
+          if (reopen) {
+            if (tests.id != approval || *tests.run != verification)
+              throw std::runtime_error("The second Run's approval changed after restart");
+          } else {
+            approval = tests.id;
+            verification = *tests.run;
+            if (prepare_only) {
+              WriteFixture(recorded_ids, nlohmann::json{{"implementation", implementation.value},
+                  {"verification", verification.value}, {"approval", approval.value},
+                  {"goal", goal.id.value}, {"version", goal.version}}.dump());
+              std::cout << "Implementation committed and verification approval recorded in the second Run\n";
+            }
+          }
+          pending_test = true;
+          while (!live && recovery && !reopen && !allow_close) co_await Delay(20ms);
+          if (reopen || !recovery) {
+            const bool changed_after_review = mode == "stale-implementation";
+            if (changed_after_review) WriteFixture(source, plan_before);
+            if (live || !recovery) co_await LiveApprove(chat, tests);
+            const auto deadline = std::chrono::steady_clock::now() + 30s;
+            for (;;) {
+              const auto current = LiveTake(co_await goals.ReadAsync()).value();
+              const auto final = chat->Snapshot();
+              if (!final->summary.active_run && current.state != kit::GoalState::Verifying) {
+                if (current.runs != std::vector{implementation, verification} || final->runs.size() != 2 ||
+                    std::ranges::count(final->tools, ApplyWorkspacePatch, [](const auto& call) { return call.tool.id; }) != 1 ||
+                    std::ranges::count(final->tools, RunCodeTests, [](const auto& call) { return call.tool.id; }) != 1)
+                  throw std::runtime_error("The code goal repeated work or lost a Run");
+                if (live) {
+                  const auto changed = source.ReadString();
+                  if (!changed.Succeeded() || changed.Value() == plan_before)
+                    throw std::runtime_error("The live code Run did not change the workspace");
+                } else {
+                  CheckText(source, changed_after_review ? plan_before : plan_after);
+                }
+                if (mode == "failed-tests" || changed_after_review) {
+                  if (current.state != kit::GoalState::Blocked || final->runs.back().state != kit::RunState::Failed)
+                    throw std::runtime_error("Invalid test evidence completed the code goal");
+                } else {
+                  if (current.state != kit::GoalState::Completed || !current.verification || current.verification->verified.size() != 2)
+                    throw std::runtime_error(current.reason.value_or("The goal did not verify the implementation and test report"));
+                  const auto& report = std::get<kit::ArtifactRef>(current.verification->verified.back().source);
+                  const auto recorded = LiveTake(co_await runtime->Artifacts().ReadAsync(report));
+                  if (recorded.run != verification || recorded.metadata.type != VerificationEvidence ||
+                      recorded.dependencies.size() != 1 || recorded.dependencies.front().input != current.verification->verified.front())
+                    throw std::runtime_error("The passing report is missing versioned implementation provenance");
+                  std::cout << "Code goal verified with " << final->runs.front().model.id.value
+                            << " across two Runs, one patch and one CTest execution"
+                            << (recovery ? ", original test approval recovered" : ", pause and resume respected") << '\n';
+                }
+                break;
+              }
+              if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("The code goal did not settle");
+              co_await Delay(25ms);
+            }
+          }
+        }
+        LiveTake(co_await runtime->CloseAsync());
+      } catch (...) {
+        failure = std::current_exception();
+      }
+      done = true;
+      if (live) app.Quit();
+    };
+    auto hook = live ? MakeConfiguredPreviewTestInstaller(database, workspace, ctest, drive) :
+        MakeCodeTestInstaller(database, workspace, fixture, ctest, {}, drive);
+    const Application application{App,
+        {.window = {.title = "GanWork Code Goal Acceptance", .activatable = false},
+         .quit_on_last_window_closed = false, .application_hooks = {std::move(hook)}}};
+    if (live) static_cast<void>(RunApplication());
+    else {
+      UiTest ui(application, {.viewport = {1160.0F, 900.0F}});
+      if (recovery) {
+        Wait(ui, [&] { return pending_test || done; }, "The code goal did not request test approval", 160s);
+        if (failure) std::rethrow_exception(failure);
+        TapControl(ui, UiSelector::Key("pending-session-title/" + std::string(title)), "Open the code goal", "session-directory");
+        const auto link = UiSelector::Key("run-plan-approval/" + approval.value);
+        Wait(ui, [&] { return ui.Find(link).Exists(); }, "The verification plan did not show its original approval");
+        if (reopen) {
+          TapControl(ui, link, "Open the restored test approval", "agent-chat-history");
+          const auto request = ui.Find(UiSelector::Key("interaction-review-content"));
+          Wait(ui, [&] { return request.Exists() && request.Find(UiSelector::Key(approval.value)).Exists(); },
+              "The verification plan did not open the original approval");
+          TapFormButton(ui, "Approve");
+        }
+        allow_close = true;
+      }
+      Wait(ui, [&] { return done; }, "The code goal workflow did not finish", 160s);
+    }
+    if (failure) std::rethrow_exception(failure);
+    if (!done) throw std::runtime_error("The native code goal acceptance did not finish");
+  }
+}
+
 void VerifyWorkspaceTools(const File& root) {
   const auto workspace = root.Child("workspace");
   const auto config = workspace.Child("src").Child("config.txt");
@@ -10659,6 +10888,31 @@ int main(int argc, char** argv) {
       VerifyReopenedCodeTimeline(File(std::filesystem::absolute(std::filesystem::u8path(argv[2])).u8string()));
       return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
+  if ((argc >= 2 && argc <= 4) && std::string_view(argv[1]) == "--code-goal") {
+    const auto root = argc >= 3 ? std::filesystem::absolute(std::filesystem::u8path(argv[2])) :
+        std::filesystem::temp_directory_path() / ("ganwork-code-goal-" + kit::NewCommandId().value);
+    try {
+      const File directory(root.u8string());
+      if (argc >= 3) {
+        const std::string_view phase = argc == 4 ? argv[3] : "";
+        if (!phase.empty() && phase != "prepare" && phase != "restore")
+          throw std::runtime_error("Choose prepare or restore for native code goal acceptance");
+        VerifyCodeGoalWorkflow(directory, true, "recovery", phase);
+      }
+      else {
+        for (const auto* mode : {"recovery", "pause", "budget", "failed-tests", "stale-implementation"})
+          VerifyCodeGoalWorkflow(directory.Child(mode), false, mode);
+        std::error_code error;
+        const auto temporary = std::filesystem::canonical(std::filesystem::temp_directory_path(), error);
+        const auto resolved = error ? std::filesystem::path{} : std::filesystem::canonical(root, error);
+        if (!error && resolved == temporary / root.filename()) std::filesystem::remove_all(resolved, error);
+      }
+      return 0;
+    } catch (const std::exception& error) {
+      std::cerr << error.what() << "\nFixture: " << root.string() << '\n';
+      return 1;
+    }
   }
   if ((argc == 2 || argc == 3) &&
       (std::string_view(argv[1]) == "--code-task-plan" || std::string_view(argv[1]) == "--general-task-plan")) {

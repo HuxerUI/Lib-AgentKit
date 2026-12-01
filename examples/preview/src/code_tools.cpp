@@ -1300,7 +1300,7 @@ kit::AgentResult<void> VerifyWorkspaceVersions(const File& root, const JsonValue
       return Fail<void>(kit::ErrorCode::InvalidArgument, "Expected applied workspace evidence");
     }
     const auto& items = Array(Object(document).at("files"));
-    if (items.empty() || items.size() > max_files) return Fail<void>(kit::ErrorCode::InvalidArgument, "Expected versioned files");
+    if (items.empty()) return Fail<void>(kit::ErrorCode::InvalidArgument, "Expected versioned files");
     const CodeWorkspace workspace{.root = std::filesystem::u8path(root.Path())};
     for (const auto& item : items) {
       const auto& path = Field(item, "path");
@@ -1315,6 +1315,28 @@ kit::AgentResult<void> VerifyWorkspaceVersions(const File& root, const JsonValue
   } catch (const std::exception&) {
     return Fail<void>(kit::ErrorCode::InvalidArgument, "The applied workspace evidence is invalid");
   }
+}
+
+kit::AgentResult<JsonValue> CaptureCodeGoalVersions(
+    const CodeWorkspace& workspace, kit::RunId run, const std::vector<kit::ResourceRef>& outputs) {
+  using Result = kit::AgentResult<JsonValue>;
+  if (outputs.empty()) return Fail<JsonValue>(kit::ErrorCode::InvalidState, "No approved workspace changes were recorded for this goal");
+  JsonValue::Array files;
+  for (const auto& output : outputs) {
+    const auto relative = std::filesystem::u8path(output.id.value).lexically_relative(workspace.root).generic_u8string();
+    const std::string path(relative.begin(), relative.end());
+    auto file = ResolveCodeFile(workspace, path);
+    if (!file.Succeeded()) return Result::Failure(file.Error());
+    auto text = ReadWorkspaceText(file.Value());
+    if (!text.Succeeded()) return Result::Failure(text.Error());
+    const auto version = Version(text.Value());
+    const bool matches = output.version.starts_with("local:") ? MatchesLocalFileVersion(file.Value(), output.version)
+                                                              : output.version == version;
+    if (!matches) return Fail<JsonValue>(kit::ErrorCode::Conflict, "The approved workspace file changed: " + path);
+    files.push_back(JsonValue{JsonValue::Object{{"path", JsonValue{path}}, {"version", JsonValue{version}}}});
+  }
+  return Result::Success(JsonValue{JsonValue::Object{{"kind", JsonValue{std::string(ImplementationEvidence)}},
+      {"run", JsonValue{std::move(run.value)}}, {"files", JsonValue{std::move(files)}}}});
 }
 
 kit::AgentResult<void> RegisterCodeTools(const std::shared_ptr<kit::AgentRuntime>& runtime, File evidence,
