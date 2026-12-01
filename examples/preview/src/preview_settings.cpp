@@ -76,8 +76,12 @@ std::vector<McpServer> ReadMcpServers(const Json& records) {
   std::set<std::string> ids;
   for (const auto& record : records) {
     McpServer server{record.at("id").get<std::string>(), record.at("name").get<std::string>(),
-        record.at("url").get<std::string>(), record.value("token_reference", std::string{}),
+        record.value("url", std::string{}), record.value("token_reference", std::string{}),
         record.value("enabled", true), record.value("legacy", false)};
+    if (const auto program = record.find("program"); program != record.end()) {
+      server.program = McpProgram{program->at("executable").get<std::string>(),
+          program->value("arguments", std::vector<std::string>{}), program->value("directory", std::string{})};
+    }
     ValidateMcpServer(server);
     if (!ids.insert(server.id).second) throw std::invalid_argument("Duplicate MCP server identity");
     servers.push_back(std::move(server));
@@ -151,17 +155,42 @@ View McpServerDialog(DialogContext dialog, McpServer initial, State<PreviewSetti
   const auto endpoint = UseState(TextEditingValue::FromText(initial.url));
   const auto token = UseState(TextEditingValue::FromText(initial.token_reference));
   const auto legacy = UseState(initial.legacy);
+  const auto local = UseState(initial.program.has_value());
+  const auto executable = UseState(TextEditingValue::FromText(initial.program ? initial.program->executable : ""));
+  const auto directory = UseState(TextEditingValue::FromText(initial.program ? initial.program->directory : ""));
+  std::string argument_lines;
+  if (initial.program) {
+    for (const auto& argument : initial.program->arguments) argument_lines += argument + '\n';
+  }
+  const auto arguments = UseState(TextEditingValue::FromText(std::move(argument_lines)));
   const auto error = UseState(std::string{});
   const auto& colors = UseTheme().colors;
   const auto style = UseEnvironment<ButtonStyle>();
   auto fields = UseEnvironment<TextFieldStyle>();
   fields.show_label = false;
-  const auto save = [initial, name, endpoint, token, legacy, draft, dialog, error] {
+  const auto save = [initial, name, endpoint, token, legacy, local, executable, directory, arguments, draft, dialog, error] {
     auto server = initial;
     server.name = TrimModelField(name->text);
-    server.url = TrimModelField(endpoint->text);
-    server.token_reference = TrimModelField(token->text);
     server.legacy = legacy.Get();
+    server.program.reset();
+    if (local.Get()) {
+      server.url.clear();
+      server.token_reference.clear();
+      McpProgram program{.executable = TrimModelField(executable->text), .directory = TrimModelField(directory->text)};
+      std::string_view lines = arguments->text;
+      while (!lines.empty()) {
+        const auto end = lines.find('\n');
+        auto line = lines.substr(0, end);
+        if (line.ends_with('\r')) line.remove_suffix(1);
+        program.arguments.emplace_back(line);
+        if (end == lines.npos) break;
+        lines.remove_prefix(end + 1);
+      }
+      server.program = std::move(program);
+    } else {
+      server.url = TrimModelField(endpoint->text);
+      server.token_reference = TrimModelField(token->text);
+    }
     try { ValidateMcpServer(server); }
     catch (const std::exception& invalid) { error = invalid.what(); return; }
     auto settings = draft.Get();
@@ -171,21 +200,40 @@ View McpServerDialog(DialogContext dialog, McpServer initial, State<PreviewSetti
     draft = std::move(settings);
     dialog.Dismiss();
   };
-  const auto field = [&colors](StringResource label, State<TextEditingValue> value, std::string key) {
+  const auto field = [&colors](StringResource label, State<TextEditingValue> value, std::string key, bool multiline = false) {
     return PreviewLabeledField(label, TextField(value).Label(label).Variant(TextFieldVariant::Outlined)
+        .LineLimits(multiline ? TextFieldLineLimits::MultiLine(3, 5) : TextFieldLineLimits::SingleLine())
         .OnChanged([value](const TextEditingValue& next) { value = next; }).Key(std::move(key)), colors);
   };
-  auto body = Column{
-      field(::app::strings::ui_mcp_name, name, "mcp-server-name"),
-      field(::app::strings::ui_mcp_endpoint, endpoint, "mcp-server-url"),
-      field(::app::strings::ui_mcp_token, token, "mcp-server-token"),
-      Checkbox(::app::strings::ui_mcp_legacy, legacy.Get()).OnChanged([legacy](bool value) { legacy = value; }).Key("mcp-server-legacy"),
-      error->empty() ? View{} : Text(error.Get()).With(Foreground(colors.error)),
-  }.With(Spacing(10.0F), Padding(EdgeInsets::Symmetric(20.0F, 15.0F)), CrossAlign(CrossAxisAlignment::Stretch));
+  std::vector<View> inputs{field(::app::strings::ui_mcp_name, name, "mcp-server-name")};
+#ifdef _WIN32
+  const std::array transport_labels{::app::strings::ui_mcp_http, ::app::strings::ui_mcp_stdio};
+  inputs.push_back(PreviewLabeledField(::app::strings::ui_mcp_transport,
+      Select(transport_labels, static_cast<std::size_t>(local.Get()), [](auto label) { return Text(label); })
+          .Label(::app::strings::ui_mcp_transport).OnChanged([local, legacy, initial](std::size_t index) {
+            const bool selected = index == 1;
+            if (selected == local.Get()) return;
+            local = selected;
+            legacy = selected == initial.program.has_value() ? initial.legacy : selected;
+          }).Key("mcp-server-transport"), colors));
+#endif
+  if (local.Get()) {
+    inputs.push_back(field(::app::strings::ui_mcp_executable, executable, "mcp-server-executable"));
+    inputs.push_back(field(::app::strings::ui_mcp_arguments, arguments, "mcp-server-arguments", true));
+    inputs.push_back(field(::app::strings::ui_mcp_directory, directory, "mcp-server-directory"));
+  } else {
+    inputs.push_back(field(::app::strings::ui_mcp_endpoint, endpoint, "mcp-server-url"));
+    inputs.push_back(field(::app::strings::ui_mcp_token, token, "mcp-server-token"));
+  }
+  inputs.push_back(Checkbox(::app::strings::ui_mcp_legacy, legacy.Get()).OnChanged([legacy](bool value) { legacy = value; })
+      .Key("mcp-server-legacy"));
+  if (!error->empty()) inputs.push_back(Text(error.Get()).With(Foreground(colors.error)));
+  auto body = Column(std::move(inputs)).With(Spacing(10.0F),
+      Padding(EdgeInsets::Symmetric(20.0F, 15.0F)), CrossAlign(CrossAxisAlignment::Stretch));
   auto actions = Row{Spacer(),
       ProvideEnvironment(PreviewSecondaryButton(style, colors), Button(::app::strings::ui_cancel).OnClick([dialog] { dialog.Dismiss(); })),
       ProvideEnvironment(PreviewPrimaryButton(style, colors), Button(::app::strings::ui_mcp_save).OnClick(save)
-          .With(Enabled(!name->text.empty() && !endpoint->text.empty())).Key("mcp-server-save")),
+          .With(Enabled(!name->text.empty() && !(local.Get() ? executable->text : endpoint->text).empty())).Key("mcp-server-save")),
   }.With(Spacing(8.0F));
   return ProvideEnvironment(fields, PreviewFormDialog(initial.name.empty() ? ::app::strings::ui_mcp_add : ::app::strings::ui_mcp_edit,
       std::move(body), std::move(actions), colors, 500.0F)).Key("mcp-server-dialog");
@@ -296,9 +344,17 @@ kit::Async<void> SavePreviewSettings(File file, PreviewSettings settings) {
   auto temporary = file.Parent()->Child(kit::NewCommandId().value + ".settings-pending");
   const auto palette = std::ranges::find(palettes, settings.palette, &PaletteChoice::palette);
   auto mcp_servers = Json::array();
-  for (const auto& server : settings.mcp_servers)
-    mcp_servers.push_back({{"id", server.id}, {"name", server.name}, {"url", server.url},
-        {"token_reference", server.token_reference}, {"enabled", server.enabled}, {"legacy", server.legacy}});
+  for (const auto& server : settings.mcp_servers) {
+    Json record{{"id", server.id}, {"name", server.name}, {"enabled", server.enabled}, {"legacy", server.legacy}};
+    if (server.program) {
+      record["program"] = {{"executable", server.program->executable}, {"arguments", server.program->arguments},
+          {"directory", server.program->directory}};
+    } else {
+      record["url"] = server.url;
+      record["token_reference"] = server.token_reference;
+    }
+    mcp_servers.push_back(std::move(record));
+  }
   auto contents = Json{{"appearance", static_cast<std::size_t>(settings.appearance)},
       {"palette", palette == palettes.end() ? palettes.front().id : palette->id},
       {"tone", static_cast<std::size_t>(settings.tone)}, {"instructions", std::move(settings.instructions)},
@@ -653,6 +709,9 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
     for (const auto& server : draft->mcp_servers) {
       const auto status = mcp ? mcp->ConnectionStatus(server) : std::nullopt;
       const auto status_text = !server.enabled ? StringVariant{::app::strings::ui_extension_disabled} :
+#ifndef _WIN32
+          server.program ? StringVariant{::app::strings::ui_mcp_stdio_windows} :
+#endif
           !status ? StringVariant{::app::strings::ui_mcp_pending_restart} :
           status->error.empty() ? StringVariant::Format(::app::strings::ui_mcp_tools_available, std::to_string(status->tools)) :
           StringVariant{status->error};
@@ -682,7 +741,7 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
       }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center), Enabled(!busy.Get()));
       rows.push_back(Column{
           Text(server.name).Style({Font::System(14.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
-          Text(server.url, TextRole::Label).LineLimit(1).Overflow(TextOverflow::Ellipsis),
+          Text(server.program ? server.program->executable : server.url, TextRole::Label).LineLimit(1).Overflow(TextOverflow::Ellipsis),
           Text(status_text, TextRole::Label).With(Foreground(status && !status->error.empty() ? colors.error : colors.on_surface_variant)),
           ProvideEnvironment(secondary, std::move(buttons)),
       }.With(Spacing(4.0F), Padding(EdgeInsets::Symmetric(0.0F, 12.0F)), CrossAlign(CrossAxisAlignment::Stretch)).Key(server.id));

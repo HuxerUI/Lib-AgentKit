@@ -2,10 +2,22 @@
 
 #include <huxerui/agentkit/mcp.h>
 #include <huxerui/file.h>
+#include <huxerui/state.h>
 
 #include <map>
 
 namespace agentkit_preview {
+
+#ifdef _WIN32
+class McpStdio;
+#endif
+
+struct McpProgram {
+  std::string executable;
+  std::vector<std::string> arguments;
+  std::string directory;
+  bool operator==(const McpProgram&) const = default;
+};
 
 struct McpServer {
   std::string id;
@@ -14,6 +26,7 @@ struct McpServer {
   std::string token_reference;
   bool enabled = true;
   bool legacy = false;
+  std::optional<McpProgram> program;
   bool operator==(const McpServer&) const = default;
 };
 
@@ -41,8 +54,14 @@ private:
     McpServer server;
     std::shared_ptr<Connection> connection;
     std::shared_ptr<huxerui::agentkit::McpToolCatalog> catalog;
-    Status status;
+    huxerui::State<Status> status;
   };
+
+  huxerui::agentkit::Async<void> Refresh(std::string id, std::optional<huxerui::agentkit::JsonValue> notification);
+#ifdef _WIN32
+  static huxerui::Task<void> Watch(std::weak_ptr<McpConnections> owner, std::string id, std::weak_ptr<McpStdio> process);
+  huxerui::agentkit::Async<void> Disconnect(const std::string& id);
+#endif
 
   huxerui::File directory_;
   std::map<std::string, Entry, std::less<>> servers_;

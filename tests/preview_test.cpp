@@ -10278,7 +10278,7 @@ void VerifyLiveSettings(const File& root, const std::string& url, const std::str
   }
 }
 
-void VerifyExtensions(const File& root, const std::string& endpoint) {
+void VerifyExtensions(const File& root, const std::string& endpoint, std::optional<agentkit_preview::McpProgram> program = {}) {
   const auto database = root.Child("sessions.sqlite3");
   const auto package = root.Child("release-notes");
   if (!package.CreateDirectories() || !package.Child("references").CreateDirectories())
@@ -10337,9 +10337,25 @@ void VerifyExtensions(const File& root, const std::string& endpoint) {
     tap("settings-add-mcp");
     tap("mcp-server-name");
     ui.Find(UiSelector::Key("mcp-server-name")).ReplaceText("Release tools");
-    tap("mcp-server-url");
-    ui.Find(UiSelector::Key("mcp-server-url")).ReplaceText(endpoint);
-    if (endpoint.ends_with("/mcp-legacy")) tap("mcp-server-legacy");
+    if (program) {
+      tap("mcp-server-transport");
+      ui.PressKey(Key::End);
+      ui.PressKey(Key::Enter);
+      if (endpoint == "current") tap("mcp-server-legacy");
+      const auto set = [&](const char* key, const std::string& value) {
+        tap(key);
+        ui.Find(UiSelector::Key(key)).ReplaceText(value);
+      };
+      set("mcp-server-executable", program->executable);
+      std::string arguments;
+      for (const auto& argument : program->arguments) arguments += argument + '\n';
+      set("mcp-server-arguments", arguments);
+      set("mcp-server-directory", program->directory);
+    } else {
+      tap("mcp-server-url");
+      ui.Find(UiSelector::Key("mcp-server-url")).ReplaceText(endpoint);
+      if (endpoint.ends_with("/mcp-legacy")) tap("mcp-server-legacy");
+    }
     tap("mcp-server-save");
     Wait(ui, [&] { return !ui.Find(UiSelector::Key("mcp-server-dialog")).Exists(); }, "The MCP server form did not close");
     tap("settings-save");
@@ -10357,17 +10373,69 @@ void VerifyExtensions(const File& root, const std::string& endpoint) {
       const auto listed = LiveTake(co_await runtime->ListSkillsAsync({agentkit_preview::GeneralAgent}));
       const auto skill = std::ranges::find_if(listed, [](const auto& item) { return item.ref.source == agentkit_preview::ImportedSkills; });
       if (skill == listed.end() || skill->ref.version != 2) throw std::runtime_error("The updated Skill was not discoverable after restart");
-      auto created = LiveTake(co_await runtime->Sessions().CreateAsync(kit::NewCommandId(), {
-          .options = {.agent = agentkit_preview::GeneralAgent, .title = "Extension acceptance"},
-          .initial = kit::SendInput{.text = "Use the release tools.", .skills = {skill->ref}}}));
-      auto session = LiveTake(co_await runtime->Sessions().OpenAsync(std::get<kit::SessionCreated>(created.outcome).session));
+      const auto create = [&]() -> Task<std::shared_ptr<kit::Conversation>> {
+        const auto created = LiveTake(co_await runtime->Sessions().CreateAsync(kit::NewCommandId(), {
+            .options = {.agent = agentkit_preview::GeneralAgent, .title = "Extension acceptance"},
+            .initial = kit::SendInput{.text = "Use the release tools.", .skills = {skill->ref}}}));
+        co_return LiveTake(co_await runtime->Sessions().OpenAsync(std::get<kit::SessionCreated>(created.outcome).session));
+      };
+      constexpr auto title = "Release tools / get_release_count";
+      const auto settled = [](const std::shared_ptr<kit::Conversation>& session) -> Task<void> {
+        const auto deadline = std::chrono::steady_clock::now() + 12s;
+        while (std::chrono::steady_clock::now() < deadline) {
+          const auto snapshot = session->Snapshot();
+          if (snapshot && !snapshot->runs.empty() && !snapshot->summary.active_run) co_return;
+          co_await Delay(25ms);
+        }
+        throw std::runtime_error("The MCP Run did not settle");
+      };
+      const auto invalidated = [&](const std::shared_ptr<kit::Conversation>& session, kit::InteractionSnapshot original) -> Task<void> {
+        co_await settled(session);
+        const auto snapshot = session->Snapshot();
+        const auto call = std::get<kit::ToolApproval>(original.body).call;
+        const auto item = std::ranges::find(snapshot->interactions, original.id, &kit::InteractionSnapshot::id);
+        const auto tool = std::ranges::find(snapshot->tools, call, &kit::ToolCallSnapshot::id);
+        if (item == snapshot->interactions.end() || item->state != kit::InteractionState::Invalidated ||
+            tool == snapshot->tools.end() || tool->state != kit::ToolCallState::Conflict)
+          throw std::runtime_error("The retired MCP binding still had a usable approval");
+        const auto late = co_await session->SubmitAsync(kit::NewCommandId(),
+            {original.id, original.version, kit::ApprovalDecision::Approve});
+        if (late.Succeeded()) throw std::runtime_error("A retired MCP approval could still be used");
+      };
+      if (program) {
+        auto stale = co_await create();
+        auto watching = co_await LiveObserve(stale);
+        auto old = co_await LiveInteraction(stale, title, {}, 15s);
+        WriteFixture(root.Child("mcp-change"), "change");
+        co_await invalidated(stale, old);
+      }
+      auto session = co_await create();
       auto observation = co_await LiveObserve(session);
-      auto approval = co_await LiveInteraction(session, "Release tools / get_release_count", {}, 15s);
+      auto approval = co_await LiveInteraction(session, title, {}, 15s);
       if (root.Child("mcp-called").Exists()) throw std::runtime_error("The MCP tool ran before approval");
       WriteFixture(root.Child("mcp-approved"), "approved");
       co_await LiveApprove(session, approval);
       co_await LiveRunCompleted(session);
       if (!root.Child("mcp-called").Exists()) throw std::runtime_error("The approved MCP request did not reach the server");
+      if (program) {
+        auto waiting = co_await create();
+        auto watching = co_await LiveObserve(waiting);
+        auto pending = co_await LiveInteraction(waiting, title, {}, 15s);
+        auto changed = co_await create();
+        auto observing = co_await LiveObserve(changed);
+        auto interrupted = co_await LiveInteraction(changed, title, {}, 15s);
+        co_await LiveApprove(changed, interrupted);
+        co_await settled(changed);
+        const auto snapshot = changed->Snapshot();
+        const auto original = std::get<kit::ToolApproval>(interrupted.body).call;
+        const auto tool = std::ranges::find(snapshot->tools, original, &kit::ToolCallSnapshot::id);
+        if (tool == snapshot->tools.end() || tool->state != kit::ToolCallState::ResultUnknown)
+          throw std::runtime_error("MCP process exit lost the original tool call's unknown result");
+        const auto retry = co_await changed->RetryAsync(kit::NewCommandId(), snapshot->runs.back().id);
+        if (retry.Succeeded() || retry.Error().code != kit::ErrorCode::ResultUnknown)
+          throw std::runtime_error("An MCP write with an unknown result could be retried");
+        co_await invalidated(waiting, pending);
+      }
       LiveTake(co_await runtime->CloseAsync());
       completed = true;
     } catch (...) { failure = std::current_exception(); }
@@ -10814,6 +10882,14 @@ int main(int argc, char** argv) {
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
   }
 #ifdef _WIN32
+  if (argc == 6 && std::string_view(argv[1]) == "--extensions-stdio") {
+    try {
+      const File root(std::filesystem::absolute(std::filesystem::u8path(argv[2])).u8string());
+      VerifyExtensions(root, argv[5], agentkit_preview::McpProgram{argv[3],
+          {argv[4], "--peer", argv[5], "quoted \"argument\" \\"}, root.Path()});
+      return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
   if (argc == 3 && std::string_view(argv[1]) == "--open-html-artifact") {
     try {
       VerifyLocalFiles(File(std::filesystem::absolute(std::filesystem::u8path(argv[2])).u8string()), true);

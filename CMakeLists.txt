@@ -232,6 +232,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
             examples/preview/src/attachment_imports.cpp
             examples/preview/src/imported_skills.cpp
             examples/preview/src/mcp_connections.cpp
+            examples/preview/src/mcp_stdio.cpp
             examples/preview/src/code_workspace.cpp
             examples/preview/src/code_tools.cpp
             examples/preview/src/code_tests.cpp
@@ -330,6 +331,8 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/model_editing_server.py" $<TARGET_FILE:huxerui_agentkit_preview_tests>)
             add_test(NAME huxerui_agentkit_preview_extensions_tests COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/preview_extensions_server.py" $<TARGET_FILE:huxerui_agentkit_preview_tests>)
+            add_test(NAME huxerui_agentkit_ganwork_mcp_stdio_tests COMMAND "${Python3_EXECUTABLE}" -B
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/preview_extensions_server.py" $<TARGET_FILE:huxerui_agentkit_preview_tests> --stdio)
             add_test(NAME huxerui_agentkit_host_tools_tests COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/host_tools_server.py" $<TARGET_FILE:huxerui_agentkit_preview_tests>)
             add_test(NAME huxerui_agentkit_tool_auto_review_tests COMMAND "${Python3_EXECUTABLE}" -B

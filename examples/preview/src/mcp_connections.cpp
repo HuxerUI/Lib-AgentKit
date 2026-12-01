@@ -1,5 +1,6 @@
 #include "mcp_connections.h"
 
+#include "mcp_stdio.h"
 #include "run_settings.h"
 #include "preview_json.h"
 
@@ -7,6 +8,7 @@
 #include <nlohmann/json.hpp>
 
 #include <cstdlib>
+#include <filesystem>
 
 namespace agentkit_preview {
 namespace {
@@ -43,10 +45,27 @@ kit::Revision ToolVersion(std::string_view input) {
 } // namespace
 
 void ValidateMcpServer(const McpServer& server) {
-  const auto uri = Uri::Parse(server.url);
   if (server.id.empty() || server.id.size() > 64 || !std::ranges::all_of(server.id, [](char ch) {
         return (ch >= '0' && ch <= '9') || ch == '-';
-      }) || server.name.empty() || server.name.size() > 80 || server.url.size() > 2048 ||
+      }) || server.name.empty() || server.name.size() > 80)
+    throw std::invalid_argument("Enter an MCP server name");
+  if (server.program) {
+    const auto valid_path = [](const std::string& path) {
+      return path.size() <= 2048 && path.find('\0') == std::string::npos && std::filesystem::u8path(path).is_absolute();
+    };
+    if (!valid_path(server.program->executable) || (!server.program->directory.empty() && !valid_path(server.program->directory)))
+      throw std::invalid_argument("Use absolute paths for the MCP executable and working directory");
+    if (server.program->arguments.size() > 256) throw std::invalid_argument("Too many MCP program arguments");
+    std::size_t bytes = 0;
+    for (const auto& argument : server.program->arguments) {
+      bytes += argument.size() + 1;
+      if (bytes > 12000 || argument.find('\0') != std::string::npos)
+        throw std::invalid_argument("Invalid MCP program arguments");
+    }
+    return;
+  }
+  const auto uri = Uri::Parse(server.url);
+  if (server.url.size() > 2048 ||
       server.url.find_first_of("#\\ \t\r\n") != std::string::npos || !uri || !uri->Authority() || uri->Authority()->empty() ||
       uri->Authority()->find('@') != std::string_view::npos)
     throw std::invalid_argument("Enter a server name and a valid MCP endpoint URL");
@@ -64,6 +83,10 @@ struct McpConnections::Connection {
   McpServer server;
   File ledger;
   std::shared_ptr<HttpClient> http;
+#ifdef _WIN32
+  std::shared_ptr<McpStdio> stdio_peer;
+  bool subscribed = false;
+#endif
   Json versions = Json::object();
   Json next = Json::object();
   std::string protocol;
@@ -72,7 +95,18 @@ struct McpConnections::Connection {
   bool refreshing = false;
   std::size_t listed = 0;
 
-  kit::Async<Json> Post(Json body, std::stop_token stop) {
+  kit::Async<void> SaveVersions(const File& directory) const {
+    auto temporary = directory.Child(kit::NewCommandId().value + ".mcp-pending");
+    auto record = versions.dump();
+    if (record.size() <= ledger_limit && co_await temporary.WriteStringAsync(std::move(record)) &&
+        co_await temporary.MoveToAsync(ledger, true)) {
+      co_return kit::AgentResult<void>::Success();
+    }
+    static_cast<void>(co_await temporary.DeleteAsync());
+    co_return Failure<void>(kit::ErrorCode::PersistenceFailure, "Could not save the MCP catalog history");
+  }
+
+  kit::Async<Json> Transmit(Json body, std::stop_token stop) {
     using Result = kit::AgentResult<Json>;
     const auto stopped = [&] { return !enabled || stop.stop_requested(); };
     const auto cancelled = [&] {
@@ -80,6 +114,13 @@ struct McpConnections::Connection {
           Failure<Json>(kit::ErrorCode::PermissionDenied, "The MCP server was disabled");
     };
     if (stopped()) co_return cancelled();
+#ifdef _WIN32
+    if (server.program) {
+      auto peer = stdio_peer;
+      if (!peer) co_return Failure<Json>(kit::ErrorCode::Conflict, "Refresh the MCP tools to start the local server");
+      co_return co_await peer->Exchange(std::move(body), stop);
+    }
+#endif
     const auto id = body.value("id", std::string{});
     const auto method = body.at("method").get<std::string>();
     auto payload = body.dump();
@@ -165,19 +206,19 @@ struct McpConnections::Connection {
     Json initialize{{"jsonrpc", "2.0"}, {"id", id}, {"method", "initialize"}, {"params", {
         {"protocolVersion", legacy_protocol}, {"capabilities", Json::object()},
         {"clientInfo", {{"name", "GanWork"}, {"version", "0.1.0"}}}}}};
-    auto received = co_await Post(std::move(initialize), stop);
+    auto received = co_await Transmit(std::move(initialize), stop);
     if (!received.Succeeded()) co_return Result::Failure(received.Error());
     const auto& response = received.Value();
     if (response.at("jsonrpc") != "2.0" || response.at("id") != id)
       co_return Failure<void>(kit::ErrorCode::ProtocolError, "Invalid MCP initialize reply");
     const auto& result = response.at("result");
     auto version = result.at("protocolVersion").get<std::string>();
-    if ((version != legacy_protocol && version != "2025-06-18" && version != "2025-03-26") ||
+    if ((version != legacy_protocol && version != "2025-06-18" && version != "2025-03-26" && version != "2024-11-05") ||
         !result.at("capabilities").contains("tools"))
       co_return Failure<void>(kit::ErrorCode::Unsupported, "This MCP server does not offer a supported tools protocol");
     protocol = std::move(version);
     Json initialized{{"jsonrpc", "2.0"}, {"method", "notifications/initialized"}};
-    auto notify = co_await Post(std::move(initialized), stop);
+    auto notify = co_await Transmit(std::move(initialized), stop);
     if (!notify.Succeeded()) { protocol.clear(); co_return Result::Failure(notify.Error()); }
     co_return Result::Success();
   }
@@ -194,7 +235,15 @@ struct McpConnections::Connection {
         }
         message["params"].erase("_meta");
       }
-      auto received = co_await Post(std::move(message), request.stop);
+#ifdef _WIN32
+      auto peer = stdio_peer;
+      if (peer && !server.legacy && !subscribed && message["method"] == "tools/list") {
+        auto subscription = co_await peer->Subscribe(message["params"]["_meta"], request.stop);
+        if (!subscription.Succeeded()) co_return Result::Failure(subscription.Error());
+        subscribed = true;
+      }
+#endif
+      auto received = co_await Transmit(std::move(message), request.stop);
       if (!received.Succeeded()) co_return Result::Failure(received.Error());
       if (server.legacy && received.Value().contains("result")) received.Value()["result"]["resultType"] = "complete";
       co_return Result::Success(DecodeJson(received.Value()));
@@ -206,7 +255,9 @@ struct McpConnections::Connection {
   kit::AgentResult<std::optional<kit::McpToolBinding>> Bind(const kit::McpToolDescription& tool) {
     using Result = kit::AgentResult<std::optional<kit::McpToolBinding>>;
     ++listed;
-    const auto signature = ToolVersion(server.url + "\n" + server.token_reference + "\n" +
+    const auto endpoint = server.program ? Json{server.program->executable, server.program->arguments, server.program->directory}.dump() :
+        server.url + "\n" + server.token_reference;
+    const auto signature = ToolVersion(endpoint + "\n" +
         (server.legacy ? "legacy\n" : "current\n") + EncodeJson(tool.metadata).dump());
     kit::Revision version = signature;
     if (const auto previous = versions.find(tool.name); previous != versions.end()) {
@@ -232,14 +283,17 @@ std::vector<kit::ToolCatalogId> McpConnections::Register(const std::shared_ptr<k
   std::vector<kit::ToolCatalogId> ids;
   for (const auto& server : servers) {
     if (!server.enabled) continue;
+#ifndef _WIN32
+    if (server.program) continue;
+#endif
     kit::ToolCatalogId id{"ganwork.mcp/" + server.id};
     auto connection = std::make_shared<Connection>(Connection{server, directory_.Child(server.id + ".json"),
-        std::make_shared<HttpClient>()});
+        server.program ? nullptr : std::make_shared<HttpClient>()});
     auto added = kit::McpToolCatalog::Register(runtime, {.catalog = id, .client_name = "GanWork", .client_version = "0.1.0",
         .exchange = [connection](kit::McpToolRequest request) { return connection->Exchange(std::move(request)); },
         .bind = [connection](const kit::McpToolDescription& tool) { return connection->Bind(tool); }});
     if (!added.Succeeded()) throw std::runtime_error(added.Error().message);
-    servers_.emplace(server.id, Entry{server, std::move(connection), std::move(added).Value(), {}});
+    servers_.emplace(server.id, Entry{server, std::move(connection), std::move(added).Value(), State<Status>(Status{})});
     ids.push_back(std::move(id));
   }
   return ids;
@@ -248,7 +302,7 @@ std::vector<kit::ToolCatalogId> McpConnections::Register(const std::shared_ptr<k
 Task<void> McpConnections::Start() {
   if (servers_.empty()) co_return;
   if (!co_await directory_.CreateDirectoriesAsync()) {
-    for (auto& [id, entry] : servers_) entry.status.error = "Could not open the MCP catalog history";
+    for (auto& [id, entry] : servers_) entry.status = Status{0, "Could not open the MCP catalog history"};
     co_return;
   }
   auto self = shared_from_this();
@@ -271,7 +325,7 @@ Task<void> McpConnections::Start() {
           }
           static_cast<void>(co_await self->Refresh(id));
         } catch (const std::exception&) {
-          entry.status.error = "Could not read the MCP catalog history";
+          entry.status = Status{0, "Could not read the MCP catalog history"};
           connection.enabled = false;
         }
         if (!--*remaining) done.Complete();
@@ -282,6 +336,10 @@ Task<void> McpConnections::Start() {
 }
 
 kit::Async<void> McpConnections::Refresh(std::string id) {
+  co_return co_await Refresh(std::move(id), std::nullopt);
+}
+
+kit::Async<void> McpConnections::Refresh(std::string id, std::optional<kit::JsonValue> notification) {
   using Result = kit::AgentResult<void>;
   const auto found = servers_.find(id);
   if (found == servers_.end() || !found->second.connection->enabled)
@@ -291,41 +349,113 @@ kit::Async<void> McpConnections::Refresh(std::string id) {
   if (connection.refreshing) co_return Failure<void>(kit::ErrorCode::Busy, "MCP refresh is in progress");
   connection.refreshing = true;
   const auto reset = std::unique_ptr<bool, void(*)(bool*)>{&connection.refreshing, [](bool* busy) { *busy = false; }};
+#ifdef _WIN32
+  if (entry.server.program && (!connection.stdio_peer || !connection.stdio_peer->Error().empty())) {
+    if (connection.stdio_peer) {
+      auto retired = co_await Disconnect(id);
+      if (!retired.Succeeded()) co_return retired;
+      if (!connection.enabled) co_return Failure<void>(kit::ErrorCode::PermissionDenied, "The MCP server was disabled");
+    }
+    auto started = co_await RunWorker(McpStdio::Start, *entry.server.program);
+    if (!connection.enabled) co_return Failure<void>(kit::ErrorCode::PermissionDenied, "The MCP server was disabled");
+    if (!started.Succeeded()) {
+      entry.status = Status{0, started.Error().message};
+      co_return Result::Failure(started.Error());
+    }
+    connection.stdio_peer = std::move(started).Value();
+    UseApplicationTaskScope().Launch([owner = weak_from_this(), id, process = std::weak_ptr(connection.stdio_peer)] {
+      return Watch(owner, id, process);
+    });
+  }
+#endif
   connection.listed = 0;
   connection.next = connection.versions;
   for (auto& value : connection.next) value["active"] = false;
   Result result = Result::Success();
   try {
-    result = co_await entry.catalog->RefreshAsync();
+    if (notification) {
+      auto changed = co_await entry.catalog->HandleNotificationAsync(std::move(*notification));
+      if (!changed.Succeeded()) result = Result::Failure(changed.Error());
+    } else {
+      result = co_await entry.catalog->RefreshAsync();
+    }
   } catch (const std::exception&) {
     result = Failure<void>(kit::ErrorCode::PersistenceFailure, "Could not restore the MCP catalog history");
   }
   if (!result.Succeeded()) {
+#ifdef _WIN32
+    if (entry.server.program && connection.enabled) {
+      auto retired = co_await Disconnect(id);
+      if (!retired.Succeeded()) co_return retired;
+    }
+#endif
     if (result.Error().code == kit::ErrorCode::PermissionDenied)
       for (auto& value : connection.versions) value["active"] = false;
-    entry.status = {0, result.Error().message};
+    entry.status = Status{0, result.Error().message};
     co_return result;
   }
+  if (!connection.enabled) co_return Failure<void>(kit::ErrorCode::PermissionDenied, "The MCP server was disabled");
   connection.versions = std::move(connection.next);
-  auto temporary = directory_.Child(kit::NewCommandId().value + ".mcp-pending");
-  auto record = connection.versions.dump();
-  if (record.size() > ledger_limit || !co_await temporary.WriteStringAsync(std::move(record)) ||
-      !co_await temporary.MoveToAsync(connection.ledger, true)) {
-    static_cast<void>(co_await temporary.DeleteAsync());
+  const auto saved = co_await connection.SaveVersions(directory_);
+  if (!saved.Succeeded()) {
     static_cast<void>(co_await entry.catalog->WithdrawAsync());
-    entry.status = {0, "Could not save the MCP catalog history"};
+    entry.status = Status{0, saved.Error().message};
     for (auto& value : connection.versions) value["active"] = false;
-    co_return Failure<void>(kit::ErrorCode::PersistenceFailure, entry.status.error);
+    co_return saved;
   }
-  entry.status = {connection.listed, {}};
+  if (connection.enabled) entry.status = Status{connection.listed, {}};
   co_return Result::Success();
 }
+
+#ifdef _WIN32
+kit::Async<void> McpConnections::Disconnect(const std::string& id) {
+  auto& entry = servers_.at(id);
+  auto& connection = *entry.connection;
+  auto peer = std::exchange(connection.stdio_peer, {});
+  connection.protocol.clear();
+  connection.subscribed = false;
+  for (auto& value : connection.versions) value["active"] = false;
+  peer->Stop();
+  const auto retired = co_await entry.catalog->WithdrawAsync();
+  const auto saved = retired.Succeeded() ? co_await connection.SaveVersions(directory_) : retired;
+  entry.status = Status{0, saved.Succeeded() ? peer->Error() : saved.Error().message};
+  co_return saved;
+}
+
+Task<void> McpConnections::Watch(std::weak_ptr<McpConnections> owner, std::string id, std::weak_ptr<McpStdio> process) {
+  for (;;) {
+    co_await Delay(60ms);
+    auto self = owner.lock();
+    auto peer = process.lock();
+    if (!self || !peer) co_return;
+    auto& connection = *self->servers_.at(id).connection;
+    if (!connection.enabled || connection.stdio_peer != peer) co_return;
+    if (connection.refreshing) continue;
+    co_await peer->Poll();
+    if (!connection.enabled || connection.refreshing || connection.stdio_peer != peer) continue;
+    if (!peer->Error().empty()) {
+      connection.refreshing = true;
+      const auto reset = std::unique_ptr<bool, void(*)(bool*)>{&connection.refreshing, [](bool* busy) { *busy = false; }};
+      static_cast<void>(co_await self->Disconnect(id));
+      co_return;
+    } else if (auto changed = peer->TakeListChange()) {
+      static_cast<void>(co_await self->Refresh(id, DecodeJson(*changed)));
+    }
+  }
+}
+#endif
 
 kit::Async<void> McpConnections::Apply(const std::vector<McpServer>& servers) {
   std::vector<std::shared_ptr<kit::McpToolCatalog>> withdrawn_catalogs;
   for (auto& [id, entry] : servers_) {
     if (!entry.connection->enabled || std::ranges::find(servers, entry.server) != servers.end()) continue;
     entry.connection->enabled = false;
+#ifdef _WIN32
+    if (entry.connection->stdio_peer) {
+      entry.connection->stdio_peer->Stop();
+      entry.connection->stdio_peer.reset();
+    }
+#endif
     withdrawn_catalogs.push_back(entry.catalog);
   }
   std::optional<kit::AgentError> error;
@@ -340,8 +470,9 @@ kit::Async<void> McpConnections::Apply(const std::vector<McpServer>& servers) {
 std::optional<McpConnections::Status> McpConnections::ConnectionStatus(const McpServer& server) const {
   const auto found = servers_.find(server.id);
   if (found == servers_.end() || found->second.server != server) return {};
-  if (!found->second.connection->enabled && found->second.status.error.empty()) return {};
-  return found->second.status;
+  const auto& status = found->second.status.Get();
+  if (!found->second.connection->enabled && status.error.empty()) return {};
+  return status;
 }
 
 } // namespace agentkit_preview

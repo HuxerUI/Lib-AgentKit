@@ -6,22 +6,103 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 
-def verify(executable, fixture, legacy):
-    calls = []
-    failures = []
-    path = "/mcp-legacy" if legacy else "/mcp"
-    tool_count = 65
-    tools = [{
+def tool_list():
+    items = [{
         "name": f"release_fixture_{index}",
         "description": f"Release fixture tool {index}",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
-    } for index in range(tool_count - 1)]
-    tools.append({
+    } for index in range(64)]
+    items.append({
         "name": "get_release_count", "description": "Read the number of published releases",
         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False},
     })
+    return items
+
+
+def stdio_peer(legacy):
+    fixture = pathlib.Path.cwd()
+    assert "HUXERUI_AGENTKIT_MODEL" not in os.environ, "Model environment leaked to the subprocess"
+    assert fixture.name.startswith("GanWork MCP "), "Configured child working directory was lost"
+    assert sys.argv[3] == 'quoted "argument" \\', "Child argument quoting was incorrect"
+    serial = threading.Lock()
+    ready = threading.Event()
+    revision = 1
+    writes = 0
+    subscription = None
+    seen = set()
+
+    def send(message):
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+        sys.stdout.flush()
+
+    def announce_change():
+        ready.wait()
+        while not (fixture / "mcp-change").exists():
+            time.sleep(0.02)
+        with serial:
+            nonlocal revision
+            revision += 1
+            params = {} if legacy else {"_meta": {"io.modelcontextprotocol/subscriptionId": subscription}}
+            send({"method": "notifications/tools/list_changed", "params": params})
+
+    threading.Thread(target=announce_change, daemon=True).start()
+    for line in sys.stdin:
+        request = json.loads(line)
+        method = request["method"]
+        params = request.get("params", {})
+        request_id = request.get("id")
+        with serial:
+            if request_id is not None:
+                assert request_id not in seen, "MCP request replayed on the same connection"
+                seen.add(request_id)
+            if method == "initialize" and legacy:
+                assert params["protocolVersion"] == "2025-11-25"
+                result = {"protocolVersion": "2025-11-25", "capabilities": {"tools": {"listChanged": True}},
+                          "serverInfo": {"name": "Local fixture", "version": "1"}}
+            elif method == "notifications/initialized" and legacy:
+                ready.set()
+                continue
+            elif method == "subscriptions/listen" and not legacy:
+                assert params["notifications"] == {"toolsListChanged": True}
+                subscription = request_id
+                send({"method": "notifications/subscriptions/acknowledged", "params": {
+                    "notifications": params["notifications"],
+                    "_meta": {"io.modelcontextprotocol/subscriptionId": subscription}}})
+                ready.set()
+                continue
+            elif method == "tools/list":
+                assert ready.is_set(), "The host did not initialize notifications"
+                items = tool_list()
+                if revision > 1:
+                    items[-1]["description"] += " (revised)"
+                result = {"tools": items}
+            elif method == "tools/call":
+                assert (fixture / "mcp-approved").exists() and revision == 2, "An MCP invocation bypassed review"
+                assert params["name"] == "get_release_count" and params["arguments"] == {}
+                writes += 1
+                with (fixture / "mcp-writes.jsonl").open("a", encoding="utf-8") as log:
+                    log.write(json.dumps({"id": request_id, "revision": revision}) + "\n")
+                (fixture / "mcp-called").touch()
+                if writes == 2:
+                    return 71
+                result = {"content": [], "structuredContent": {"release_count": 7}}
+            else:
+                raise ValueError(f"Unexpected MCP method {method}")
+            if not legacy:
+                assert params["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+                result["resultType"] = "complete"
+            send({"id": request_id, "result": result})
+    return 0
+
+
+def verify(executable, fixture, legacy, local=False):
+    calls = []
+    failures = []
+    path = "/mcp-legacy" if legacy else "/mcp"
+    tools = tool_list()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -96,14 +177,20 @@ def verify(executable, fixture, legacy):
                 delta = {"content": '{"route":"answer"}'}
                 reason = "stop"
             elif any(message["role"] == "tool" for message in history):
-                assert '"release_count":7' in json.dumps(history).replace("\\", "").replace(" ", ""), "MCP result was omitted"
-                delta = {"content": "The MCP fixture reports seven releases."}
+                if '"release_count":7' in json.dumps(history).replace("\\", "").replace(" ", ""):
+                    delta = {"content": "The MCP fixture reports seven releases."}
+                else:
+                    assert local and (fixture / "mcp-change").exists(), "MCP result was omitted"
+                    delta = {"content": "The older MCP plan was retired."}
                 reason = "stop"
             else:
                 descriptions = {entry["function"]["description"] for entry in request["tools"]}
-                assert all(tool["description"] in descriptions for tool in tools), "The model did not receive all 65 MCP tools"
+                assert all(tool["description"] in descriptions for tool in tools[:-1]), "The model did not receive all 65 MCP tools"
+                description = tools[-1]["description"]
+                if local and (fixture / "mcp-change").exists():
+                    description += " (revised)"
                 tool = next(entry["function"] for entry in request["tools"]
-                            if entry["function"]["description"] == "Read the number of published releases")
+                            if entry["function"]["description"] == description)
                 delta = {"tool_calls": [{"index": 0, "id": "release-count", "type": "function",
                                          "function": {"name": tool["name"], "arguments": "{}"}}]}
                 reason = "tool_calls"
@@ -120,7 +207,12 @@ def verify(executable, fixture, legacy):
         env.update(HUXERUI_AGENTKIT_MODEL="extension-fixture", HUXERUI_AGENTKIT_BASE_URL=base + "/v1",
                    HUXERUI_AGENTKIT_PROVIDER="compatible", HUXERUI_AGENTKIT_PROTOCOL="chat-completions")
         try:
-            result = subprocess.run([executable, "--extensions", str(fixture), base + path], env=env, timeout=70)
+            if local:
+                mode = "legacy" if legacy else "current"
+                args = [executable, "--extensions-stdio", str(fixture), sys.executable, str(pathlib.Path(__file__).resolve()), mode]
+            else:
+                args = [executable, "--extensions", str(fixture), base + path]
+            result = subprocess.run(args, env=env, timeout=70)
         finally:
             server.shutdown()
             worker.join()
@@ -128,6 +220,10 @@ def verify(executable, fixture, legacy):
         raise RuntimeError(failures)
     if result.returncode:
         return result.returncode
+    if local:
+        rows = [json.loads(line) for line in (fixture / "mcp-writes.jsonl").read_text(encoding="utf-8").splitlines()]
+        assert len(rows) == 2 and len({row["id"] for row in rows}) == 2 and all(row["revision"] == 2 for row in rows)
+        return 0
     expected = ["tools/list", "tools/call"]
     if legacy:
         expected = ["initialize", "notifications/initialized"] + expected
@@ -137,8 +233,11 @@ def verify(executable, fixture, legacy):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--peer":
+        sys.exit(stdio_peer(sys.argv[2] == "legacy"))
+    local = len(sys.argv) == 3 and sys.argv[2] == "--stdio"
     for legacy in (False, True):
-        with tempfile.TemporaryDirectory() as directory:
-            result = verify(sys.argv[1], pathlib.Path(directory), legacy)
+        with tempfile.TemporaryDirectory(prefix="GanWork MCP ") as directory:
+            result = verify(sys.argv[1], pathlib.Path(directory), legacy, local)
             if result:
                 sys.exit(result)
