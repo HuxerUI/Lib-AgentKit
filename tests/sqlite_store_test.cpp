@@ -38,11 +38,16 @@ public:
   explicit LostReceiptStore(std::shared_ptr<kit::SessionStore> store, bool multi_record_only = false, bool recover = true)
       : store_(std::move(store)), multi_record_only_(multi_record_only), recover_(recover) {}
 
-  kit::Async<kit::StoreImage> LoadAsync() override { return store_->LoadAsync(); }
+  kit::Async<kit::StoreImage> LoadAsync(std::vector<kit::StoreRead> reads) override {
+    loaded_ranges.push_back(reads);
+    auto result = co_await store_->LoadAsync(std::move(reads));
+    if (after_load) after_load();
+    co_return result;
+  }
 
   kit::Async<kit::Revision> CommitAsync(kit::StoreTransaction transaction) override {
     const bool inject = !multi_record_only_ || std::ranges::count_if(transaction.writes,
-        [](const kit::StoreWrite& write) { return write.collection != "agentkit.session-events"; }) > 1;
+        [](const kit::StoreWrite& write) { return !write.collection.starts_with("agentkit.session-events/"); }) > 1;
     auto result = co_await store_->CommitAsync(std::move(transaction));
     if (result.Succeeded() && inject && std::exchange(drop_, false)) {
       co_return kit::AgentResult<kit::Revision>::Failure(
@@ -58,6 +63,8 @@ public:
   }
 
   int lookups = 0;
+  std::vector<std::vector<kit::StoreRead>> loaded_ranges;
+  std::function<void()> after_load;
 
 private:
   static kit::Async<std::optional<kit::Revision>> MissingReceipt() {
@@ -74,8 +81,8 @@ const std::vector<std::byte> private_model_state{std::byte{0x5a}, std::byte{0x00
 
 class OneTurn final : public kit::ModelTurnStream {
 public:
-  explicit OneTurn(std::vector<kit::ModelEvent> events, bool pause_after_first = false)
-      : events_(std::move(events)), pause_after_first_(pause_after_first) {}
+  explicit OneTurn(std::vector<kit::ModelEvent> events, std::optional<std::size_t> pause_after = {})
+      : events_(std::move(events)), pause_after_(pause_after) {}
 
   explicit OneTurn(bool tool = false, std::optional<kit::ModelResumeState> resume = {},
                    std::string tool_name = "test.effect")
@@ -86,7 +93,7 @@ public:
             kit::ModelTextDelta{"Ready"}, kit::ModelFinished{kit::ModelFinishReason::Completed, {}}}) {}
 
   kit::Async<std::optional<kit::ModelEvent>> ReadAsync() override {
-    if (pause_after_first_ && index_ == 1) co_await huxerui::Delay(1h);
+    if (pause_after_ == index_) co_await huxerui::Delay(1h);
     std::optional<kit::ModelEvent> event;
     if (index_ < events_.size()) event = std::move(events_[index_++]);
     co_return kit::AgentResult<std::optional<kit::ModelEvent>>::Success(std::move(event));
@@ -99,7 +106,7 @@ public:
 private:
   std::vector<kit::ModelEvent> events_;
   std::size_t index_ = 0;
-  bool pause_after_first_ = false;
+  std::optional<std::size_t> pause_after_;
 };
 
 class CountingModel final : public kit::ModelProvider {
@@ -119,9 +126,12 @@ public:
     if (calling_tool && with_private_state) resume = kit::ModelResumeState{request.provider, 1, private_model_state};
     received_state = std::move(request.continuation);
     if (split_text && !calling_tool) {
-      co_return kit::AgentResult<std::unique_ptr<kit::ModelTurnStream>>::Success(std::make_unique<OneTurn>(
-          std::vector<kit::ModelEvent>{kit::ModelTextDelta{"Ready"}, kit::ModelTextDelta{" \xe4\xbd\xa0\xe5\xa5\xbd"},
-                                      kit::ModelFinished{kit::ModelFinishReason::Completed, {}}}, pause_text));
+      std::vector<kit::ModelEvent> events{kit::ModelTextDelta{"Ready"}, kit::ModelTextDelta{" \xe4\xbd\xa0\xe5\xa5\xbd"}};
+      if (pause_text) events.push_back(kit::ModelTextDelta{" \xf0\x9f\x8c\x8d"});
+      const auto pause_after = pause_text ? std::optional{events.size()} : std::nullopt;
+      events.push_back(kit::ModelFinished{kit::ModelFinishReason::Completed, {}});
+      co_return kit::AgentResult<std::unique_ptr<kit::ModelTurnStream>>::Success(
+          std::make_unique<OneTurn>(std::move(events), pause_after));
     }
     co_return kit::AgentResult<std::unique_ptr<kit::ModelTurnStream>>::Success(
         std::make_unique<OneTurn>(calling_tool, std::move(resume), std::move(tool)));
@@ -228,6 +238,32 @@ std::shared_ptr<kit::AgentRuntime> RegisterRuntime(std::shared_ptr<kit::SessionS
 
 huxerui::Task<void> Eventually(std::function<bool()> condition, const char* message);
 
+huxerui::Task<void> VerifyColdEventWindow(kit::Conversation& session, const std::vector<kit::SessionEvent>& live) {
+  std::vector<kit::Sequence> resumed;
+  auto observer = Take(co_await session.ObserveEventsAsync(live.front().sequence, [&](auto update) {
+    const auto batch = Take(std::move(update));
+    for (const auto& event : batch->events) resumed.push_back(event.sequence);
+  }));
+  co_await Eventually([&] { return resumed.size() == live.size() - 1; }, "a cursor inside an event batch skipped events");
+  Check(resumed.front() == live[1].sequence && resumed.back() == live.back().sequence,
+      "a cursor inside an event batch replayed the wrong interval");
+  observer.Reset();
+}
+
+huxerui::Task<void> VerifyColdEventAccess(kit::Conversation& session, LostReceiptStore& store, bool& may_read) {
+  std::optional<kit::ErrorCode> revoked;
+  store.after_load = [&] { may_read = false; };
+  auto observer = Take(co_await session.ObserveEventsAsync(0, [&](auto update) {
+    Check(!update.Succeeded(), "a journal read delivered events after read access was revoked");
+    revoked = update.Error().code;
+  }));
+  co_await Eventually([&] { return revoked.has_value(); }, "cold journal read did not recheck permissions");
+  Check(*revoked == kit::ErrorCode::PermissionDenied, "cold journal access changed with the wrong error");
+  observer.Reset();
+  store.after_load = {};
+  may_read = true;
+}
+
 huxerui::Task<void> VerifyRuntimeReopen(huxerui::File file) {
   auto command = kit::NewCommandId();
   kit::CreateSessionRequest request{
@@ -281,7 +317,8 @@ huxerui::Task<void> VerifyRuntimeReopen(huxerui::File file) {
     Take(co_await runtime->CloseAsync());
   }
   {
-    auto store = Take(co_await agentkit_host::OpenSqliteSessionStoreAsync(file));
+    auto store = std::make_shared<LostReceiptStore>(
+        Take(co_await agentkit_host::OpenSqliteSessionStoreAsync(file)), true);
     auto model = std::make_shared<CountingModel>();
     bool may_read = true;
     auto runtime = RegisterRuntime(store, model, {}, false, {}, [&](kit::PolicyRequest request) -> kit::Async<kit::PolicyDecision> {
@@ -289,6 +326,10 @@ huxerui::Task<void> VerifyRuntimeReopen(huxerui::File file) {
           !may_read && request.capability == kit::Capability::ReadSession ? kit::AccessDecision::Deny : kit::AccessDecision::Allow});
     });
     Take(co_await runtime->StartAsync());
+    Check(store->loaded_ranges.size() == 1 && store->loaded_ranges.front().size() == 2 &&
+          std::ranges::none_of(store->loaded_ranges.front(),
+              [](const auto& read) { return read.collection.starts_with("agentkit.session-events/"); }),
+          "starting with completed sessions read their event journals");
     auto original = Take(co_await runtime->Commands().ReadAsync(command));
     auto replay = Take(co_await runtime->Sessions().CreateAsync(command, request));
     Check(original.accepted.commit == replay.stamp.commit && replay.stamp.commit == first.stamp.commit,
@@ -312,7 +353,15 @@ huxerui::Task<void> VerifyRuntimeReopen(huxerui::File file) {
       }
     }));
     co_await Eventually([&] { return replayed == live.size(); }, "SQLite did not replay the complete journal");
+    Check(store->loaded_ranges.size() == 2 && store->loaded_ranges.back().size() == 1 &&
+          store->loaded_ranges.back().front().collection == "agentkit.session-events/" + created.session.value &&
+          store->loaded_ranges.back().front().limit == 256,
+          "event replay did not load a bounded range from the selected session");
     journal.Reset();
+
+    co_await VerifyColdEventWindow(*session, live);
+    co_await VerifyColdEventAccess(*session, *store, may_read);
+    session = Take(co_await runtime->Sessions().OpenAsync(created.session));
 
     std::vector<kit::SessionEvent> changes;
     std::optional<kit::ErrorCode> ended;
@@ -336,8 +385,10 @@ huxerui::Task<void> VerifyRuntimeReopen(huxerui::File file) {
   {
     auto store = Take(co_await agentkit_host::OpenSqliteSessionStoreAsync(file));
     const auto image = Take(co_await store->LoadAsync());
+    const auto revision = Take(co_await store->FindCommitAsync(first.stamp.commit));
+    const auto journal_collection = "agentkit.session-events/" + std::get<kit::SessionCreated>(first.outcome).session.value;
     const auto missing = std::ranges::find_if(image.records, [&](const auto& row) {
-      return row.collection == "agentkit.session-events" && row.key == first.stamp.commit.value;
+      return row.collection == journal_collection && row.revision == revision;
     });
     Check(missing != image.records.end(), "the journal was not persisted with the creation commit");
     kit::StoreTransaction remove{{kit::NewCommandId().value}, image.revision,
@@ -370,8 +421,11 @@ huxerui::Task<void> VerifyRuntimeReopen(huxerui::File file) {
 struct StreamingCheckpoint {
   kit::SessionId session;
   kit::MessageRef message;
+  kit::BlockId block;
   kit::Sequence cursor;
 };
+
+constexpr std::string_view streamed_checkpoint_text = "Ready \xe4\xbd\xa0\xe5\xa5\xbd \xf0\x9f\x8c\x8d";
 
 huxerui::Task<void> SaveStreamingCheckpoint(huxerui::File file, StreamingCheckpoint& saved) {
   auto store = Take(co_await agentkit_host::OpenSqliteSessionStoreAsync(file));
@@ -382,30 +436,63 @@ huxerui::Task<void> SaveStreamingCheckpoint(huxerui::File file, StreamingCheckpo
   auto created = Take(co_await runtime->Sessions().CreateAsync(kit::NewCommandId(), {
       .options = {.agent = {"test.agent"}}, .initial = kit::SendInput{.text = "Interrupted stream"}}));
   auto session = Take(co_await runtime->Sessions().OpenAsync(std::get<kit::SessionCreated>(created.outcome).session));
-  co_await Eventually([&] { return session->Snapshot()->messages.back().state == kit::MessageState::Streaming; },
-      "the streaming checkpoint was not committed");
+  co_await Eventually([&] {
+    const auto snapshot = session->Snapshot();
+    const auto& message = snapshot->messages.back();
+    return message.state == kit::MessageState::Streaming &&
+        std::get<kit::TextBlock>(message.blocks.front().body).text == streamed_checkpoint_text;
+  }, "the streaming text deltas were not committed");
   const auto snapshot = session->Snapshot();
-  saved = {snapshot->summary.id, snapshot->messages.back().ref, snapshot->event_sequence};
+  const auto& message = snapshot->messages.back();
+  saved = {snapshot->summary.id, message.ref, message.blocks.front().id, snapshot->event_sequence};
+  const auto stored = Take(co_await store->LoadAsync());
+  const auto checkpoint = std::ranges::find_if(stored.records, [&](const auto& row) {
+    return row.collection == "agentkit.session" && row.key == saved.session.value;
+  });
+  Check(checkpoint != stored.records.end() && stored.revision == checkpoint->revision + 2,
+      "streaming deltas rewrote the full session checkpoint");
 }
 
 huxerui::Task<void> RecoverStreamingCheckpoint(huxerui::File file, const StreamingCheckpoint& saved) {
-  auto store = Take(co_await agentkit_host::OpenSqliteSessionStoreAsync(file));
+  auto store = std::make_shared<LostReceiptStore>(
+      Take(co_await agentkit_host::OpenSqliteSessionStoreAsync(file)), true);
   auto model = std::make_shared<CountingModel>();
   auto runtime = RegisterRuntime(store, model);
   Take(co_await runtime->StartAsync());
+  Check(store->loaded_ranges.size() == 2 && store->loaded_ranges.back().size() == 1 &&
+        store->loaded_ranges.back().front().collection == "agentkit.session-events/" + saved.session.value &&
+        std::stoull(store->loaded_ranges.back().front().after) == saved.cursor - 2,
+        "stream recovery did not seek to the saved checkpoint");
   auto session = Take(co_await runtime->Sessions().OpenAsync(saved.session));
   std::optional<kit::Message> interrupted;
+  std::string deltas;
+  std::size_t replayed_deltas = 0;
+  auto from_opening = Take(co_await session->ObserveEventsAsync(saved.cursor - 2, [&](auto update) {
+    const auto batch = Take(std::move(update));
+    for (const auto& event : batch->events) {
+      if (const auto* delta = std::get_if<kit::MessageDelta>(&event.body)) {
+        Check(delta->message == saved.message && delta->block == saved.block, "recovered delta identity changed");
+        ++replayed_deltas;
+        deltas += delta->utf8;
+      }
+    }
+  }));
   auto journal = Take(co_await session->ObserveEventsAsync(saved.cursor, [&](auto update) {
     const auto batch = Take(std::move(update));
     for (const auto& event : batch->events) {
+      Check(!std::holds_alternative<kit::MessageDelta>(event.body), "the saved cursor replayed a committed text delta");
       if (const auto* message = std::get_if<kit::Message>(&event.body)) interrupted = *message;
     }
   }));
-  co_await Eventually([&] { return interrupted.has_value(); }, "the recovery commit did not publish the interrupted message");
+  co_await Eventually([&] { return interrupted.has_value() && replayed_deltas >= 2; },
+      "the recovery journal did not publish the deltas and interrupted message");
   Check(interrupted->state == kit::MessageState::Interrupted && interrupted->ref.message == saved.message.message &&
         interrupted->ref.version == saved.message.version + 1 &&
-        std::get<kit::TextBlock>(interrupted->blocks.front().body).text == "Ready" && model->starts == 0,
+        interrupted->blocks.front().id == saved.block &&
+        std::get<kit::TextBlock>(interrupted->blocks.front().body).text == streamed_checkpoint_text &&
+        replayed_deltas == 2 && deltas == " \xe4\xbd\xa0\xe5\xa5\xbd \xf0\x9f\x8c\x8d" && model->starts == 0,
         "recovery replaced the streamed prefix or ran the model again");
+  from_opening.Reset();
   journal.Reset();
   Take(co_await runtime->CloseAsync());
 }
@@ -510,7 +597,9 @@ public:
   ReviewExecutionFaultStore(std::shared_ptr<kit::SessionStore> store, const SavedReview& state)
       : store_(std::move(store)), state_(state) {}
 
-  kit::Async<kit::StoreImage> LoadAsync() override { return store_->LoadAsync(); }
+  kit::Async<kit::StoreImage> LoadAsync(std::vector<kit::StoreRead> reads) override {
+    return store_->LoadAsync(std::move(reads));
+  }
 
   kit::Async<kit::Revision> CommitAsync(kit::StoreTransaction transaction) override {
     if (state_.reviews && ++after_review_ >= 2) {
@@ -802,8 +891,7 @@ huxerui::Task<void> UseLegacyToolPlanFields(huxerui::File file, kit::SessionId s
   Check(record != image.records.end(), "approval checkpoint was not stored");
   const auto* begin = reinterpret_cast<const std::uint8_t*>(record->data.data());
   auto document = nlohmann::json::from_cbor(begin, begin + record->data.size());
-  Check(document.at("schema") == 2, "parallel tool checkpoints require the new session schema");
-  document["schema"] = 1;
+  Check(document.at("schema") == 1, "session checkpoint did not use schema 1");
   auto& run = document.at("session").at("runs").at(0);
   auto plan = run.at("tool_plans").at(0).at(1);
   run["prepared_tool"] = std::move(plan.at("prepared"));
@@ -1468,7 +1556,9 @@ class SourcePlanFaultStore final : public kit::SessionStore {
 public:
   explicit SourcePlanFaultStore(std::shared_ptr<kit::SessionStore> store) : store_(std::move(store)) {}
 
-  kit::Async<kit::StoreImage> LoadAsync() override { return store_->LoadAsync(); }
+  kit::Async<kit::StoreImage> LoadAsync(std::vector<kit::StoreRead> reads) override {
+    return store_->LoadAsync(std::move(reads));
+  }
 
   kit::Async<kit::Revision> CommitAsync(kit::StoreTransaction transaction) override {
     if (blocked) {
@@ -2271,6 +2361,12 @@ huxerui::Task<void> VerifyStore(huxerui::File file) {
 
   auto fault_db = co_await db::Database::OpenAsync(file);
   if (!fault_db) throw std::runtime_error(fault_db.Error().Message());
+  auto digest = co_await fault_db->QueryAsync<std::string>(
+      "SELECT hex(payload) FROM agentkit_store_commits WHERE commit_id = 'create'",
+      [](const db::RowView& row) { return row.Get<std::string>(0); });
+  Check(digest && digest->size() == 1 &&
+        digest->front() == "41474B53484101800B0AEE068643A8C767B2E9C801B33C5B255EFE68C1AD666BEF9208BA1B76C4A2",
+        "new commit records the canonical SHA-256 digest");
   auto trigger = co_await fault_db->ExecuteAsync(
       "CREATE TRIGGER fail_test_record BEFORE INSERT ON agentkit_store_records "
       "WHEN NEW.record_key = 'z' BEGIN SELECT RAISE(ABORT, 'injected write failure'); END");
@@ -2298,6 +2394,17 @@ huxerui::Task<void> VerifyStore(huxerui::File file) {
   Check(Take(co_await reopened->FindCommitAsync({"create"})) == 1 &&
         Take(co_await reopened->FindCommitAsync({"deletion"})) == 2, "commit lookup survived reopen");
   Check(Take(co_await reopened->CommitAsync(deletion)) == 2, "duplicate deletion survived reopen");
+
+  kit::StoreTransaction replacement{{"replacement"}, 2, {{"session", "a", {}, second}}};
+  Check(Take(co_await reopened->CommitAsync(replacement)) == 3, "replacement revision");
+  begin.writes.back().data = first;
+  Check(Take(co_await reopened->CommitAsync(begin)) == 1, "the original commit replayed after its data was replaced");
+  begin.writes.back().data = second;
+  ExpectError(co_await reopened->CommitAsync(begin), kit::ErrorCode::Conflict);
+  image = Take(co_await reopened->LoadAsync());
+  Check(image.revision == 3 && image.records.size() == 2 && image.records.back().key == "a" &&
+        image.records.back().revision == 3 && image.records.back().data == second,
+        "replay did not rewrite the current record or advance the revision");
 }
 
 struct CollaborationFixture {

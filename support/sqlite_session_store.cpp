@@ -1,5 +1,12 @@
 #include "sqlite_session_store.h"
 
+// PicoSHA2 v1.0.1, https://github.com/okdshin/PicoSHA2/tree/161cb3fc4170fa7a3eca9e582cebd27cc4d1fe29
+#include "third_party/picosha2.h"
+
+#include <array>
+#include <iterator>
+#include <span>
+
 namespace agentkit_host {
 namespace db = huxerui::sqlite;
 namespace kit = huxerui::agentkit;
@@ -27,32 +34,53 @@ db::Result<kit::Revision> CurrentRevision(db::Transaction& txn) {
   return current->front();
 }
 
-void AppendInteger(Bytes& output, std::uint64_t value) {
-  for (unsigned shift = 0; shift < 64; shift += 8) {
-    output.push_back(static_cast<std::byte>((value >> shift) & 0xff));
-  }
-}
+// Identifies the SHA-256 encoding of a normalized transaction.
+constexpr std::array commit_digest_tag{
+    std::byte{'A'}, std::byte{'G'}, std::byte{'K'}, std::byte{'S'},
+    std::byte{'H'}, std::byte{'A'}, std::byte{1}, std::byte{0x80}};
 
-void AppendText(Bytes& output, const std::string& text) {
-  AppendInteger(output, text.size());
-  for (unsigned char ch : text) output.push_back(static_cast<std::byte>(ch));
-}
-
-Bytes CommitPayload(const kit::StoreTransaction& request) {
-  Bytes bytes;
-  AppendInteger(bytes, request.expected_store_revision);
-  AppendInteger(bytes, request.writes.size());
+Bytes CommitDigest(const kit::StoreTransaction& request) {
+  picosha2::hash256_one_by_one hasher;
+  const auto append = [&hasher](std::span<const std::byte> bytes) {
+    constexpr std::size_t block_size = 64 * 1024;
+    while (!bytes.empty()) {
+      const auto size = std::min(bytes.size(), block_size);
+      const auto* first = reinterpret_cast<const unsigned char*>(bytes.data());
+      hasher.process(first, first + size);
+      bytes = bytes.subspan(size);
+    }
+  };
+  const auto append_integer = [&append](std::uint64_t value) {
+    std::array<std::byte, 8> encoded;
+    for (std::size_t i = 0; i < encoded.size(); ++i) {
+      encoded[i] = static_cast<std::byte>((value >> (8 * i)) & 0xff);
+    }
+    append(encoded);
+  };
+  const auto append_string = [&append, &append_integer](const std::string& value) {
+    append_integer(value.size());
+    append(std::as_bytes(std::span(value)));
+  };
+  append_integer(request.expected_store_revision);
+  append_integer(request.writes.size());
   for (const auto& write : request.writes) {
-    AppendText(bytes, write.collection);
-    AppendText(bytes, write.key);
-    AppendInteger(bytes, write.expected.value_or(0));
-    bytes.push_back(write.data ? std::byte{1} : std::byte{0});
+    append_string(write.collection);
+    append_string(write.key);
+    append_integer(write.expected.value_or(0));
+    const std::array present{write.data ? std::byte{1} : std::byte{0}};
+    append(present);
     if (write.data) {
-      AppendInteger(bytes, write.data->size());
-      bytes.insert(bytes.end(), write.data->begin(), write.data->end());
+      append_integer(write.data->size());
+      append(std::span<const std::byte>(*write.data));
     }
   }
-  return bytes;
+  hasher.finish();
+  std::array<unsigned char, picosha2::k_digest_size> digest;
+  hasher.get_hash_bytes(digest.begin(), digest.end());
+  Bytes payload(commit_digest_tag.begin(), commit_digest_tag.end());
+  const auto bytes = std::as_bytes(std::span(digest));
+  payload.insert(payload.end(), bytes.begin(), bytes.end());
+  return payload;
 }
 
 db::Result<kit::StoreValue> ReadValue(const db::RowView& row) {
@@ -67,14 +95,28 @@ db::Result<kit::StoreValue> ReadValue(const db::RowView& row) {
   return kit::StoreValue{std::move(collection).Value(), std::move(key).Value(), *revision, std::move(data).Value()};
 }
 
-db::Result<kit::StoreImage> Load(db::Transaction& txn) {
+db::Result<kit::StoreImage> Load(db::Transaction& txn, const std::vector<kit::StoreRead>& reads) {
   auto revision = CurrentRevision(txn);
   if (!revision) return revision.Error();
-  auto rows = txn.Query<kit::StoreValue>(
-      "SELECT collection, record_key, revision, data FROM agentkit_store_records ORDER BY collection, record_key",
-      ReadValue);
-  if (!rows) return rows.Error();
-  return kit::StoreImage{*revision, std::move(rows).Value()};
+  if (reads.empty()) {
+    auto rows = txn.Query<kit::StoreValue>(
+        "SELECT collection, record_key, revision, data FROM agentkit_store_records ORDER BY collection, record_key",
+        ReadValue);
+    if (!rows) return rows.Error();
+    return kit::StoreImage{*revision, std::move(rows).Value()};
+  }
+  kit::StoreImage image{*revision, {}};
+  for (const auto& range : reads) {
+    const auto limit = range.limit ? static_cast<std::int64_t>(range.limit) : -1;
+    auto rows = txn.Query<kit::StoreValue>(
+        "SELECT collection, record_key, revision, data FROM agentkit_store_records "
+        "WHERE collection = ? AND record_key > ? ORDER BY record_key LIMIT ?",
+        ReadValue, range.collection, range.after, limit);
+    if (!rows) return rows.Error();
+    auto records = std::move(rows).Value();
+    image.records.insert(image.records.end(), std::make_move_iterator(records.begin()), std::make_move_iterator(records.end()));
+  }
+  return image;
 }
 
 using CommitRow = std::pair<kit::Revision, Bytes>;
@@ -93,10 +135,9 @@ db::Result<kit::AgentResult<kit::Revision>> Commit(db::Transaction& txn, kit::St
   auto existing = txn.Query<CommitRow>(
       "SELECT revision, payload FROM agentkit_store_commits WHERE commit_id = ?", DecodeCommit, request.commit.value);
   if (!existing) return existing.Error();
-  const auto payload = CommitPayload(request);
   if (!existing->empty()) {
     const auto& [revision, recorded] = existing->front();
-    return recorded == payload ? kit::AgentResult<kit::Revision>::Success(revision)
+    return recorded == CommitDigest(request) ? kit::AgentResult<kit::Revision>::Success(revision)
         : Fail<kit::Revision>(kit::ErrorCode::Conflict, "Commit ID already has a different payload", *current);
   }
   if (*current != request.expected_store_revision) {
@@ -128,15 +169,16 @@ db::Result<kit::AgentResult<kit::Revision>> Commit(db::Transaction& txn, kit::St
   }
   auto recorded = txn.Execute(
       "INSERT INTO agentkit_store_commits(commit_id, revision, payload) VALUES (?, ?, ?)",
-      request.commit.value, revision, payload);
+      request.commit.value, revision, CommitDigest(request));
   if (!recorded) return recorded.Error();
   auto published = txn.Execute("UPDATE agentkit_store_meta SET revision = ? WHERE singleton = 1", revision);
   if (!published) return published.Error();
   return kit::AgentResult<kit::Revision>::Success(static_cast<kit::Revision>(revision));
 }
 
-kit::Async<kit::StoreImage> LoadImage(db::Database database) {
-  auto loaded = co_await database.TransactionAsync(Load);
+kit::Async<kit::StoreImage> LoadImage(db::Database database, std::vector<kit::StoreRead> reads) {
+  auto load = [reads = std::move(reads)](db::Transaction& txn) { return Load(txn, reads); };
+  auto loaded = co_await database.TransactionAsync(std::move(load));
   if (!loaded) co_return StoreError<kit::StoreImage>(loaded.Error());
   co_return kit::AgentResult<kit::StoreImage>::Success(std::move(loaded).Value());
 }
@@ -166,7 +208,9 @@ class SqliteSessionStore final : public kit::SessionStore {
 public:
   explicit SqliteSessionStore(db::Database database) : database_(std::move(database)) {}
 
-  kit::Async<kit::StoreImage> LoadAsync() override { return LoadImage(database_); }
+  kit::Async<kit::StoreImage> LoadAsync(std::vector<kit::StoreRead> reads) override {
+    return LoadImage(database_, std::move(reads));
+  }
 
   kit::Async<kit::Revision> CommitAsync(kit::StoreTransaction request) override {
     return WriteTransaction(database_, std::move(request));

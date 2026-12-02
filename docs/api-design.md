@@ -2787,6 +2787,12 @@ struct StoreValue {
   std::vector<std::byte> data;
 };
 
+struct StoreRead {
+  std::string collection;
+  std::string after;
+  std::uint32_t limit = 0;
+};
+
 struct StoreImage {
   Revision revision;
   std::vector<StoreValue> records;
@@ -2801,7 +2807,7 @@ struct StoreTransaction {
 class SessionStore {
 public:
   virtual ~SessionStore() = default;
-  virtual Async<StoreImage> LoadAsync() = 0;
+  virtual Async<StoreImage> LoadAsync(std::vector<StoreRead> reads = {}) = 0;
   virtual Async<Revision> CommitAsync(StoreTransaction transaction) = 0;
   virtual Async<std::optional<Revision>> FindCommitAsync(CommitId commit) = 0;
 };
@@ -2810,6 +2816,7 @@ public:
 - 存储后端按预期修订原子提交一组不透明记录，所有读者看到完整提交。命令回执、会话事件、项目更新、待调度事项和必要检查点一起提交。相同提交 ID 在恢复时可查询。后端使用运行时生成的编码，宿主负责介质、权限和保留策略。写入缺省 `expected` 表示键应不存在，缺省 `data` 表示删除已存在的键。提交 ID 重复时返回原修订，载荷冲突返回 `Conflict`。
 - Preview 在原生目标使用 SQLite，在 Web 使用同源的 IndexedDB。Web 在同一事务检查修订并登记记录和原提交回执，事务成功后返回回执。会话、模型与权限偏好、会话归类都按本浏览器的持久存储范围恢复。并发写入按修订冲突处理，归类的并发更新按最新记录重试。 [IndexedDB 事务](https://www.w3.org/TR/IndexedDB/#transaction-construct)
 - 重启先加载已提交快照，恢复队列、当前 Run 的补充及应用状态、消息回复、活跃 Run、目标定义及收尾记录、任务尝试、候选、产物依赖和未结清的工具计划和审查、目标审核及已激活的 Skill 版本。恢复检查点包含阶段和 schema 版本、待处理 ID、绑定的输入与授权范围。按同一适配器和授权输入边界恢复获准落盘的模型续轮状态。先按原命令查找已登记的操作，再以原交互、回复或任务尝试重新登记等待。已消费的请求、已分配的任务尝试和分叉子会话均按原 ID 恢复。会话来源、转交记录和原命令的创建结果在恢复后按当前权限投影。
+- 会话事件按会话和序号保存。启动只读取快照所需的集合，并补读流式消息在快照之后尚未合入的正文增量。订阅从较早的游标续读时，运行时按会话和键范围分页读事件，在交付前核对当前权限。多会话命令的事件仍随原命令在同一个事务内提交。
 - 外部写入前持久化调用 ID、计划和开始记录。恢复时先查询效果并重查授权。已提交的工具结果及产物引用按原调用 ID 一起恢复。查询返回空表示没有已知结果，只有明确证明未发出或工具声明且满足幂等条件时才允许调度。无法确认时记录 `ResultUnknown`，由宿主核对。无法恢复的 Run 保留历史和已获得的产物，以中断结清。
 - 用户排队的请求保存已解析的模型和预设引用及结论快照，恢复后沿用原队列项并在消费前重新核对。临时旁聊在当前 Runtime 内持有；作为用户输入受理的结论及获准独立登记的产物按各自的保留规则恢复。运行时重放只更新状态。调度在恢复策略允许并核对当前权限、版本、预算及期限后继续。
 

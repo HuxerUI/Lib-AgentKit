@@ -401,16 +401,36 @@ Async<std::optional<SessionEventBatch>> RuntimeState::ReadSessionEvents(SessionI
   auto principal = User();
   if (!principal.Succeeded()) co_return AgentResult<Batch>::Failure(principal.Error());
   if (principal.Value() != user) co_return Fail<Batch>(ErrorCode::PermissionDenied, "The observing principal changed");
-  const auto& snapshot = *current.Value();
-  if (previous_access && *previous_access != snapshot.access_revision)
+  const auto authorized_at = current.Value()->access_revision;
+  if (previous_access && *previous_access != authorized_at)
     co_return Fail<Batch>(ErrorCode::CursorExpired, "Event access changed. Rebuild from a session snapshot");
-  const auto through = snapshot.event_sequence;
+  const auto through = current.Value()->event_sequence;
   if (after == through) co_return AgentResult<Batch>::Success({});
   if (after > through) co_return Fail<Batch>(ErrorCode::CursorExpired, "The event cursor is beyond the committed stream");
+  SessionEventBatch batch{.through_sequence = after + std::min<Sequence>(session_event_page_size, through - after)};
+  const auto sequence = [](const StoredSessionEvent& item) { return item.event.sequence; };
+  std::vector<StoredSessionEvent> events;
   const auto journal = session_events.find(id);
-  if (journal == session_events.end())
-    co_return Fail<Batch>(ErrorCode::CursorExpired, "The event journal is incomplete. Rebuild from a session snapshot");
+  if (journal != session_events.end() && !journal->second.empty() &&
+      sequence(journal->second.front()) <= after + 1 && sequence(journal->second.back()) >= batch.through_sequence) {
+    const auto first = std::ranges::upper_bound(journal->second, after, {}, sequence);
+    const auto last = std::ranges::upper_bound(journal->second, batch.through_sequence, {}, sequence);
+    events.assign(first, last);
+  } else if (saved_sessions.contains(id)) {
+    auto stored = co_await ReadStoredEvents(id, after, batch.through_sequence);
+    current = co_await ReadSession(id, user, SessionHistoryWindow{0, 0});
+    if (!current.Succeeded()) {
+      if (current.Error().code == ErrorCode::Conflict && access_revision != authorized_at)
+        co_return Fail<Batch>(ErrorCode::CursorExpired, "Event access changed. Rebuild from a session snapshot");
+      co_return AgentResult<Batch>::Failure(current.Error());
+    }
+    if (current.Value()->access_revision != authorized_at)
+      co_return Fail<Batch>(ErrorCode::CursorExpired, "Event access changed. Rebuild from a session snapshot");
+    if (!stored.Succeeded()) co_return AgentResult<Batch>::Failure(stored.Error());
+    events = std::move(stored).Value();
+  }
 
+  const auto& snapshot = *current.Value();
   const ArtifactVersions empty;
   const auto versions = visible_history_artifacts.find({user, id});
   const auto approvals = visible_approval_artifacts.find({user, id});
@@ -485,15 +505,11 @@ Async<std::optional<SessionEventBatch>> RuntimeState::ReadSessionEvents(SessionI
     return true;
   };
 
-  const auto sequence = [](const StoredSessionEvent& item) { return item.event.sequence; };
-  const auto& events = journal->second;
-  auto first = std::ranges::upper_bound(events, after, {}, sequence);
-  constexpr Sequence batch_size = 256;
-  SessionEventBatch batch{.through_sequence = after + std::min(batch_size, through - after)};
+  auto first = events.begin();
   for (auto next = after; next < batch.through_sequence; ++first) {
     if (first == events.end() || first->event.sequence != ++next)
       co_return Fail<Batch>(ErrorCode::CursorExpired, "The event journal has a gap. Rebuild from a session snapshot");
-    auto event = first->event;
+    auto event = std::move(first->event);
     if (!std::visit(visible, event.body)) continue;
     if (auto* summary = std::get_if<SessionSummary>(&event.body))
       summary->pending_interactions = std::ranges::count(first->pending_recipients, user);

@@ -33,11 +33,21 @@ struct StoreValue {
   std::vector<std::byte> data;
 };
 
-/// @brief A consistent snapshot of committed runtime records.
+/// @brief A range of records in one collection, ordered by key.
+struct StoreRead {
+  /// Exact collection name.
+  std::string collection;
+  /// Exclusive lower bound on the key. Empty begins at the first record.
+  std::string after;
+  /// Maximum number of records. Zero reads the rest of the range.
+  std::uint32_t limit = 0;
+};
+
+/// @brief A consistent read of committed runtime records.
 struct StoreImage {
   /// Global store revision. Zero represents a new store.
   Revision revision = 0;
-  /// Live records across all collections at revision.
+  /// Matching live records at revision.
   std::vector<StoreValue> records;
 };
 
@@ -59,9 +69,11 @@ public:
   /// @brief Releases the host storage implementation.
   virtual ~SessionStore() = default;
 
-  /// @brief Loads one consistent StoreImage, including all live record revisions.
-  /// @return The store image at one committed revision, including live records needed for recovery.
-  virtual Async<StoreImage> LoadAsync() = 0;
+  /// @brief Loads each requested range at the same committed store revision.
+  /// @param reads Ranges in result order, with keys in ascending order within each range.
+  /// Empty reads all collections in collection and key order.
+  /// @return The matching records and the store revision at which they were read.
+  virtual Async<StoreImage> LoadAsync(std::vector<StoreRead> reads = {}) = 0;
 
   /// @brief Atomically checks the store and record revisions, applies writes, and records the commit ID.
   /// @param transaction Owned batch to commit or replay.

@@ -378,7 +378,19 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SessionData, summary, retention,
     runs, tools, interactions, queue, queue_owners, replies, artifacts, collaboration, current_goal, goals, fork_branch,
     event_sequence)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(StoredSession, data, runs, commands)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(StoredSessionEvent, event, command_owner, pending_recipients)
+void to_json(nlohmann::json& out, const StoredSessionEvent& value) {
+  out = {{"event", value.event}, {"command_owner", value.command_owner}, {"pending_recipients", value.pending_recipients}};
+  if (value.stream_sequence) out["stream_sequence"] = *value.stream_sequence;
+}
+
+void from_json(const nlohmann::json& in, StoredSessionEvent& value) {
+  in.at("event").get_to(value.event);
+  in.at("command_owner").get_to(value.command_owner);
+  in.at("pending_recipients").get_to(value.pending_recipients);
+  const auto sequence = in.find("stream_sequence");
+  value.stream_sequence = sequence == in.end() ? std::nullopt : std::optional{sequence->get<Sequence>()};
+}
+
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(StoredProjectTask, snapshot, attempts)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(CloseForkReview, review, expected)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ProjectCommandRecord, principal, actor, input, progress, source_change)
@@ -389,9 +401,17 @@ namespace {
 
 constexpr std::string_view collection = "agentkit.session";
 constexpr std::string_view project_collection = "agentkit.project";
-constexpr std::string_view event_collection = "agentkit.session-events";
 constexpr unsigned project_schema_version = 2;
-constexpr unsigned session_schema_version = 2;
+constexpr unsigned session_schema_version = 1;
+
+std::string EventCollection(const SessionId& session) {
+  return "agentkit.session-events/" + session.value;
+}
+
+std::string EventKey(Sequence sequence) {
+  auto digits = std::to_string(sequence);
+  return std::string(20 - digits.size(), '0') + digits;
+}
 
 template<class T>
 AgentResult<Bytes> EncodeStoreRecord(std::string_view field, const T& image, unsigned schema) {
@@ -732,7 +752,7 @@ AgentResult<StoredSession> DecodeStoredSession(const StoreValue& value,
     const auto as_unsigned = reinterpret_cast<const std::uint8_t*>(bytes.data());
     auto document = nlohmann::json::from_cbor(as_unsigned, as_unsigned + bytes.size());
     const auto schema = document.at("schema").get<unsigned>();
-    if (schema != 1 && schema != session_schema_version) {
+    if (schema != session_schema_version) {
       return Fail<StoredSession>(ErrorCode::Unsupported, "Unknown AgentKit session schema");
     }
     auto& data = document.at("session");
@@ -836,6 +856,21 @@ void RecordEvents(StoredSession& image, const StoredSession* before, const Commi
   }
   // A legacy image supplies the replay baseline. A later commit starts recording from that state.
   if (prior && current.event_sequence == initial && (command || current.sequence != prior->sequence)) add(current.summary);
+}
+
+bool ReplayStreamDelta(SessionData& session, const StoredSessionEvent& stored) {
+  const auto* delta = std::get_if<MessageDelta>(&stored.event.body);
+  if (!delta || !stored.stream_sequence || stored.event.sequence != session.event_sequence + 1 ||
+      *stored.stream_sequence != session.sequence + 1 || delta->utf8.empty() || !ValidUtf8(delta->utf8)) return false;
+  const auto message = std::ranges::find(session.messages, delta->message, &Message::ref);
+  if (message == session.messages.end() || message->state != MessageState::Streaming ||
+      message->blocks.size() != 1 || message->blocks.front().id != delta->block) return false;
+  auto* text = std::get_if<TextBlock>(&message->blocks.front().body);
+  if (!text) return false;
+  text->text += delta->utf8;
+  session.sequence = *stored.stream_sequence;
+  session.event_sequence = stored.event.sequence;
+  return true;
 }
 
 Task<void> SettleInterrupted(StoredSession& stored, RuntimeState& runtime) {
@@ -1104,6 +1139,14 @@ std::shared_ptr<SaveTicket> RuntimeState::Persist(const SessionData& session, bo
       else if (auto saved = ephemeral_sessions.find(session_id); saved != ephemeral_sessions.end()) prior = &saved->second;
     }
     RecordEvents(snapshot, prior, id, command, command_owner, events);
+    // A text-only append can use the journal as its durable record. Opening or sealing a
+    // message, publishing other state, or carrying command or project changes needs a full image.
+    if (prior && snapshot.data.retention == SessionRetention::Stored && affected.size() == 1 &&
+        !order && !command_scope && changed_projects.empty() &&
+        snapshot.data.sequence == prior->data.sequence + 1 && events.size() == 1 &&
+        std::holds_alternative<MessageDelta>(events.front().event.body)) {
+      events.front().stream_sequence = snapshot.data.sequence;
+    }
   }
   std::vector<ProjectData> project_snapshots;
   for (const auto& [project_id, data] : changed_projects) {
@@ -1167,6 +1210,7 @@ Task<void> RuntimeState::WritePending() {
       if (image.data.retention != SessionRetention::Stored) continue;
       const auto& session_id = image.data.summary.id;
       durable_sessions.insert(session_id);
+      if (pending.events.size() == 1 && pending.events.front().stream_sequence) continue;
       auto encoded = EncodeStoreRecord("session", image, session_schema_version);
       if (!encoded.Succeeded()) { storage_error = encoded.Error(); break; }
       auto previously_saved = saved_sessions.find(session_id);
@@ -1175,14 +1219,14 @@ Task<void> RuntimeState::WritePending() {
       request.writes.push_back({std::string(collection), session_id.value, prior, std::move(encoded).Value()});
     }
     if (!storage_error && !durable_sessions.empty()) {
-      std::vector<StoredSessionEvent> events;
+      std::map<SessionId, std::vector<StoredSessionEvent>> journals;
       for (const auto& item : pending.events) {
-        if (durable_sessions.contains(item.event.session)) events.push_back(item);
+        if (durable_sessions.contains(item.event.session)) journals[item.event.session].push_back(item);
       }
-      if (!events.empty()) {
+      for (const auto& [session, events] : journals) {
         auto encoded = EncodeStoreRecord("events", events, 1);
-        if (!encoded.Succeeded()) storage_error = encoded.Error();
-        else request.writes.push_back({std::string(event_collection), pending.id.value, {}, std::move(encoded).Value()});
+        if (!encoded.Succeeded()) { storage_error = encoded.Error(); break; }
+        request.writes.push_back({EventCollection(session), EventKey(events.back().event.sequence), {}, std::move(encoded).Value()});
       }
     }
     for (const auto& project : pending.projects) {
@@ -1239,7 +1283,9 @@ Task<void> RuntimeState::WritePending() {
 void RuntimeState::PublishSessions(SaveChange& change) {
   for (auto& image : change.images) {
     const auto id = image.data.summary.id;
-    if (image.data.retention == SessionRetention::Stored)
+    if (change.events.size() == 1 && change.events.front().stream_sequence)
+      saved_sessions.at(id).image = std::move(image);
+    else if (image.data.retention == SessionRetention::Stored)
       saved_sessions.insert_or_assign(id, SavedSession{store_revision, std::move(image)});
     else
       ephemeral_sessions.insert_or_assign(id, std::move(image));
@@ -1265,8 +1311,12 @@ void RuntimeState::PublishSessions(SaveChange& change) {
       }
       return false;
     }, item.event.body);
-    if (references_artifacts) recheck.insert(item.event.session);
-    session_events[item.event.session].push_back(std::move(item));
+    const auto& id = item.event.session;
+    if (references_artifacts) recheck.insert(id);
+    const bool stored = saved_sessions.contains(id);
+    auto& journal = session_events[id];
+    journal.push_back(std::move(item));
+    if (stored && journal.size() > session_event_page_size) journal.pop_front();
   }
 
   // Refresh visibility after the committed images and journal entries are available together.
@@ -1283,36 +1333,57 @@ const SessionData* RuntimeState::Published(const SessionData& session) const {
   return saved == saved_sessions.end() ? nullptr : &saved->second.image.data;
 }
 
+Async<std::vector<StoredSessionEvent>> RuntimeState::ReadStoredEvents(const SessionId& id, Sequence after,
+    Sequence through, std::optional<Revision> recovery_revision) {
+  using Events = std::vector<StoredSessionEvent>;
+  const auto collection_name = EventCollection(id);
+  std::vector<StoreRead> reads{{collection_name, EventKey(after), session_event_page_size}};
+  auto image = co_await options.store->LoadAsync(std::move(reads));
+  if (!image.Succeeded()) co_return AgentResult<Events>::Failure(image.Error());
+  if (recovery_revision && image.Value().revision != *recovery_revision)
+    co_return Fail<Events>(ErrorCode::Conflict, "Store changed while recovering the streaming journal");
+  Events result;
+  for (const auto& row : image.Value().records) {
+    try {
+      const auto* begin = reinterpret_cast<const std::uint8_t*>(row.data.data());
+      if (row.collection != collection_name || !row.revision || row.revision > image.Value().revision || row.data.empty())
+        co_return Fail<Events>(ErrorCode::PersistenceFailure, "Invalid stored event record");
+      const auto document = nlohmann::json::from_cbor(begin, begin + row.data.size());
+      if (document.at("schema").get<unsigned>() != 1)
+        co_return Fail<Events>(ErrorCode::Unsupported, "Unknown AgentKit event journal schema");
+      auto events = document.at("events").get<Events>();
+      if (events.empty() || EventKey(events.back().event.sequence) != row.key)
+        co_return Fail<Events>(ErrorCode::PersistenceFailure, "Invalid stored event range");
+      const auto commit = events.front().event.commit;
+      for (auto& item : events) {
+        const auto& event = item.event;
+        if (event.commit.value.empty() || event.commit != commit || event.session != id || !event.sequence ||
+            event.command.has_value() != item.command_owner.has_value())
+          co_return Fail<Events>(ErrorCode::PersistenceFailure, "Invalid stored session event");
+        if (event.sequence <= after) continue;
+        if (event.sequence > through || result.size() == session_event_page_size)
+          co_return AgentResult<Events>::Success(std::move(result));
+        result.push_back(std::move(item));
+      }
+    } catch (const std::exception& error) {
+      co_return Fail<Events>(ErrorCode::PersistenceFailure, error.what());
+    }
+  }
+  co_return AgentResult<Events>::Success(std::move(result));
+}
+
 Async<void> RuntimeState::LoadStored() {
   if (!options.store) co_return AgentResult<void>::Success();
-  auto stored_image = co_await options.store->LoadAsync();
+  std::vector<StoreRead> reads{{std::string(collection)}, {std::string(project_collection)}};
+  auto stored_image = co_await options.store->LoadAsync(std::move(reads));
   if (!stored_image.Succeeded()) co_return AgentResult<void>::Failure(stored_image.Error());
   std::map<SessionId, SavedSession> recovered;
-  std::map<SessionId, std::vector<StoredSessionEvent>> recovered_events;
   std::set<std::pair<PrincipalId, CommandId>> command_keys;
   std::set<RunId> run_ids;
   for (const auto& row : stored_image.Value().records) {
-    if (row.collection != collection && row.collection != project_collection && row.collection != event_collection) continue;
+    if (row.collection != collection && row.collection != project_collection) continue;
     if (!row.revision || row.revision > stored_image.Value().revision || row.data.empty()) {
       co_return Fail<void>(ErrorCode::PersistenceFailure, "Invalid stored record revision or data");
-    }
-    if (row.collection == event_collection) {
-      try {
-        const auto* begin = reinterpret_cast<const std::uint8_t*>(row.data.data());
-        const auto document = nlohmann::json::from_cbor(begin, begin + row.data.size());
-        if (document.at("schema").get<unsigned>() != 1)
-          co_return Fail<void>(ErrorCode::Unsupported, "Unknown AgentKit event journal schema");
-        for (auto& item : document.at("events").get<std::vector<StoredSessionEvent>>()) {
-          const auto& event = item.event;
-          if (row.key.empty() || event.commit.value != row.key || event.session.value.empty() || !event.sequence ||
-              event.command.has_value() != item.command_owner.has_value())
-            co_return Fail<void>(ErrorCode::PersistenceFailure, "Invalid stored session event");
-          recovered_events[event.session].push_back(std::move(item));
-        }
-      } catch (const std::exception& error) {
-        co_return Fail<void>(ErrorCode::PersistenceFailure, error.what());
-      }
-      continue;
     }
     if (row.collection == project_collection) {
       auto decoded = DecodeProject(row);
@@ -1332,6 +1403,18 @@ Async<void> RuntimeState::LoadStored() {
     }
     auto session = DecodeStoredSession(row, tools);
     if (!session.Succeeded()) co_return AgentResult<void>::Failure(session.Error());
+    auto& checkpoint = session.Value().data;
+    if (std::ranges::any_of(checkpoint.messages, [](const auto& message) { return message.state == MessageState::Streaming; })) {
+      while (true) {
+        auto tail = co_await ReadStoredEvents(checkpoint.summary.id, checkpoint.event_sequence, UINT64_MAX,
+            stored_image.Value().revision);
+        if (!tail.Succeeded()) co_return AgentResult<void>::Failure(tail.Error());
+        for (const auto& event : tail.Value())
+          if (!ReplayStreamDelta(checkpoint, event))
+            co_return Fail<void>(ErrorCode::PersistenceFailure, "Invalid stream delta after the session checkpoint");
+        if (tail.Value().size() < session_event_page_size) break;
+      }
+    }
     for (auto& run : session.Value().runs) {
       if (!run_ids.insert(run.view.id).second) co_return Fail<void>(ErrorCode::PersistenceFailure, "Duplicate stored run");
       if (auto& usage = run.view.context_usage; usage && !usage->context_window_tokens) {
@@ -1347,18 +1430,8 @@ Async<void> RuntimeState::LoadStored() {
       co_return Fail<void>(ErrorCode::PersistenceFailure, "Duplicate stored session");
     }
   }
-  for (auto& [id, events] : recovered_events) {
-    const auto session = recovered.find(id);
-    if (session == recovered.end()) co_return Fail<void>(ErrorCode::PersistenceFailure, "Event journal has no session");
-    const auto sequence = [](const StoredSessionEvent& item) { return item.event.sequence; };
-    std::ranges::sort(events, {}, sequence);
-    if (sequence(events.back()) > session->second.image.data.event_sequence ||
-        std::ranges::adjacent_find(events, {}, sequence) != events.end())
-      co_return Fail<void>(ErrorCode::PersistenceFailure, "Invalid event journal sequence");
-  }
   store_revision = stored_image.Value().revision;
   saved_sessions = std::move(recovered);
-  session_events = std::move(recovered_events);
   for (const auto& [id, saved] : saved_sessions) {
     const auto& session = saved.image.data;
     for (const auto& stored : saved.image.commands) {

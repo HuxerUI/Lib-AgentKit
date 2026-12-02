@@ -436,6 +436,7 @@ struct SaveTicket {
 };
 
 struct SavedSession {
+  // Store record revision of the full image, even when journal deltas advance the published image.
   Revision revision;
   StoredSession image;
 };
@@ -508,7 +509,10 @@ struct StoredSessionEvent {
   SessionEvent event;
   std::optional<PrincipalId> command_owner;
   std::vector<PrincipalId> pending_recipients;
+  std::optional<Sequence> stream_sequence;
 };
+
+inline constexpr std::uint32_t session_event_page_size = 256;
 
 struct SaveChange {
   CommitId id;
@@ -588,7 +592,7 @@ public:
   Revision store_revision = 0;
   std::map<SessionId, SavedSession> saved_sessions;
   std::map<SessionId, StoredSession> ephemeral_sessions;
-  std::map<SessionId, std::vector<StoredSessionEvent>> session_events;
+  std::map<SessionId, std::deque<StoredSessionEvent>> session_events;
   std::map<ProjectId, ProjectData> projects;
   std::map<SessionId, std::vector<PendingSourceChange>> pending_source_changes;
   std::map<ProjectId, SavedProject> saved_projects;
@@ -616,6 +620,9 @@ public:
   Task<void> Notify();
 
   Async<void> LoadStored();
+
+  Async<std::vector<StoredSessionEvent>> ReadStoredEvents(const SessionId& id, Sequence after, Sequence through,
+      std::optional<Revision> recovery_revision = {});
 
   StoredSession Capture(const SessionData& session) const;
 

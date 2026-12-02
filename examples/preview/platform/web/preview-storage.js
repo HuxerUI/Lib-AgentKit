@@ -250,8 +250,13 @@ function createPreviewStorage() {
         return workspaceOperation(db, workspaces.get(name), operation, request);
       case 'load':
         return transact(db, ['meta', 'records'], false, (store, read, finish) => {
-          read([store('meta').get('revision'), store('records').getAll()],
-            ([revision, records]) => finish({ revision: revision ?? '0', records }));
+          const records = store('records');
+          const pages = request.length ? request.map(({ collection, after, limit }) => {
+            const bounds = IDBKeyRange.bound([collection, after], [collection, []], true);
+            return limit ? records.getAll(bounds, limit) : records.getAll(bounds);
+          }) : [records.getAll()];
+          read([store('meta').get('revision'), ...pages],
+            ([revision, ...results]) => finish({ revision: revision ?? '0', records: results.flat() }));
         });
       case 'commit': return commit(db, request);
       case 'findCommit':

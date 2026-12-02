@@ -2162,7 +2162,9 @@ public:
   GatedCreationStore(std::shared_ptr<kit::SessionStore> store, std::shared_ptr<DraftCreationGate> gate)
       : store_(std::move(store)), gate_(std::move(gate)) {}
 
-  kit::Async<kit::StoreImage> LoadAsync() override { return store_->LoadAsync(); }
+  kit::Async<kit::StoreImage> LoadAsync(std::vector<kit::StoreRead> reads) override {
+    return store_->LoadAsync(std::move(reads));
+  }
 
   kit::Async<std::optional<kit::Revision>> FindCommitAsync(kit::CommitId commit) override {
     return store_->FindCommitAsync(std::move(commit));
@@ -4526,7 +4528,9 @@ public:
   UnconfirmedForkStore(std::shared_ptr<kit::SessionStore> store, std::shared_ptr<bool> interrupt)
       : store_(std::move(store)), interrupt_(std::move(interrupt)) {}
 
-  kit::Async<kit::StoreImage> LoadAsync() override { return store_->LoadAsync(); }
+  kit::Async<kit::StoreImage> LoadAsync(std::vector<kit::StoreRead> reads) override {
+    return store_->LoadAsync(std::move(reads));
+  }
 
   kit::Async<std::optional<kit::Revision>> FindCommitAsync(kit::CommitId commit) override {
     return store_->FindCommitAsync(std::move(commit));
@@ -4560,7 +4564,9 @@ public:
                             std::function<File(const kit::ToolCallId&)> evidence)
       : store_(std::move(store)), interrupt_(std::move(interrupt)), evidence_(std::move(evidence)) {}
 
-  kit::Async<kit::StoreImage> LoadAsync() override { return store_->LoadAsync(); }
+  kit::Async<kit::StoreImage> LoadAsync(std::vector<kit::StoreRead> reads) override {
+    return store_->LoadAsync(std::move(reads));
+  }
 
   kit::Async<std::optional<kit::Revision>> FindCommitAsync(kit::CommitId commit) override {
     return store_->FindCommitAsync(std::move(commit));
