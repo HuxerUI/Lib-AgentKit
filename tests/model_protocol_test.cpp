@@ -228,17 +228,21 @@ Task<void> JsonToolCalls(TaskScope tasks) {
           "\"progress\":\"I will check the README.\"}";
     } else if (server.requests == 2) {
       const auto exchange = Json::parse(messages[2]["content"].get<std::string>());
-      const auto& call = exchange.at("tool_requests").at(0);
       const auto result = Json::parse(messages[3]["content"].get<std::string>()).at("tool_result");
-      Check(messages[2]["role"] == "assistant" && exchange["progress"] == "I will check the README." &&
-          messages[3]["role"] == "user" && call["tool"] == "read_files" &&
-          call["id"] == result["id"] && result["data"]["contents"] == "Fixture README",
-          "JSON tool requests and results must round-trip with the same call identity");
-      content = R"({"answer":"Read Fixture README"})";
+      Check(messages[2]["role"] == "assistant" && exchange == Json{{"tool", "read_files"},
+          {"arguments", {{"paths", Json::array({"README.md"})}}}, {"progress", "I will check the README."}} &&
+          messages[3]["role"] == "user" && result["id"] == "json-fixture-turn" && result["data"]["contents"] == "Fixture README",
+          "A single tool request must use the prompted shape and its result must keep the call identity");
+      content = R"({"answer":"Read Fixture README","progress":"Read complete."})";
     } else if (server.requests == 3) {
+      content = "[Fixture README](README.md) documents this project.\n\n"
+          "```json\n{\"tool\":\"read_files\",\"arguments\":{}}\n```";
+    } else if (server.requests == 4) {
       content = R"({"tool":"read_files","arguments":{}})";
-    } else {
+    } else if (server.requests == 5) {
       content = R"({"tool":"unoffered","arguments":{},"progress":"This must not be published"})";
+    } else {
+      content = R"({"tool":"read_files","arguments":{)";
     }
     const auto mid = content.size() / 2;
     return Frame(Choice({{"content", content.substr(0, mid)}})) + Frame(Choice({{"content", content.substr(mid)}})) +
@@ -272,12 +276,95 @@ Task<void> JsonToolCalls(TaskScope tasks) {
   Check(answer.size() == 2 && std::get<kit::ModelTextDelta>(answer.front()).utf8 == "Read Fixture README" &&
       std::get<kit::ModelFinished>(answer.back()).reason == kit::ModelFinishReason::Completed,
       "The transcript must receive the answer without the JSON envelope");
+  auto markdown = Take(co_await model.provider->StartTurnAsync(request));
+  const auto markdown_events = co_await Collect(*markdown);
+  Check(markdown_events.size() == 2 &&
+      std::get<kit::ModelTextDelta>(markdown_events.front()).utf8 ==
+          "[Fixture README](README.md) documents this project.\n\n```json\n{\"tool\":\"read_files\",\"arguments\":{}}\n```" &&
+      std::get<kit::ModelFinished>(markdown_events.back()).reason == kit::ModelFinishReason::Completed,
+      "A complete Markdown reply must be visible without executing code examples");
   auto legacy = Take(co_await model.provider->StartTurnAsync(request));
   const auto legacy_events = co_await Collect(*legacy);
   Check(legacy_events.size() == 4 && std::holds_alternative<kit::ModelToolStarted>(legacy_events.front()),
       "The JSON tool request still accepts an omitted progress field");
-  auto rejected = Take(co_await model.provider->StartTurnAsync(std::move(request)));
-  ErrorIs(co_await rejected->ReadAsync(), kit::ErrorCode::ProtocolError);
+  auto rejected = Take(co_await model.provider->StartTurnAsync(request));
+  const auto unoffered = co_await rejected->ReadAsync();
+  ErrorIs(unoffered, kit::ErrorCode::ProtocolError);
+  Check(!unoffered.Error().provider_code, "An unoffered tool must not be treated as a malformed response");
+  auto malformed = Take(co_await model.provider->StartTurnAsync(std::move(request)));
+  const auto invalid = co_await malformed->ReadAsync();
+  ErrorIs(invalid, kit::ErrorCode::ProtocolError);
+  Check(invalid.Error().provider_code == kit::detail::InvalidJsonToolResponse,
+      "Malformed JSON must report its specific protocol error");
+}
+
+Task<void> RetryJsonToolResponse(TaskScope tasks, bool hosted, unsigned model_turns, bool recovers) {
+  Script server;
+  server.reply = [&](const HttpRequest&, const Json& body) {
+    const auto& messages = body.at("messages");
+    const auto instructions = messages.front().at("content").get<std::string>();
+    const bool reminder = instructions.find("The previous response could not be parsed") != std::string::npos;
+    Check(reminder == (server.requests == 3),
+        "The format reminder must be sent only on the retry");
+    std::string content;
+    if (server.requests == 1) {
+      content = R"({"tool":"read_files","arguments":{}})";
+    } else {
+      const auto result = Json::parse(messages.back().at("content").get<std::string>()).at("tool_result");
+      Check(result.at("data") == "Fixture README", "The retry lost the committed tool result");
+      content = recovers && server.requests == 3 ? R"({"answer":"Read Fixture README"})" : R"({"unexpected":{}})";
+    }
+    return Frame(Choice({{"content", content}})) + Frame(Choice(Json::object(), "stop"));
+  };
+
+  auto options = Options(kit::ChatCompletionsDialect::Compatible);
+  options.tools_via_json = true;
+  auto runtime = Take(kit::AgentRuntime::Create({.tasks = tasks,
+      .principal = [] { return kit::AgentResult<kit::PrincipalId>::Success({"json-retry-user"}); },
+      .access = [](kit::PolicyRequest) -> kit::Async<kit::PolicyDecision> {
+        co_return kit::AgentResult<kit::PolicyDecision>::Success({kit::AccessDecision::Allow, {}});
+      }}));
+  Take(runtime->RegisterModel(Take(kit::detail::MakeChatCompletionsModel(std::move(options), tasks, server.Open()))));
+  const kit::ToolId read{"read_files"};
+  unsigned executions = 0;
+  Take(runtime->RegisterTool({.id = read, .version = 1, .description = "Read the fixture",
+      .input_schema = {kit::detail::FromWireJson({{"type", "object"}})}, .effect = kit::ToolEffect::Read,
+      .prepare = [](kit::ToolPrepareContext, kit::ToolRequest tool) -> kit::Async<kit::PreparedChange> {
+        co_return kit::AgentResult<kit::PreparedChange>::Success({.execution_data = std::move(tool.arguments)});
+      },
+      .execute = [&](kit::ToolContext, kit::PreparedToolCall) -> kit::Async<kit::ToolExecutionResult> {
+        ++executions;
+        co_return kit::AgentResult<kit::ToolExecutionResult>::Success({
+            .outcome = kit::ToolOutcome::Succeeded, .model_value = kit::JsonValue{std::string("Fixture README")}});
+      }}));
+  const kit::AgentId agent{"json-retry-agent"};
+  kit::AgentRegistration registration{.definition = {.ref = {agent, 1}, .display_name = "JSON retry test",
+      .model = Ref().id, .tools = {read}, .budget = {.model_turns = model_turns}}};
+  if (hosted) registration.run = [read](kit::RunContext run, kit::RunInput) -> kit::Async<kit::RunCompletion> {
+    auto answer = co_await run.CompleteAsync({.instruction = "Read the fixture", .allowed_tools = {read}});
+    if (!answer.Succeeded()) co_return kit::AgentResult<kit::RunCompletion>::Failure(answer.Error());
+    co_return kit::AgentResult<kit::RunCompletion>::Success({.summary = answer.Value().text});
+  };
+  Take(runtime->RegisterAgent(std::move(registration)));
+  Take(co_await runtime->StartAsync());
+  auto created = Take(co_await runtime->Sessions().CreateAsync(kit::NewCommandId(), {
+      .options = {.agent = agent, .retention = kit::SessionRetention::Ephemeral}, .initial = kit::SendInput{.text = "Read the fixture"}}));
+  auto chat = Take(co_await runtime->Sessions().OpenAsync(std::get<kit::SessionCreated>(created.outcome).session));
+  const auto deadline = std::chrono::steady_clock::now() + 5s;
+  while (chat->Snapshot()->summary.active_run && std::chrono::steady_clock::now() < deadline) co_await Delay(10ms);
+  const auto snapshot = chat->Snapshot();
+  Check(snapshot->runs.size() == 1 && !snapshot->summary.active_run, "The JSON retry run did not settle");
+  const auto& run = snapshot->runs.back();
+  Check(executions == 1 && server.requests == std::min<int>(model_turns, 3) && run.usage.model_turns == server.requests,
+      "The JSON retry repeated a tool call or did not account for every request");
+  if (recovers) {
+    Check(run.state == kit::RunState::Succeeded && run.result && run.result->summary == "Read Fixture README",
+        "The corrected answer did not complete the original run");
+  } else {
+    Check(run.state == kit::RunState::Failed && run.failure && run.failure->provider_code == kit::detail::InvalidJsonToolResponse,
+        "The original protocol error must remain when the retry fails or cannot run within budget");
+  }
+  Take(co_await runtime->CloseAsync());
 }
 
 Task<void> PrivateState(TaskScope tasks) {
@@ -2199,6 +2286,8 @@ void ConfiguredProvider(std::optional<LiveResponseRecovery> recovery = {}, bool 
               options.model = model;
               options.timeout = 30s;
               options.bearer_token = token;
+              if (const auto* json_tools = std::getenv("HUXERUI_AGENTKIT_TEST_JSON_TOOLS"))
+                options.tools_via_json = std::string_view(json_tools) == "1";
               registration = Take(kit::MakeChatCompletionsModel(std::move(options)));
             }
             co_await ExerciseAgent(scope, std::move(registration), recovery, replay, structured);
@@ -2286,6 +2375,9 @@ int main(int argc, char** argv) {
           try {
             co_await ToolProtocol(scope);
             co_await JsonToolCalls(scope);
+            co_await RetryJsonToolResponse(scope, true, 3, true);
+            co_await RetryJsonToolResponse(scope, false, 4, false);
+            co_await RetryJsonToolResponse(scope, true, 2, false);
             co_await PrivateState(scope);
             co_await StructuredOutput(scope, kit::ChatOutputFormat::JsonSchema);
             co_await StructuredOutput(scope, kit::ChatOutputFormat::JsonObject);

@@ -86,6 +86,14 @@ std::optional<CodeWorkspace> ReadWorkspace(File file, kit::WorkspaceId id) {
   const bool prepared_fork = path.starts_with('{');
   if (prepared_fork) {
     auto stored = nlohmann::json::parse(path, nullptr, false);
+    if (stored.is_object() && stored.contains("ssh")) {
+      const auto& remote = stored.at("ssh");
+      if (!remote.is_object() || !remote.contains("host") || !remote.at("host").is_string() ||
+          !remote.contains("root") || !remote.at("root").is_string() ||
+          !remote.contains("identity") || !remote.at("identity").is_string()) return {};
+      return CodeWorkspace{.id = std::move(id), .ssh = SshWorkspace{
+          remote.at("host").get<std::string>(), remote.at("root").get<std::string>(), remote.at("identity").get<std::string>()}};
+    }
     if (!stored.is_object() || !stored.contains("path") || !stored.at("path").is_string() ||
         !stored.contains("project") || !(stored.at("project").is_null() || stored.at("project").is_string())) return {};
     path = stored.at("path").get<std::string>();
@@ -204,6 +212,25 @@ kit::Async<kit::WorkspaceId> CodeWorkspaces::AddAsync(File folder, std::optional
   workspaces_.emplace(id, CodeWorkspace{id, std::move(path), std::move(grant)});
   co_return kit::AgentResult<kit::WorkspaceId>::Success(std::move(id));
 }
+
+#ifdef _WIN32
+kit::Async<kit::WorkspaceId> CodeWorkspaces::AddSshAsync(SshWorkspace remote) {
+  using Result = kit::AgentResult<kit::WorkspaceId>;
+  for (const auto& [id, workspace] : workspaces_) {
+    if (workspace.ssh == remote) co_return Result::Success(id);
+  }
+  kit::WorkspaceId id{kit::NewCommandId().value};
+  auto pending = directory_.Child(id.value + ".pending");
+  const auto destination = directory_.Child(id.value + ".workspace");
+  const nlohmann::json record{{"ssh", {{"host", remote.host}, {"root", remote.root}, {"identity", remote.identity}}}};
+  if (!co_await pending.WriteStringAsync(record.dump()) || !co_await pending.MoveToAsync(destination)) {
+    static_cast<void>(co_await pending.DeleteAsync());
+    co_return Result::Failure({.code = kit::ErrorCode::PersistenceFailure, .message = "Could not save the SSH workspace"});
+  }
+  workspaces_.emplace(id, CodeWorkspace{.id = id, .ssh = std::move(remote)});
+  co_return Result::Success(std::move(id));
+}
+#endif
 
 kit::Async<void> CodeWorkspaces::RegisterForkAsync(kit::WorkspaceId id, File folder, std::optional<kit::ProjectId> project) {
   auto path = co_await huxerui::RunWorker(CanonicalDirectory, std::move(folder));

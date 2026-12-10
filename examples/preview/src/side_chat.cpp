@@ -1,5 +1,6 @@
 #include "side_chat.h"
 #include "chat_chrome.h"
+#include "preview_json.h"
 #include "preview_theme.h"
 #include "workspace_evidence.h"
 
@@ -25,6 +26,75 @@ struct PreviewSideChats::Draft {
 };
 
 namespace {
+
+std::optional<std::string> McpFormMessage(const kit::FormRequest& form) {
+  const auto* presentation = std::get_if<kit::JsonValue::Object>(&form.presentation.value);
+  if (!presentation) return {};
+  const auto found = presentation->find("mcp_form_message");
+  if (found == presentation->end()) return {};
+  const auto* message = std::get_if<std::string>(&found->second.value);
+  return message ? std::optional{*message} : std::nullopt;
+}
+
+[[huxerui::composable]]
+View McpFormView(kit::InteractionSnapshot item, std::shared_ptr<kit::Conversation> conversation, std::string message) {
+  const auto tasks = UseTaskScope();
+  const auto error = UseState(std::string{});
+  const auto& form = std::get<kit::FormRequest>(item.body);
+  const auto schema = EncodeJson(form.schema.document);
+  const auto properties = schema.value("properties", nlohmann::json::object());
+  using Fields = std::map<std::string, TextEditingValue, std::less<>>;
+  Fields initial;
+  for (const auto& [name, field] : properties.items()) {
+    const auto value = field.find("default");
+    if (value == field.end()) continue;
+    initial[name] = TextEditingValue::FromText(value->is_string() ? value->get<std::string>() : value->dump());
+  }
+  const auto values = UseState(std::move(initial));
+  const auto busy = UseState(false);
+  const auto submit = [conversation, values, properties, tasks, busy, error, id = item.id, version = item.version](bool dismiss) {
+    if (busy.Get()) return;
+    kit::InteractionReply reply{id, version, kit::DismissForm{}};
+    if (!dismiss) {
+      auto data = nlohmann::json::object();
+      for (const auto& [name, value] : values.Get()) {
+        if (value.text.empty()) continue;
+        if (properties.at(name).value("type", "") == "string") {
+          data[name] = value.text;
+        } else {
+          auto parsed = nlohmann::json::parse(value.text, nullptr, false);
+          if (parsed.is_discarded()) { error = name + ": " + properties.at(name).value("type", ""); return; }
+          data[name] = std::move(parsed);
+        }
+      }
+      reply.response = DecodeJson(data);
+    }
+    busy = true;
+    tasks.Launch([conversation, busy, error, reply = std::move(reply)]() -> Task<void> {
+      auto result = co_await conversation->SubmitAsync(kit::NewCommandId(), reply);
+      error = result.Succeeded() ? "" : result.Error().message;
+      busy = false;
+    });
+  };
+  std::vector<View> fields{Text(form.title, TextRole::Title), Text(std::move(message)),
+      Text(::app::strings::ui_mcp_non_secret_input, TextRole::Label)};
+  for (const auto& [name, field] : properties.items()) {
+    const auto value = values->find(name);
+    const auto label = field.value("title", name);
+    fields.push_back(TextField(value == values->end() ? TextEditingValue{} : value->second).Label(label)
+        .OnChanged([values, name](const TextEditingValue& text) { auto next = values.Get(); next[name] = text; values = std::move(next); })
+        .Key(name));
+    const auto hint = field.value("description", std::string{});
+    if (!hint.empty()) fields.push_back(Text(hint, TextRole::Label));
+    if (const auto choices = field.find("enum"); choices != field.end()) fields.push_back(Text(choices->dump(), TextRole::Label));
+    if (const auto choices = field.find("items"); choices != field.end() && choices->contains("enum"))
+      fields.push_back(Text(choices->at("enum").dump(), TextRole::Label));
+  }
+  if (!error.Get().empty()) fields.push_back(Text(error.Get(), TextRole::Label));
+  fields.push_back(Row{Button(::app::strings::ui_cancel).OnClick([submit] { submit(true); }),
+      Button(::app::strings::ui_mcp_submit_form).OnClick([submit] { submit(false); })}.With(Spacing(8.0F), Enabled(!busy.Get())));
+  return Column(std::move(fields)).With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch));
+}
 
 struct SideChatRequest {
   std::shared_ptr<kit::Conversation> source;
@@ -331,11 +401,21 @@ kit::AgentChatReviewHeader PreviewArtifactHeader(const ThemeSpec& theme,
 
 [[huxerui::composable]]
 View PreviewChat(std::shared_ptr<kit::Conversation> conversation, kit::AgentChatOptions options, std::optional<View> actions) {
+  auto body = options;
+  body.render_form = [render = std::move(body.render_form)](
+      const kit::InteractionSnapshot& item, std::shared_ptr<kit::Conversation> chat) -> std::optional<View> {
+    if (render) {
+      if (auto view = render(item, chat)) return view;
+    }
+    if (const auto* form = std::get_if<kit::FormRequest>(&item.body)) {
+      if (auto message = McpFormMessage(*form)) return McpFormView(item, std::move(chat), std::move(*message));
+    }
+    return {};
+  };
   const auto chrome = UseEnvironment<ChatChrome>();
-  if (!chrome.header) return kit::AgentChat(conversation, options);
+  if (!chrome.header) return kit::AgentChat(conversation, std::move(body));
   const auto local_page = UseState(kit::AgentChatPage{});
   const auto page = options.page.value_or(local_page);
-  auto body = options;
   body.page = page;
   auto header = (*chrome.header)(page.Get(), actions);
   return Column{header ? std::move(*header) : View{Spacer().With(Grow(0.0F), Frame{.height = 0.0F, .max_height = 0.0F})},

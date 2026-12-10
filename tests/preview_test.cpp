@@ -1,5 +1,6 @@
 #include <huxerui/agentkit.h>
 #include <app_resources.h>
+#include "../examples/preview/src/conversation_collaboration.h"
 #include <huxerui_agentkit_resources.h>
 #include <huxerui/archive.h>
 #include <huxerui/huxerui.h>
@@ -21,6 +22,7 @@
 #include "../examples/preview/src/link_navigation.h"
 #include "../examples/preview/src/local_files.h"
 #include "../examples/preview/src/markdown_images.h"
+#include "../examples/preview/src/mcp_oauth.h"
 #include "../examples/preview/src/preview_json.h"
 #include "../examples/preview/src/preview_settings.h"
 #include "../examples/preview/src/preview_theme.h"
@@ -33,6 +35,7 @@
 #include "../examples/preview/src/release_skill.h"
 #include "../examples/preview/src/run_settings.h"
 #include "../examples/preview/src/run_plan.h"
+#include "../examples/preview/src/ssh_workspace.h"
 #include "../examples/preview/src/preview_store.h"
 #include "../examples/preview/src/workspace_evidence.h"
 
@@ -335,6 +338,9 @@ void OpenPptForm(UiTest& preview, UiSelector form) {
 }
 
 void TapComposerItem(UiTest& preview, const char* label) {
+  if (std::string_view(label) == "Goal")
+    Wait(preview, [&] { return preview.Find(UiSelector::Key("agent-chat-history")).Exists(); },
+        "The conversation did not open before selecting Goal");
   const auto add = preview.FindSemantics(UiSemanticSelector::AllOf(
       UiSemanticSelector::Role(SemanticRole::Button), UiSemanticSelector::Label("Add to conversation")));
   Wait(preview, [&] { return add.Count() == 1 && !add.One().offscreen && add.One().enabled; }, "The add menu was unavailable");
@@ -2082,7 +2088,10 @@ void VerifyConversationCollaboration(const File& root) {
           return std::ranges::any_of(snapshot.messages, [&](const auto& message) {
             return message.run == run && message.author == author && std::ranges::any_of(message.blocks, [&](const auto& block) {
               const auto* text = std::get_if<kit::TextBlock>(&block.body);
-              return text && text->text.find(value) != std::string::npos;
+              if (text) return text->text.find(value) != std::string::npos;
+              const auto* dispatch = std::get_if<kit::CustomBlock>(&block.body);
+              return dispatch && dispatch->type == agentkit_preview::CollaborationDispatchContent &&
+                  dispatch->fallback.find(value) != std::string::npos;
             });
           });
         };
@@ -7517,6 +7526,86 @@ private:
   std::size_t index_ = 0;
 };
 
+class WithdrawalModel final : public kit::ModelProvider {
+public:
+  explicit WithdrawalModel(std::shared_ptr<kit::SessionId> target) : target_(std::move(target)) {}
+
+  kit::ModelCapabilities Capabilities() const override { return {.text_stream = true, .structured_output = true}; }
+
+  kit::Async<std::unique_ptr<kit::ModelTurnStream>> StartTurnAsync(kit::ModelTurnRequest request) override {
+    std::vector<kit::ModelEvent> events;
+    if (request.output_schema) {
+      const bool planning = std::ranges::any_of(request.items, [](const auto& item) {
+        const auto* content = std::get_if<kit::ModelContent>(&item);
+        const auto* text = content ? std::get_if<std::string>(&content->body) : nullptr;
+        return text && text->starts_with("Decide whether to delegate part of the latest user request");
+      });
+      const auto result = planning
+          ? nlohmann::json{{"dispatches", {{{"session", target_->value}, {"task", "Check the pending fixture"}, {"named_by_user", true}}}}}
+          : nlohmann::json{{"route", "answer"}};
+      events.emplace_back(kit::ModelStructuredOutput{agentkit_preview::DecodeJson(result)});
+    } else {
+      events.emplace_back(kit::ModelTextDelta{"Finished the coordination fixture"});
+    }
+    events.emplace_back(kit::ModelFinished{kit::ModelFinishReason::Completed, {}});
+    co_return kit::AgentResult<std::unique_ptr<kit::ModelTurnStream>>::Success(std::make_unique<WorkspaceToolStream>(std::move(events)));
+  }
+
+private:
+  std::shared_ptr<kit::SessionId> target_;
+};
+
+void VerifyCollaborationWithdrawal(const File& root) {
+  auto workspace = root.Child("workspace");
+  if (!workspace.CreateDirectories()) throw std::runtime_error("Could not create the collaboration withdrawal workspace");
+  auto target_id = std::make_shared<kit::SessionId>();
+  kit::ModelRegistration model{{{"preview.withdraw-fixture"}, 1}, {"fixture", "withdraw-fixture", "script", {}},
+      std::make_shared<WithdrawalModel>(target_id)};
+  std::exception_ptr failure;
+  bool queued = false;
+  bool verified = false;
+  const Application app{App, {.application_hooks = {MakeRunSettingsTestInstaller(root.Child("sessions.sqlite3"), workspace, {model},
+      [&](auto started, std::optional<kit::WorkspaceId> folder, kit::ProjectId project) -> Task<void> {
+        try {
+          auto runtime = LiveTake(std::move(started));
+          auto target = co_await LiveConversation(runtime, project, folder.value(), agentkit_preview::GeneralAgent,
+              "Busy fixture recipient", "approval");
+          auto watching = co_await LiveObserve(target);
+          const auto approval = co_await LiveInteraction(target, "Confirm preview action");
+          *target_id = target->Snapshot()->summary.id;
+          auto sender = co_await LiveConversation(runtime, project, folder.value(), agentkit_preview::GeneralAgent,
+              "Fixture sender", "Ask the Busy fixture recipient conversation to check the pending fixture.");
+          auto watch_sender = co_await LiveObserve(sender);
+          const auto deadline = std::chrono::steady_clock::now() + 20s;
+          std::optional<kit::CollaborationMessageId> request;
+          while (std::chrono::steady_clock::now() < deadline) {
+            const auto receiver = target->Snapshot();
+            const auto found = std::ranges::find(receiver->inbox, kit::DeliveryState::Queued, &kit::CollaborationSummary::delivery);
+            if (found != receiver->inbox.end()) { request = found->id; break; }
+            co_await Delay(25ms);
+          }
+          if (!request) throw std::runtime_error("The busy fixture did not queue the request");
+          queued = true;
+          co_await LiveRunCompleted(sender, 20s);
+          auto record = LiveTake(co_await runtime->Collaboration().ReadMessageAsync(*request));
+          if (record.summary.delivery != kit::DeliveryState::Withdrawn || record.summary.target_run ||
+              !record.outcome || record.outcome->end != kit::ReplyEnd::Withdrawn)
+            throw std::runtime_error("The original request did not settle as withdrawn");
+          co_await LiveApprove(target, approval);
+          co_await LiveRunCompleted(target);
+          if (target->Snapshot()->runs.size() != 1) throw std::runtime_error("The withdrawn request started on the receiver");
+          verified = true;
+        } catch (...) { failure = std::current_exception(); }
+      })}}};
+  UiTest ui(app, {.viewport = {1120.0F, 940.0F}});
+  Wait(ui, [&] { return queued || failure; }, "The collaboration request did not queue", 25s);
+  if (failure) std::rethrow_exception(failure);
+  ConversationRow(ui, "Fixture sender").Tap();
+  TapControl(ui, UiSelector::Key("withdraw-collaboration"), "Withdraw the queued collaboration", "agent-chat-history");
+  Wait(ui, [&] { return verified || failure; }, "The withdrawal did not settle on both sides", 25s);
+  if (failure) std::rethrow_exception(failure);
+}
+
 class WorkspaceToolModel final : public kit::ModelProvider {
 public:
   explicit WorkspaceToolModel(std::shared_ptr<std::atomic<int>> released = {}) : released_(std::move(released)) {}
@@ -8622,8 +8711,8 @@ struct HostToolCase {
 
 class HostToolModel final : public kit::ModelProvider {
 public:
-  HostToolModel(std::vector<HostToolCase> cases, bool search_enabled)
-      : cases_(std::move(cases)), search_enabled_(search_enabled) {}
+  HostToolModel(std::vector<HostToolCase> cases, bool search_enabled, bool ssh = false)
+      : cases_(std::move(cases)), search_enabled_(search_enabled), ssh_(ssh) {}
 
   kit::ModelCapabilities Capabilities() const override {
     return {.text_stream = true, .tool_calls = true, .structured_output = true};
@@ -8656,7 +8745,11 @@ public:
       const auto error = [](std::string message) {
         return Result::Failure({.code = kit::ErrorCode::InvalidState, .message = std::move(message)});
       };
-      if (!scenario || !offered("run_powershell") || !offered("web_fetch") || offered("web_search") != search_enabled_)
+      if (!scenario || offered("run_powershell") == ssh_ || offered("ssh_list_files") || offered("ssh_search_files") ||
+          offered("ssh_read_file") ||
+          !offered("web_fetch") || offered("web_search") != search_enabled_ ||
+          (ssh_ && (!offered("list_files") || !offered("search_files") || !offered("read_files") ||
+                    offered("apply_patch") || offered("create_file") || offered("choose_directory"))))
         co_return error("Unexpected host tool offer");
       if (!reply) {
         const auto tool = std::ranges::find_if(request.tools, [&](const auto& spec) {
@@ -8672,6 +8765,8 @@ public:
         if (scenario->denied || scenario->name == "Redirected page") {
           if (reply->value || !reply->error || (!scenario->denied && !reply->error->message.starts_with("The server redirected")))
             co_return error("A denied or redirected host request returned the wrong result");
+          if (scenario->name == "SSH file version changed" && reply->error->code != kit::ErrorCode::Conflict)
+            co_return error("A remote file changed after its version was resolved");
         } else if (!reply->value || reply->error) {
           co_return error(reply->error ? reply->error->message : "The host tool did not return a result");
         } else if (scenario->name == "PowerShell process result") {
@@ -8681,6 +8776,35 @@ public:
             co_return error("PowerShell did not return the expected exit status and UTF-8 streams: " + value.dump());
         } else if (scenario->name == "Standalone PowerShell") {
           if (value.at("exit_code") != 0) co_return error("PowerShell could not use the task directory");
+        } else if (scenario->name == "Read SSH workspace") {
+          const auto& files = value.at("files");
+          if (files.size() != 2 || files[0] != nlohmann::json{{"path", "src/data.txt"}, {"content", "remote content\n"}} ||
+              files[1] != nlohmann::json{{"path", "src/second.txt"}, {"content", "second remote file\n"}})
+            co_return error("SSH did not return the expected file text");
+          const bool instructions = std::ranges::any_of(request.items, [](const auto& item) {
+            const auto* content = std::get_if<kit::ModelContent>(&item);
+            const auto* text = content ? std::get_if<std::string>(&content->body) : nullptr;
+            return text && text->find("REMOTE_TEST_POLICY") != std::string::npos;
+          });
+          if (!instructions) co_return error("The model did not receive remote project instructions");
+          for (const auto& item : request.items) {
+            const auto* content = std::get_if<kit::ModelContent>(&item);
+            const auto* text = content ? std::get_if<std::string>(&content->body) : nullptr;
+            if (text && text->find("LOCAL_TEST_POLICY") != std::string::npos)
+              co_return error("The SSH run received instructions from the local workspace");
+          }
+        } else if (scenario->name == "List SSH workspace") {
+          const auto& entries = value.at("entries");
+          if (entries != nlohmann::json::array({{{"path", "AGENTS.md"}, {"directory", false}},
+                  {{"path", "src"}, {"directory", true}}}) || value.at("truncated") != false)
+            co_return error("SSH did not list exactly the direct entries of the selected directory");
+        } else if (scenario->name == "Search SSH workspace") {
+          const auto& matches = value.at("entries");
+          if (matches.size() != 1 || matches.front().at("path") != "src/data.txt" || matches.front().at("line") != 1)
+            co_return error("SSH did not return the expected literal search match");
+        } else if (scenario->name == "Run SSH command") {
+          if (value.value("exit_code", -1) != 17 || value.value("stdout", std::string{}).find("ssh-fixture") == std::string::npos)
+            co_return error("SSH did not report the command output and exit code");
         } else if (scenario->name == "Approved search") {
           const auto& results = value.at("results");
           if (results.size() != 1 || results.at(0).at("title") != "GanWork documentation" ||
@@ -8702,11 +8826,13 @@ public:
 private:
   std::vector<HostToolCase> cases_;
   bool search_enabled_;
+  bool ssh_;
 };
 
 void VerifyHostTools(const File& root, std::string url, bool full_access = false) {
   const auto workspace = root.Child("project");
   if (!workspace.CreateDirectories()) throw std::runtime_error("Could not create the host tools workspace");
+  const auto tracked_file = workspace.Child("tracked.txt");
   std::vector<HostToolCase> cases{
       {"PowerShell process result", "run_powershell", "Run PowerShell", {{"command",
           "Set-Content -Path approved.txt -Value created; "
@@ -8715,6 +8841,7 @@ void VerifyHostTools(const File& root, std::string url, bool full_access = false
       {"Denied PowerShell", "run_powershell", "Run PowerShell",
           {{"command", "Set-Content -Path denied.txt -Value denied"}, {"working_directory", workspace.Path()}}, true},
       {"Standalone PowerShell", "run_powershell", "Run PowerShell", {{"command", "Set-Content -Path isolated.txt -Value isolated"}}},
+      {"Tracked workspace file", "create_file", "Create file", {{"path", tracked_file.Path()}, {"content", "original"}}},
   };
   if (!url.empty()) {
     cases.insert(cases.end(), {
@@ -8735,24 +8862,33 @@ void VerifyHostTools(const File& root, std::string url, bool full_access = false
       std::make_shared<HostToolModel>(cases, !url.empty())};
   bool done = false;
   std::exception_ptr failure;
+  std::shared_ptr<kit::Conversation> timed_out_session;
+  std::optional<kit::ToolCallId> uncertain_call;
   const Application application{App, {.application_hooks = {MakeRunSettingsTestInstaller(root.Child("sessions.sqlite3"),
-      workspace, {std::move(model)}, [&](auto started, auto id, auto) -> Task<void> {
+      workspace, {std::move(model)}, [&](auto started, auto id, auto project) -> Task<void> {
         try {
           auto runtime = LiveTake(std::move(started));
           for (const auto& scenario : cases) {
             const auto created = LiveTake(co_await runtime->Sessions().CreateAsync(kit::NewCommandId(), {
-                .options = {.agent = agentkit_preview::CodeAgent,
-                    .workspace = scenario.name == "Standalone PowerShell" ? std::nullopt : id, .title = scenario.name},
+                .options = {.agent = agentkit_preview::CodeAgent, .project = project,
+                    .workspace = scenario.name == "Standalone PowerShell" ? std::nullopt : id,
+                    .title = scenario.name},
                 .initial = kit::SendInput{.text = scenario.name}}));
             auto session = LiveTake(co_await runtime->Sessions().OpenAsync(std::get<kit::SessionCreated>(created.outcome).session));
             const auto subscription = co_await LiveObserve(session);
              if (!full_access) {
                const auto approval = co_await LiveInteraction(session, scenario.approval);
-               const auto& detail = std::get<kit::ToolApproval>(approval.body).preview.summary;
-               const auto field = scenario.arguments.contains("command") ? "command" : scenario.arguments.contains("query") ? "query" : "url";
-               if (detail.find(scenario.arguments.at(field).get<std::string>()) == std::string::npos || workspace.Child("denied.txt").Exists() ||
+               auto detail = std::get<kit::ToolApproval>(approval.body).preview.summary;
+               const auto field = scenario.arguments.contains("command") ? "command" : scenario.arguments.contains("query") ? "query" :
+                   scenario.arguments.contains("path") ? "path" : "url";
+               auto expected = scenario.arguments.at(field).get<std::string>();
+               if (std::string_view(field) == "path") {
+                 std::ranges::replace(detail, '\\', '/');
+                 std::ranges::replace(expected, '\\', '/');
+               }
+               if (detail.find(expected) == std::string::npos || workspace.Child("denied.txt").Exists() ||
                    (scenario.name == "PowerShell process result" && workspace.Child("approved.txt").Exists()))
-                 throw std::runtime_error("The user could not review the exact request before the action");
+                 throw std::runtime_error(scenario.name + ": the user could not review the exact request before the action");
                if (scenario.denied) {
                  LiveTake(co_await session->SubmitAsync(kit::NewCommandId(), {approval.id, approval.version, kit::ApprovalDecision::Deny}));
                } else {
@@ -8768,9 +8904,45 @@ void VerifyHostTools(const File& root, std::string url, bool full_access = false
               const auto result = session->Snapshot();
               if (result->summary.active_run || result->tools.empty() || result->tools.back().state != kit::ToolCallState::ResultUnknown)
                 throw std::runtime_error("A timed-out PowerShell call did not preserve its unknown-effect state");
+              timed_out_session = session;
+              uncertain_call = result->tools.back().id;
+              const auto verified = std::chrono::steady_clock::now() + 20s;
+              while (!session->Snapshot()->tools.back().reconciliation && std::chrono::steady_clock::now() < verified)
+                co_await Delay(25ms);
+              const auto settled = session->Snapshot()->tools.back();
+              if (!settled.reconciliation || settled.state != kit::ToolCallState::Failed ||
+                  !settled.reason || settled.reason->message.find("fixture output was absent") == std::string::npos)
+                throw std::runtime_error("The verified PowerShell outcome was not recorded on the original call");
             } else {
               try {
                 co_await LiveRunCompleted(session);
+                if (scenario.name == "Tracked workspace file") {
+                  const auto snapshot = session->Snapshot();
+                  const auto baseline = snapshot->tools.back().effects.at(0).after.value();
+                  const kit::ArtifactImpactQuery query{project, {{{baseline}, {}, kit::SourceChangeKind::Modified}}};
+                  const auto initial = LiveTake(co_await runtime->Artifacts().InspectImpactAsync(query)).project_revision;
+                  auto watcher = UseApplicationTaskScope().Launch(agentkit_preview::WatchWorkspaceSources(runtime, session,
+                      agentkit_preview::CodeWorkspace{.id = id.value(), .root = std::filesystem::u8path(workspace.Path())}));
+                  WriteFixture(tracked_file, "an external update, longer than the initial version");
+                  auto revision = initial;
+                  const auto deadline = std::chrono::steady_clock::now() + 8s;
+                  while (revision == initial && std::chrono::steady_clock::now() < deadline) {
+                    revision = LiveTake(co_await runtime->Artifacts().InspectImpactAsync(query)).project_revision;
+                    co_await Delay(25ms);
+                  }
+                  watcher.Cancel();
+                  if (revision != initial + 1) throw std::runtime_error("External edit did not record exactly one source change");
+                  kit::ToolCallSnapshot unknown{.tool = {{"create_file"}, 1}, .state = kit::ToolCallState::ResultUnknown,
+                      .issued_targets = std::vector<kit::TargetBaseline>{{baseline.id, baseline}}};
+                  if ((co_await agentkit_preview::VerifyLocalFileResult(unknown, "Verified in the test")).Succeeded())
+                    throw std::runtime_error("The file check settled an unrelated changed version");
+                  const auto missing = workspace.Child("not-created.txt");
+                  unknown.issued_targets = std::vector<kit::TargetBaseline>{{{missing.Path()}, std::nullopt}};
+                  const auto checked = LiveTake(co_await agentkit_preview::VerifyLocalFileResult(unknown, "Verified in the test"));
+                  if (checked.outcome != kit::ToolOutcome::Failed ||
+                      checked.effects.at(0).state != kit::ResourceEffectState::Unchanged || missing.Exists())
+                    throw std::runtime_error("Checking an absent file unexpectedly reapplied the tool");
+                }
               } catch (const std::exception& error) {
                 throw std::runtime_error(scenario.name + ": " + error.what());
               }
@@ -8783,6 +8955,20 @@ void VerifyHostTools(const File& root, std::string url, bool full_access = false
       })}}};
   UiTest ui(application, {.viewport = {1100.0F, 940.0F},
       .resource_provider = std::make_shared<PreviewTestResources>()});
+  if (!url.empty()) {
+    Wait(ui, [&] { return uncertain_call || failure; }, "Timed-out PowerShell did not reach reconciliation", 45s);
+    if (failure) std::rethrow_exception(failure);
+    ConversationRow(ui, "Timed-out PowerShell").Tap();
+    TapControl(ui, UiSelector::Key("chat-work-toggle/" + uncertain_call->value), "Open timed-out work", "agent-chat-history");
+    TapControl(ui, UiSelector::Key("chat-tool-toggle/" + uncertain_call->value), "Expand timed-out tool", "agent-chat-history");
+    TapControl(ui, UiSelector::Key("verify-tool-outcome"), "Open PowerShell reconciliation", "agent-chat-history");
+    auto evidence = ui.Find(UiSelector::Key("tool-verification-evidence"));
+    evidence.Tap();
+    evidence.ReplaceText("Verified the fixture output was absent");
+    TapControl(ui, UiSelector::Key("tool-verified-no-effect"), "Record verified outcome");
+    Wait(ui, [&] { return timed_out_session->Snapshot()->tools.back().reconciliation.has_value(); },
+        "PowerShell reconciliation did not complete");
+  }
   Wait(ui, [&] { return done || failure; }, "Host tool test did not finish", 50s);
   if (failure) std::rethrow_exception(failure);
   if (!workspace.Child("approved.txt").Exists() || workspace.Child("denied.txt").Exists() || workspace.Child("too-late.txt").Exists())
@@ -8790,6 +8976,177 @@ void VerifyHostTools(const File& root, std::string url, bool full_access = false
   const auto folders = root.Child("ganwork-task-files").ListChildren();
   if (!folders.Succeeded() || folders.Value().size() != 1 || !folders.Value().front().Child("isolated.txt").Exists())
     throw std::runtime_error("Standalone PowerShell did not write to its own task directory");
+}
+
+
+void VerifySshWorkspace(const File& root) {
+  const auto local = root.Child("local");
+  const auto remote = root.Child("remote");
+  if (!local.Child("src").CreateDirectories()) throw std::runtime_error("Could not create the local SSH test workspace");
+  WriteFixture(local.Child("src").Child("data.txt"), "remote content on the local machine\n");
+  WriteFixture(local.Child("src").Child("local-only.txt"), "local-only content\n");
+  WriteFixture(local.Child("src").Child("AGENTS.md"), "Use LOCAL_TEST_POLICY for the local fixture.\n");
+  const std::vector<HostToolCase> cases{
+      {"List SSH workspace", "list_files", "", {{"directory", ""}}},
+      {"Search SSH workspace", "search_files", "", {{"query", "remote content"}, {"directory", "src"}}},
+      {"Read SSH workspace", "read_files", "", {{"paths", {"src/data.txt", "src/second.txt"}}}},
+      {"SSH rules changed for `src/rules-check/target.txt`", "", "", {}},
+      {"SSH file version changed", "read_files", "", {{"paths", {"src/changing.txt"}}}, true},
+      {"Missing SSH file", "read_files", "", {{"paths", {"src/local-only.txt"}}}, true},
+      {"Local path in SSH workspace", "read_files", "", {{"paths", {local.Child("src").Child("local-only.txt").Path()}}}, true},
+      {"Denied SSH edit", "ssh_edit_file", "Edit remote file", {{"path", "denied.txt"}, {"text", "denied"}}, true},
+      {"Create SSH file", "ssh_edit_file", "Edit remote file", {{"path", "created.txt"}, {"text", "first line\n"}}},
+      {"Edit SSH file", "ssh_edit_file", "Edit remote file",
+          {{"path", "created.txt"}, {"old_text", "first line"}, {"text", "second line"}}},
+      {"Run SSH command", "ssh_run_command", "Run remote command", {{"command", "echo ssh-fixture & exit 17"}}},
+      {"Lost SSH reply", "ssh_run_command", "Run remote command", {{"command", "echo once>> single-write.txt"}}, false, true},
+  };
+  kit::ModelRegistration model{{{"ssh-workspace-fixture"}, 1}, {"fixture", "ssh-workspace", "script", {}},
+      std::make_shared<HostToolModel>(cases, false, true)};
+  std::optional<kit::WorkspaceId> ssh;
+  std::optional<kit::SessionId> interrupted;
+  kit::ToolCallId issued;
+  bool done = false;
+  std::exception_ptr failure;
+  const Application application{App, {.application_hooks = {MakeRunSettingsTestInstaller(root.Child("sessions.sqlite3"), local,
+      {std::move(model)}, [&](auto started, auto local_id, auto) -> Task<void> {
+        try {
+          const auto runtime = LiveTake(std::move(started));
+          while (!ssh) co_await Delay(25ms);
+          if (ssh == local_id) throw std::runtime_error("The remote workspace reused the local workspace ID");
+          if (interrupted) {
+            auto session = LiveTake(co_await runtime->Sessions().OpenAsync(*interrupted));
+            const auto snapshot = session->Snapshot();
+            if (!snapshot || snapshot->summary.workspace != ssh || snapshot->tools.empty() ||
+                snapshot->tools.back().id != issued || snapshot->tools.back().state != kit::ToolCallState::ResultUnknown)
+              throw std::runtime_error("The SSH workspace and unfinished result were not restored together");
+            auto observed = LiveTake(co_await agentkit_preview::ReadSshToolReceipt(root.Child("workspace-evidence"), issued, ssh));
+            if (observed.outcome != kit::ToolOutcome::Succeeded)
+              throw std::runtime_error("The original SSH command had no durable result");
+            LiveTake(co_await runtime->ReconcileToolAsync(kit::NewCommandId(), *interrupted, issued, std::move(observed)));
+            LiveTake(co_await runtime->CloseAsync());
+            done = true;
+            co_return;
+          }
+          const kit::ProjectId project{"preview.workspace/" + ssh->value};
+          for (const auto& scenario : cases) {
+            const auto created = LiveTake(co_await runtime->Sessions().CreateAsync(kit::NewCommandId(), {
+                .options = {.agent = agentkit_preview::CodeAgent, .project = project, .workspace = ssh, .title = scenario.name},
+                .initial = kit::SendInput{.text = scenario.name}}));
+            auto session = LiveTake(co_await runtime->Sessions().OpenAsync(std::get<kit::SessionCreated>(created.outcome).session));
+            const auto subscription = co_await LiveObserve(session);
+            if (scenario.name.starts_with("SSH rules changed")) {
+              const auto deadline = std::chrono::steady_clock::now() + 15s;
+              while (session->Snapshot()->summary.active_run && std::chrono::steady_clock::now() < deadline) co_await Delay(25ms);
+              const auto snapshot = session->Snapshot();
+              const auto& run = snapshot->runs.back();
+              if (!run.failure || run.failure->code != kit::ErrorCode::Conflict)
+                throw std::runtime_error("Changing remote AGENTS.md did not invalidate the selected instruction version");
+              continue;
+            }
+            if (*scenario.approval) {
+              auto approval = co_await LiveInteraction(session, scenario.approval);
+              if (scenario.tool == std::string_view("ssh_edit_file")) {
+                const auto deadline = std::chrono::steady_clock::now() + 5s;
+                while (std::get<kit::ToolApproval>(approval.body).preview.artifacts.empty() &&
+                    std::chrono::steady_clock::now() < deadline) {
+                  co_await Delay(25ms);
+                  approval = co_await LiveInteraction(session, scenario.approval);
+                }
+                const auto& artifacts = std::get<kit::ToolApproval>(approval.body).preview.artifacts;
+                if (artifacts.size() != 1)
+                  throw std::runtime_error(scenario.name + ": expected one approval diff, got " + std::to_string(artifacts.size()));
+                const auto diff = LiveTake(co_await session->PreviewArtifactAsync(artifacts.front()));
+                if (!diff.structured || agentkit_preview::EncodeJson(*diff.structured).at("diff").get<std::string>().empty())
+                  throw std::runtime_error("The remote edit had no reviewable diff text");
+              }
+              const auto& preview = std::get<kit::ToolApproval>(approval.body).preview;
+              if (!preview.summary.starts_with("fixture-remote:"))
+                throw std::runtime_error("The approval did not disclose the remote host");
+              if (scenario.denied)
+                LiveTake(co_await session->SubmitAsync(kit::NewCommandId(), {approval.id, approval.version, kit::ApprovalDecision::Deny}));
+              else
+                co_await LiveApprove(session, approval);
+            }
+            if (scenario.timed_out) {
+              const auto deadline = std::chrono::steady_clock::now() + 15s;
+              while (session->Snapshot()->summary.active_run && std::chrono::steady_clock::now() < deadline) co_await Delay(25ms);
+              const auto snapshot = session->Snapshot();
+              if (snapshot->summary.active_run || snapshot->tools.empty() || snapshot->tools.back().state != kit::ToolCallState::ResultUnknown)
+                throw std::runtime_error("The lost SSH response did not leave a result to reconcile");
+              interrupted = snapshot->summary.id;
+              issued = snapshot->tools.back().id;
+            } else {
+              try { co_await LiveRunCompleted(session); }
+              catch (const std::exception& error) { throw std::runtime_error(scenario.name + ": " + error.what()); }
+              const auto snapshot = session->Snapshot();
+              if (scenario.tool == std::string_view("ssh_edit_file") && !scenario.denied &&
+                  (snapshot->tools.back().effects.size() != 1 || snapshot->tools.back().artifacts.size() != 1))
+                throw std::runtime_error("The applied remote edit did not retain its diff and resource effect");
+            }
+          }
+          LiveTake(co_await runtime->CloseAsync());
+        } catch (...) { failure = std::current_exception(); }
+        done = true;
+      })}}};
+  const UiTestOptions options{.viewport = {1100.0F, 940.0F}, .resource_provider = std::make_shared<PreviewTestResources>()};
+  {
+    UiTest ui(application, options);
+    const auto navigate = [&ui](const char* label) {
+      const auto entry = ui.FindSemantics(UiSemanticSelector::AllOf(
+          UiSemanticSelector::Role(SemanticRole::Button), UiSemanticSelector::Label(label)));
+      Wait(ui, [&] { return entry.Count() == 1 && entry.One().enabled && !entry.One().offscreen; }, label);
+      entry.PerformSemanticAction({SemanticActionKind::Activate, {}});
+    };
+    navigate("Open SSH workspace");
+    auto host = ui.Find(UiSelector::Key("ssh-host"));
+    Wait(ui, [&] { return host.Exists(); }, "The SSH workspace dialog did not mount");
+    if (host.One().value != std::optional<std::string>{"fixture-remote"}) {
+      host.Tap();
+      host.ReplaceText("fixture-remote");
+    }
+    TapControl(ui, ButtonText("Browse"), "Browse the remote workspace");
+    const auto path = ui.Find(UiSelector::Key("ssh-directory"));
+    const auto selected_path_ends_with = [&](std::string_view suffix) {
+      return path.Exists() && path.One().value && path.One().value->ends_with(suffix);
+    };
+    Wait(ui, [&] { return selected_path_ends_with("/remote"); }, "The remote root did not load");
+    navigate("src");
+    Wait(ui, [&] { return selected_path_ends_with("/remote/src"); }, "The remote subdirectory did not load");
+    navigate("Parent directory");
+    Wait(ui, [&] { return selected_path_ends_with("/remote"); }, "The selected remote directory did not return to the root");
+    TapControl(ui, ButtonText("Open workspace"), "Bind the SSH workspace");
+    const auto workspace_choice = ui.Find(UiSelector::Key("draft-workspace"));
+    Wait(ui, [&] {
+      return workspace_choice.Exists() && workspace_choice.Find(UiSelector::Text("fixture-remote:" + remote.Path())).Exists();
+    }, "The new conversation did not select the registered SSH workspace");
+    Wait(ui, [&] {
+      const auto entries = root.Child("workspaces").ListChildren();
+      if (!entries.Succeeded()) return false;
+      for (const auto& entry : entries.Value()) {
+        if (!entry.Name().ends_with(".workspace")) continue;
+        const auto data = entry.ReadString();
+        if (data.Succeeded() && data.Value().find("fixture-remote") != std::string::npos) {
+          ssh = kit::WorkspaceId{entry.Name().substr(0, entry.Name().find('.'))};
+          return true;
+        }
+      }
+      return false;
+    }, "SSH workspace registration was not saved", 15s);
+    Wait(ui, [&] { return done; }, "SSH workspace scenarios did not finish", 65s);
+    if (failure) std::rethrow_exception(failure);
+  }
+  done = false;
+  {
+    UiTest restarted(application, options);
+    Wait(restarted, [&] { return done; }, "SSH workspace reconciliation did not finish after reopening");
+    if (failure) std::rethrow_exception(failure);
+  }
+  const auto edited = remote.Child("created.txt").ReadString();
+  const auto command = remote.Child("single-write.txt").ReadString();
+  if (remote.Child("denied.txt").Exists() || local.Child("created.txt").Exists() || !edited.Succeeded() ||
+      edited.Value() != "second line\n" || !command.Succeeded() || command.Value().find("once") != command.Value().rfind("once"))
+    throw std::runtime_error("SSH wrote outside the approved workspace or reissued a command");
 }
 
 void VerifyToolAutoReview(const File& root, bool include_timeout, bool full_access = false) {
@@ -9257,11 +9614,13 @@ void VerifyCodeTurnActivity(const File& root) {
         preview.Find(status).One().text == "Completed" && ShowsText(preview, code_activity_conclusion); },
         "The code turn did not settle with its conclusion", 25s);
     recorded_elapsed = preview.Find(elapsed).One().text.value_or("");
-    if (!recorded_elapsed.starts_with("Elapsed ") || recorded_elapsed == "Elapsed 0m 0s")
+    if (!recorded_elapsed.ends_with("s") || recorded_elapsed == "0s" || recorded_elapsed == "Elapsed 0m 0s")
       throw std::runtime_error("The code turn did not retain a measured elapsed time");
     if (!ShowsText(preview, "2 operations") || !ShowsText(preview, "1 operation") ||
         ShowsText(preview, "Read workspace files · Completed") || preview.Find(UiSelector::Key("ctest-output")).Exists())
       throw std::runtime_error("A completed turn did not retain collapsed work groups");
+    if (preview.Find(UiSelector::Key("chat-regenerate-answer")).Exists())
+      throw std::runtime_error("A turn that applied workspace changes offered regeneration");
     CheckText(workspace.Child("tested.txt"), "verified");
   }
   {
@@ -9364,6 +9723,7 @@ void VerifySharedReports(const File& root) {
   const std::string original = "One verification case passed.";
   const std::string replacement = "Two verification cases passed.";
   kit::SessionId manager;
+  std::shared_ptr<kit::Conversation> manager_chat;
   kit::SharedContextRef report;
   std::shared_ptr<kit::Conversation> ppt;
   std::optional<kit::InteractionSnapshot> first_approval;
@@ -9392,6 +9752,7 @@ void VerifySharedReports(const File& root) {
           auto alternative = co_await publish("Alternative report", "Another verification conclusion.");
           const auto curator = co_await LiveConversation(runtime, project, workspace_id.value(), GeneralAgent, "Manage shared reports",
               "Describe the project");
+          manager_chat = curator;
           manager = curator->Snapshot()->summary.id;
           kit::CreateSessionRequest request{.options = {.agent = PptAgent, .project = project, .workspace = workspace_id,
               .title = "Slides using the shared report"}, .initial = kit::SendInput{.text = "Prepare a release report\nReview the outline first",
@@ -9450,6 +9811,56 @@ void VerifySharedReports(const File& root) {
     if (failure) std::rethrow_exception(failure);
   };
   wait([&] { return first_approval.has_value(); }, "The first slide revision did not reach approval");
+  ConversationRow(ui, "Manage shared reports").Tap();
+  const auto regeneration = UiSelector::Key("chat-regenerate-answer");
+  wait([&] { return ui.Find(regeneration).Exists(); }, "A completed read-only answer did not offer regeneration");
+  auto toolbar = ui.Find(UiSelector::Key("chat-reply-actions"));
+  const auto time = ui.Find(UiSelector::Key("chat-run-time"));
+  if (!toolbar.Find(UiSelector::Key("chat-copy-reply")).Exists() || !time.Exists() ||
+      time.One().bounds.x < ui.Find(regeneration).One().bounds.x + ui.Find(regeneration).One().bounds.width)
+    throw std::runtime_error("Reply actions and elapsed time did not occupy opposite sides of the footer");
+#ifdef _WIN32
+  if (!toolbar.Find(UiSelector::Key("chat-speak-reply")).Exists())
+    throw std::runtime_error("The Windows reply footer did not offer read aloud");
+#endif
+  const auto voted = [&](std::string label) {
+    return ui.FindSemantics(UiSemanticSelector::AllOf(UiSemanticSelector::Label(std::move(label)),
+        UiSemanticSelector::Selected(true))).Exists();
+  };
+  TapControl(ui, UiSelector::Key("chat-like-reply"), "Like the answer", "agent-chat-history");
+  wait([&] { return voted("Like reply"); }, "The like did not become selected");
+  TapControl(ui, UiSelector::Key("chat-dislike-reply"), "Dislike the answer", "agent-chat-history");
+  wait([&] { return voted("Dislike reply") && !voted("Like reply"); }, "The dislike did not replace the like");
+  const auto saved_votes = root.Child("reply-votes.json").ReadString();
+  const auto reply_votes = saved_votes.Succeeded() ? nlohmann::json::parse(saved_votes.Value()) : nlohmann::json{};
+  if (reply_votes.size() != 1 || *reply_votes.begin() != false)
+    throw std::runtime_error("The reply vote was not saved locally");
+  TapControl(ui, regeneration, "Regenerate the read-only answer", "agent-chat-history");
+  wait([&] {
+    const auto snapshot = manager_chat->Snapshot();
+    return snapshot && snapshot->runs.size() == 2 && snapshot->runs.back().trigger == kit::RunTrigger::Regenerate &&
+        snapshot->runs.back().state == kit::RunState::Succeeded;
+  }, "Regeneration did not complete in a new Run");
+  TapControl(ui, UiSelector::Key("composer-add"), "Open the composer additions");
+  auto project_references = ui.FindSemantics(UiSemanticSelector::AllOf(UiSemanticSelector::Role(SemanticRole::MenuItem),
+      UiSemanticSelector::Label("Project references")));
+  wait([&] { return project_references.Exists(); }, "The add menu did not offer published project references");
+  project_references.PerformSemanticAction({SemanticActionKind::Activate, {}});
+  TapControl(ui, UiSelector::Key("project-context/" + report.item.value + "/" + std::to_string(report.version)),
+      "Choose the exact published report");
+  wait([&] {
+    const auto chip = ui.Find(UiSelector::Key("composer-context-source"));
+    return chip.Exists() && chip.Find(UiSelector::Text("Verification report · v" + std::to_string(report.version))).Exists();
+  }, "The composer did not identify the selected project version");
+  const auto box = ui.Find(UiSelector::Key("composer"));
+  FocusPreviewEditor(ui, box, "Focus the composer with the project reference");
+  box.ReplaceText("Summarize the attached project reference.");
+  ui.Find(ButtonText("Send")).Tap();
+  wait([&] {
+    const auto snapshot = manager_chat->Snapshot();
+    return snapshot && snapshot->runs.size() == 3 && snapshot->runs.back().state == kit::RunState::Succeeded &&
+        !ui.Find(UiSelector::Key("composer-context-source")).Exists();
+  }, "The composer did not send and consume the project reference");
   TapControl(ui, UiSelector::Key("session-actions/" + manager.value), "Open the manager conversation menu");
   auto menu = ui.FindSemantics(UiSemanticSelector::AllOf(UiSemanticSelector::Role(SemanticRole::MenuItem),
       UiSemanticSelector::Label("Shared reports")));
@@ -10643,10 +11054,10 @@ void VerifyExtensions(const File& root, const std::string& endpoint, std::option
       const auto listed = LiveTake(co_await runtime->ListSkillsAsync({agentkit_preview::GeneralAgent}));
       const auto skill = std::ranges::find_if(listed, [](const auto& item) { return item.ref.source == agentkit_preview::ImportedSkills; });
       if (skill == listed.end() || skill->ref.version != 2) throw std::runtime_error("The updated Skill was not discoverable after restart");
-      const auto create = [&]() -> Task<std::shared_ptr<kit::Conversation>> {
+      const auto create = [&](std::string input = "Use the release tools.") -> Task<std::shared_ptr<kit::Conversation>> {
         const auto created = LiveTake(co_await runtime->Sessions().CreateAsync(kit::NewCommandId(), {
             .options = {.agent = agentkit_preview::GeneralAgent, .title = "Extension acceptance"},
-            .initial = kit::SendInput{.text = "Use the release tools.", .skills = {skill->ref}}}));
+            .initial = kit::SendInput{.text = std::move(input), .skills = {skill->ref}}}));
         co_return LiveTake(co_await runtime->Sessions().OpenAsync(std::get<kit::SessionCreated>(created.outcome).session));
       };
       constexpr auto title = "Release tools / get_release_count";
@@ -10687,6 +11098,19 @@ void VerifyExtensions(const File& root, const std::string& endpoint, std::option
       co_await LiveApprove(session, approval);
       co_await LiveRunCompleted(session);
       if (!root.Child("mcp-called").Exists()) throw std::runtime_error("The approved MCP request did not reach the server");
+      if (!program) {
+        auto context = co_await create("Load the release context.");
+        auto observing = co_await LiveObserve(context);
+        for (unsigned call = 0; call < 2; ++call) {
+          auto request = co_await LiveInteraction(context, "Read MCP context", {}, 15s);
+          co_await LiveApprove(context, request);
+        }
+        co_await LiveRunCompleted(context);
+        const auto snapshot = context->Snapshot();
+        if (std::ranges::count_if(snapshot->tools, [](const auto& call) {
+              return call.tool.id == agentkit_preview::ReadMcpContext && call.state == kit::ToolCallState::Succeeded;
+            }) != 2) throw std::runtime_error("The MCP resource and prompt did not reach the model");
+      }
       if (program) {
         auto waiting = co_await create();
         auto watching = co_await LiveObserve(waiting);
@@ -11137,7 +11561,43 @@ void VerifyLocalization(const File& root) {
 } // namespace
 
 int main(int argc, char** argv) {
+  if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--collaboration-withdrawal") {
+    const auto root = argc == 3 ? std::filesystem::u8path(argv[2]) : std::filesystem::temp_directory_path() /
+        ("agentkit-withdrawal-" + kit::NewCommandId().value);
+    try {
+      VerifyCollaborationWithdrawal(File(root.u8string()));
+      if (argc == 2) {
+        std::error_code error;
+        const auto temp = std::filesystem::canonical(std::filesystem::temp_directory_path(), error);
+        const auto resolved = error ? std::filesystem::path{} : std::filesystem::canonical(root, error);
+        if (!error && resolved == temp / root.filename()) std::filesystem::remove_all(resolved, error);
+      }
+      return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << "\nFixture: " << root.string() << '\n'; return 1; }
+  }
 #ifdef _WIN32
+  if (argc == 3 && std::string_view(argv[1]) == "--mcp-oauth") {
+    try {
+      const std::string base = argv[2];
+      const auto endpoint = base + "/mcp";
+      auto denied = LiveTake(agentkit_preview::McpHttpExchange({.url = endpoint, .method = HttpMethod::Post}, "fixture", {}));
+      if (denied.status != 401 || denied.challenge.empty()) throw std::runtime_error("MCP did not return its OAuth challenge");
+      std::jthread browser;
+      const auto token = LiveTake(agentkit_preview::AuthorizeMcp(endpoint, "ganwork-fixture", denied.challenge, {},
+          [&](const std::string& url) {
+            browser = std::jthread([url] { static_cast<void>(agentkit_preview::McpHttpExchange({.url = url}, {}, {})); });
+            return true;
+          }));
+      const std::vector<HttpHeader> headers{{"Authorization", "Bearer " + token}};
+      const auto result = LiveTake(agentkit_preview::McpHttpExchange(
+          {.url = endpoint, .method = HttpMethod::Post, .headers = headers}, "fixture", {}));
+      const auto redirect = LiveTake(agentkit_preview::McpHttpExchange(
+          {.url = base + "/redirect", .method = HttpMethod::Post, .headers = headers}, "fixture", {}));
+      if (result.status != 200 || nlohmann::json::parse(result.body).at("id") != "fixture" || redirect.status != 307)
+        throw std::runtime_error("MCP bearer exchange or redirect rejection failed");
+      return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
   if (argc == 4 && std::string_view(argv[1]) == "--project-instructions") {
     try { return RunProjectInstructionsAcceptance(File(argv[2]), File(argv[3])); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
@@ -11186,6 +11646,15 @@ int main(int argc, char** argv) {
       VerifyHostTools(File(std::filesystem::absolute(std::filesystem::u8path(argv[2])).u8string()), argc == 4 ? argv[3] : "",
           std::string_view(argv[1]) == "--host-tools-full-access");
       std::cout << "Native PowerShell and web tools passed their approval cases.\n";
+      return 0;
+    } catch (const std::exception& error) {
+      std::cerr << error.what() << '\n';
+      return 1;
+    }
+  }
+  if (argc == 3 && std::string_view(argv[1]) == "--ssh-workspace") {
+    try {
+      VerifySshWorkspace(File(argv[2]));
       return 0;
     } catch (const std::exception& error) {
       std::cerr << error.what() << '\n';

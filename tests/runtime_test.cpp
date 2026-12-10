@@ -1162,6 +1162,8 @@ struct McpFixture {
 
   static JsonValue String(std::string value) { return JsonValue{std::move(value)}; }
 
+  static JsonValue OpaqueState() { return JsonValue{Object{{"opaque", JsonValue{Array{String("state"), JsonValue{std::int64_t{17}}}}}}}; }
+
   Async<JsonValue> Exchange(McpToolRequest exchange) {
     const auto& request = std::get<Object>(exchange.message.value);
     const auto& method = std::get<std::string>(request.at("method").value);
@@ -1170,7 +1172,8 @@ struct McpFixture {
     const auto& meta = std::get<Object>(params.at("_meta").value);
     Check(request.at("jsonrpc") == String("2.0") && ids.insert(std::get<std::string>(id.value)).second &&
           meta.at("io.modelcontextprotocol/protocolVersion") == String("2026-07-28") &&
-          meta.at("io.modelcontextprotocol/clientCapabilities") == JsonValue{Object{}},
+          meta.at("io.modelcontextprotocol/clientCapabilities") == JsonValue{Object{{"elicitation",
+              JsonValue{Object{{"form", JsonValue{Object{}}}}}}}},
           "MCP request omitted metadata or reused an RPC ID");
     const auto respond = [&](Object result) {
       return AgentResult<JsonValue>::Success(JsonValue{Object{{"jsonrpc", String("2.0")},
@@ -1181,6 +1184,19 @@ struct McpFixture {
       Check(exchange.tool && exchange.tool->description == description && params.at("name") == String("report") &&
             params.at("arguments") == JsonValue{Object{}} && !exchange.stop.stop_requested(),
             "MCP execution used the wrong definition, arguments or cancellation signal");
+      if (eliciting && !params.contains("inputResponses")) {
+        JsonValue field{Object{{"type", String("string")}}};
+        JsonValue schema{Object{{"type", String("object")}, {"required", JsonValue{Array{String("group")}}},
+            {"properties", JsonValue{Object{{"group", std::move(field)}}}}}};
+        JsonValue form{Object{{"method", String("elicitation/create")}, {"params", JsonValue{Object{
+            {"mode", String("form")}, {"message", String("Report scope")}, {"requestedSchema", std::move(schema)}}}}}};
+        co_return respond({{"resultType", String("input_required")}, {"requestState", OpaqueState()},
+            {"inputRequests", JsonValue{Object{{"scope", std::move(form)}}}}});
+      }
+      if (eliciting) {
+        Check(params.at("requestState") == OpaqueState() &&
+              params.at("inputResponses") == expected_response, "MCP continued with different form data or opaque state");
+      }
       co_return respond({{"resultType", String("complete")}, {"content", JsonValue{Array{}}},
                          {"structuredContent", JsonValue{Object{{"pages", JsonValue{std::int64_t{3}}}}}}});
     }
@@ -1208,6 +1224,8 @@ struct McpFixture {
   std::string description = "Initial report";
   bool revoked = false;
   bool repeat_cursor = false;
+  bool eliciting = false;
+  JsonValue expected_response;
   unsigned pages = 0;
   unsigned calls = 0;
   std::set<std::string> ids;
@@ -1235,7 +1253,7 @@ Task<void> VerifyMcpCatalog() {
               co_return AgentResult<PreparedChange>::Success({.preview = {.title = "Submit the report"}});
             }};
         return Binding::Success(std::move(binding));
-      }}));
+      }, .form_server_label = "MCP fixture"}));
   Take(runtime->RegisterModel({{{"test.mcp.model"}, 1}, {"test", "mcp", "script", {}}, model}));
   Take(runtime->RegisterAgent({{.ref = {{"test.mcp.agent"}, 1}, .display_name = "MCP test", .model = {"test.mcp.model"},
       .tool_catalogs = {external_catalog}}}));
@@ -1278,12 +1296,46 @@ Task<void> VerifyMcpCatalog() {
   Check(fixture->calls == 1 && model->results.back().value == expected && !model->results.back().error,
         "MCP structured result did not reach the original model call");
 
+  fixture->eliciting = true;
+  for (const auto dismiss : {false, true}) {
+    Take(co_await chat->SendAsync(NewCommandId(), {.text = "Submit an interactive report"}));
+    co_await WaitUntil([&] { return Approval(*chat).has_value(); }, "MCP form tool did not request approval");
+    auto first = *Approval(*chat);
+    Take(co_await chat->SubmitAsync(NewCommandId(), {first.id, first.version, ApprovalDecision::Approve}));
+    std::optional<InteractionSnapshot> form;
+    co_await WaitUntil([&] {
+      const auto snapshot = chat->Snapshot();
+      if (!snapshot->summary.active_run) {
+        const auto& tool = snapshot->tools.back();
+        throw std::runtime_error(tool.reason ? tool.reason->message : "MCP Run ended before requesting input");
+      }
+      for (const auto& item : snapshot->interactions) {
+        if (item.state == huxerui::agentkit::InteractionState::Pending && std::holds_alternative<FormRequest>(item.body)) form = item;
+      }
+      return form.has_value();
+    }, "MCP input_required did not open a form interaction");
+    const auto before = fixture->calls;
+    InteractionReply reply{form->id, form->version, DismissForm{}};
+    McpFixture::Object answer{{"action", McpFixture::String(dismiss ? "cancel" : "accept")}};
+    if (!dismiss) {
+      JsonValue content{McpFixture::Object{{"group", McpFixture::String("core")}}};
+      reply.response = content;
+      answer.emplace("content", std::move(content));
+    }
+    fixture->expected_response = JsonValue{McpFixture::Object{{"scope", JsonValue{std::move(answer)}}}};
+    Take(co_await chat->SubmitAsync(NewCommandId(), reply));
+    co_await WaitUntil([&] { return !chat->Snapshot()->summary.active_run; }, "MCP form continuation did not settle");
+    Check(fixture->calls == before + 1 && model->results.back().value == expected && !model->results.back().error,
+          "MCP continuation repeated the initial call or failed to return its result");
+  }
+  fixture->eliciting = false;
+
   Take(co_await chat->SendAsync(NewCommandId(), {.text = "Submit another report"}));
   co_await WaitUntil([&] { return Approval(*chat).has_value(); }, "MCP pending approval did not appear");
   fixture->revoked = true;
   CheckError(co_await catalog->RefreshAsync(), ErrorCode::PermissionDenied, "MCP revoked server scope must remain visible");
   co_await WaitUntil([&] { return !chat->Snapshot()->summary.active_run; }, "MCP permission withdrawal did not settle the call");
-  Check(fixture->calls == 1 && model->turns.back().empty() && model->results.back().error &&
+  Check(fixture->calls == 5 && model->turns.back().empty() && model->results.back().error &&
         model->results.back().error->code == ErrorCode::Conflict, "Revoked MCP tool stayed visible or reached the server");
   Take(co_await runtime->CloseAsync());
 }

@@ -8,6 +8,8 @@
 
 namespace huxerui::agentkit::detail {
 
+inline constexpr std::string_view InvalidJsonToolResponse = "invalid_json_tool_response";
+
 class PositionedModelProvider : public ModelProvider {
 public:
   enum class Layout { Flat, Responses, Interactions };

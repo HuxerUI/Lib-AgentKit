@@ -1,4 +1,5 @@
 #include "project_instructions.h"
+#include "ssh_workspace.h"
 
 #include "../../../support/third_party/picosha2.h"
 
@@ -19,6 +20,17 @@ constexpr std::string_view version_prefix = "ganwork-project-instructions:";
 constexpr std::size_t file_limit = 16 * 1024;
 constexpr std::size_t context_limit = 32 * 1024;
 constexpr std::size_t target_limit = 64;
+
+constexpr std::string_view ssh_rule_version = "ganwork-ssh-instructions:";
+
+struct ProjectRule {
+  kit::ResourceId id;
+  std::string path;
+  std::string text;
+};
+
+using Rules = std::vector<ProjectRule>;
+using RuleResult = kit::AgentResult<Rules>;
 
 std::string Utf8(const fs::path& path) {
   const auto text = path.generic_u8string();
@@ -42,8 +54,8 @@ std::optional<std::string> ReadRules(const fs::path& path) {
   return bytes;
 }
 
-std::string Version(std::string_view text) {
-  return std::string(version_prefix) + picosha2::hash256_hex_string(text.begin(), text.end());
+std::string Version(const CodeWorkspace& workspace, std::string_view text) {
+  return std::string(workspace.ssh ? ssh_rule_version : version_prefix) + picosha2::hash256_hex_string(text.begin(), text.end());
 }
 
 void AddToolPaths(const kit::JsonValue& item, std::vector<std::string>& paths, bool accept_string = false) {
@@ -89,57 +101,115 @@ std::vector<std::string> TargetPaths(const kit::ContextDiscoveryRequest& request
   return paths;
 }
 
-kit::AgentResult<Sources> DiscoverRules(const fs::path& root, std::vector<std::string> paths, std::stop_token stop) {
-  using Result = kit::AgentResult<Sources>;
-  Sources result;
-  const CodeWorkspace workspace{.root = root};
+std::vector<std::string> LocalRulePaths(const CodeWorkspace& workspace, const std::vector<std::string>& paths) {
   std::set<fs::path> directories{fs::path{}};
   for (const auto& path : paths) {
-    if (stop.stop_requested()) break;
     if (path.empty() || path.find('\0') != std::string::npos || path.starts_with("http:") || path.starts_with("https:")) continue;
-    const auto target = WithinWorkspace(root, fs::u8path(path));
+    const auto target = WithinWorkspace(workspace.root, fs::u8path(path));
     if (!target) continue;
     auto directory = ResolveCodeDirectory(workspace, Utf8(*target)).Succeeded() ? *target : target->parent_path();
     while (!directory.empty() && directories.insert(directory).second) directory = directory.parent_path();
   }
-  std::size_t remaining = context_limit;
-  for (const auto& directory : directories) {
-    if (stop.stop_requested()) break;
-    const auto file = ResolveCodeFile(workspace, Utf8(directory / filename));
-    if (!file.Succeeded()) continue;
-    const auto text = ReadRules(fs::u8path(file.Value().Path()));
-    if (!text || text->size() > remaining) continue;
-    remaining -= text->size();
-    kit::SourceSlice source{kit::ResourceRef{{file.Value().Path()}, Version(*text)}};
-    if (std::ranges::find(result, source) == result.end()) result.push_back(std::move(source));
-  }
-  return Result::Success(std::move(result));
+  std::vector<std::string> files;
+  for (const auto& directory : directories) files.push_back(Utf8(directory / filename));
+  return files;
 }
 
-kit::AgentResult<kit::ContextSnapshot> ResolveRules(const fs::path& root, kit::ContextRequest request) {
+RuleResult ReadLocalRules(CodeWorkspace workspace, std::vector<std::string> paths, bool discover, std::stop_token stop) {
+  const auto files = discover ? LocalRulePaths(workspace, paths) : std::move(paths);
+  Rules rules;
+  std::size_t remaining = context_limit;
+  for (const auto& path : files) {
+    if (stop.stop_requested()) break;
+    const auto file = ResolveCodeFile(workspace, path);
+    if (!file.Succeeded()) continue;
+    auto text = ReadRules(fs::u8path(file.Value().Path()));
+    if (!text || text->size() > remaining) continue;
+    remaining -= text->size();
+    rules.push_back({{file.Value().Path()}, path, std::move(*text)});
+  }
+  return RuleResult::Success(std::move(rules));
+}
+
+kit::Async<Rules> ReadProjectRules(CodeWorkspace workspace, std::vector<std::string> paths, bool discover, std::stop_token stop) {
+#ifdef _WIN32
+  if (workspace.ssh) {
+    nlohmann::json input{{"op", "rules"}, {"args", {{"paths", std::move(paths)}, {"exact", !discover}}}};
+    auto received = co_await ReadSshWorkspace(*workspace.ssh, std::move(input), stop);
+    if (!received.Succeeded()) co_return RuleResult::Failure(received.Error());
+    Rules rules;
+    for (const auto& rule : received.Value()) {
+      auto path = rule.at("path").get<std::string>();
+      rules.push_back({{workspace.id.value + "/" + path}, std::move(path), rule.at("text").get<std::string>()});
+    }
+    co_return RuleResult::Success(std::move(rules));
+  }
+#endif
+  if (workspace.root.empty()) co_return RuleResult::Success({});
+  co_return co_await huxerui::RunWorker(ReadLocalRules, std::move(workspace), std::move(paths), discover, stop);
+}
+
+std::optional<std::string> RulePath(const CodeWorkspace& workspace, const kit::ResourceRef& source) {
+  if (workspace.ssh) {
+    const auto prefix = workspace.id.value + "/";
+    if (!source.version.starts_with(ssh_rule_version) || !source.id.value.starts_with(prefix)) return {};
+    return source.id.value.substr(prefix.size());
+  }
+  if (workspace.root.empty() || !source.version.starts_with(version_prefix)) return {};
+  const auto path = WithinWorkspace(workspace.root, fs::u8path(source.id.value));
+  return path ? std::optional{Utf8(*path)} : std::nullopt;
+}
+
+kit::Async<Sources> DiscoverRules(CodeWorkspace workspace, std::vector<std::string> paths, std::stop_token stop) {
+  using Result = kit::AgentResult<Sources>;
+  auto received = co_await ReadProjectRules(workspace, std::move(paths), true, stop);
+  if (!received.Succeeded()) co_return Result::Failure(received.Error());
+  Sources sources;
+  std::size_t remaining = context_limit;
+  for (const auto& rule : received.Value()) {
+    if (rule.text.empty() || rule.text.size() > file_limit || rule.text.size() > remaining) continue;
+    remaining -= rule.text.size();
+    kit::SourceSlice source{kit::ResourceRef{rule.id, Version(workspace, rule.text)}};
+    if (std::ranges::find(sources, source) == sources.end()) sources.push_back(std::move(source));
+  }
+  co_return Result::Success(std::move(sources));
+}
+
+kit::Async<kit::ContextSnapshot> ResolveRules(CodeWorkspace workspace, kit::ContextRequest request) {
   using Result = kit::AgentResult<kit::ContextSnapshot>;
-  kit::ContextSnapshot result;
-  const CodeWorkspace workspace{.root = root};
+  std::vector<std::string> paths;
+  std::vector<const kit::SourceSlice*> selected;
   for (const auto& slice : request.selected) {
     const auto* source = std::get_if<kit::ResourceRef>(&slice.source);
-    if (!source || !source->version.starts_with(version_prefix)) continue;
-    if (request.stop.stop_requested())
-      return Result::Failure({.code = kit::ErrorCode::AlreadyClosed, .message = "Project instructions read cancelled"});
-    const auto relative = WithinWorkspace(root, fs::u8path(source->id.value));
-    if (!relative || relative->filename() != filename || !slice.parts.empty() || slice.text_range)
-      return Result::Failure({.code = kit::ErrorCode::PermissionDenied, .message = "Project instructions are outside the workspace or invalid"});
-    const auto file = ResolveCodeFile(workspace, Utf8(*relative));
-    if (!file.Succeeded()) return Result::Failure(file.Error());
-    auto text = ReadRules(fs::u8path(file.Value().Path()));
-    if (!text || Version(*text) != source->version)
-      return Result::Failure({.code = kit::ErrorCode::Conflict, .message = "Project instructions changed while being loaded"});
-    auto label = Utf8(*relative);
-    auto context = "Project instructions from " + label +
-        "\nApply to files in this directory and its descendants. More specific instructions take precedence. "
-        "When discovering a new target directory, inspect it before changing files or running its tests.\n\n" + *text;
-    result.fragments.push_back({slice, {kit::ModelContent::Role::Context, std::move(context)}, std::move(label)});
+    if (!source || (!source->version.starts_with(version_prefix) && !source->version.starts_with(ssh_rule_version))) continue;
+    auto path = RulePath(workspace, *source);
+    if (!path || fs::u8path(*path).filename() != filename || !slice.parts.empty() || slice.text_range)
+      co_return Result::Failure({.code = kit::ErrorCode::PermissionDenied, .message = "Project instructions are outside the workspace or invalid"});
+    paths.push_back(std::move(*path));
+    selected.push_back(&slice);
   }
-  return Result::Success(std::move(result));
+  if (selected.empty()) co_return Result::Success({});
+  auto received = co_await ReadProjectRules(workspace, std::move(paths), false, request.stop);
+  if (!received.Succeeded()) co_return Result::Failure(received.Error());
+  kit::ContextSnapshot result;
+  std::size_t remaining = context_limit;
+  for (const auto* slice : selected) {
+    if (request.stop.stop_requested())
+      co_return Result::Failure({.code = kit::ErrorCode::AlreadyClosed, .message = "Project instructions read cancelled"});
+    const auto& source = std::get<kit::ResourceRef>(slice->source);
+    const auto found = std::ranges::find(received.Value(), source.id, &ProjectRule::id);
+    if (found == received.Value().end() || found->text.empty() || found->text.size() > file_limit ||
+        Version(workspace, found->text) != source.version)
+      co_return Result::Failure({.code = kit::ErrorCode::Conflict, .message = "Project instructions changed while being loaded"});
+    if (found->text.size() > remaining)
+      co_return Result::Failure({.code = kit::ErrorCode::BudgetExceeded, .message = "Project instructions exceed the context budget"});
+    remaining -= found->text.size();
+    auto context = "Project instructions from " + found->path +
+        "\nApply to files in this directory and its descendants. More specific instructions take precedence. "
+        "When discovering a new target directory, inspect it before changing files or running its tests.\n\n" + found->text;
+    result.fragments.push_back({*slice, {kit::ModelContent::Role::Context, std::move(context)}, found->path});
+  }
+  co_return Result::Success(std::move(result));
 }
 
 } // namespace
@@ -148,18 +218,13 @@ kit::AgentResult<void> RegisterProjectInstructions(kit::AgentRuntime& runtime, s
   return runtime.RegisterContextProvider(ProjectInstructionsContext,
       [workspaces](kit::ContextRequest request) -> kit::Async<kit::ContextSnapshot> {
         const auto workspace = request.workspace ? workspaces->Find(*request.workspace) : std::nullopt;
-        if (!workspace || workspace->root.empty() || std::ranges::none_of(request.selected, [](const auto& slice) {
-              const auto* source = std::get_if<kit::ResourceRef>(&slice.source);
-              return source && source->version.starts_with(version_prefix);
-            })) co_return kit::AgentResult<kit::ContextSnapshot>::Success({});
-        co_return co_await huxerui::RunWorker(ResolveRules, workspace->root, std::move(request));
+        if (!workspace) co_return kit::AgentResult<kit::ContextSnapshot>::Success({});
+        co_return co_await ResolveRules(*workspace, std::move(request));
       },
-      [workspaces](kit::ContextDiscoveryRequest request) {
+      [workspaces](kit::ContextDiscoveryRequest request) -> kit::Async<Sources> {
         const auto workspace = workspaces->Find(request.workspace);
-        return [](fs::path root, std::vector<std::string> paths, std::stop_token stop) -> kit::Async<Sources> {
-          if (root.empty()) co_return kit::AgentResult<Sources>::Success({});
-          co_return co_await huxerui::RunWorker(DiscoverRules, std::move(root), std::move(paths), stop);
-        }(workspace ? workspace->root : fs::path{}, TargetPaths(request), request.stop);
+        if (!workspace) co_return kit::AgentResult<Sources>::Success({});
+        co_return co_await DiscoverRules(*workspace, TargetPaths(request), request.stop);
       });
 }
 

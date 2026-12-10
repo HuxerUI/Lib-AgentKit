@@ -31,6 +31,7 @@ bool Is(const JsonValue& value, std::string_view key, std::string_view expected)
 struct ToolRpc {
   Object metadata;
   McpToolExchange exchange;
+  std::string form_server_label;
   Revision authority = 1;
   bool catalog_verified = false;
 
@@ -64,6 +65,70 @@ struct ToolRpc {
   }
 };
 
+struct McpForm {
+  std::string id;
+  FormRequest request;
+};
+
+AgentResult<std::vector<McpForm>> ReadForms(const JsonValue& value, const std::string& server) {
+  using Forms = std::vector<McpForm>;
+  const auto* requests = Get<Object>(value, "inputRequests");
+  if (server.empty() || !requests || requests->empty() || requests->size() > 8)
+    return Fail<Forms>(ErrorCode::Unsupported, "MCP requested an unavailable client interaction");
+  Forms forms;
+  for (const auto& [id, request] : *requests) {
+    const auto* params = Get(request, "params");
+    if (!Is(request, "method", "elicitation/create") || !params ||
+        (Get(*params, "mode") && !Is(*params, "mode", "form"))) {
+      return Fail<Forms>(ErrorCode::Unsupported, "MCP requested an unavailable client interaction");
+    }
+    const auto* message = Get<std::string>(*params, "message");
+    const auto* schema = Get(*params, "requestedSchema");
+    const auto* properties = schema ? Get<Object>(*schema, "properties") : nullptr;
+    if (id.empty() || id.size() > 128 || !message || message->empty() || message->size() > 4096 ||
+        !schema || !Is(*schema, "type", "object") || !properties || properties->size() > 24) {
+      return Fail<Forms>(ErrorCode::ProtocolError, "Invalid MCP form");
+    }
+    Object form_schema = *Get<Object>(*params, "requestedSchema");
+    Object fields = *properties;
+    for (auto& [name, field] : fields) {
+      const auto* type = Get<std::string>(field, "type");
+      if (!type || (*type != "string" && *type != "number" && *type != "integer" &&
+                    *type != "boolean" && *type != "array") || Is(field, "format", "password")) {
+        return Fail<Forms>(ErrorCode::Unsupported, "MCP form contains an unsupported field");
+      }
+      auto keywords = std::get<Object>(field.value);
+      keywords.erase("format");
+      for (const auto label : {"title", "description"}) {
+        if (!Get<std::string>(field, label)) keywords.erase(label);
+      }
+      const auto* choices = *type == "array" ? Get(field, "items") : &field;
+      if (!choices) return Fail<Forms>(ErrorCode::Unsupported, "MCP form contains an unsupported list");
+      if (const auto* options = Get<Array>(*choices, *type == "array" ? "anyOf" : "oneOf")) {
+        Array values;
+        for (const auto& option : *options) {
+          const auto* value = Get<std::string>(option, "const");
+          if (!value) return Fail<Forms>(ErrorCode::Unsupported, "Invalid MCP form choices");
+          values.emplace_back(JsonValue{*value});
+        }
+        if (*type == "array") keywords["items"] = JsonValue{Object{{"enum", JsonValue{std::move(values)}}}};
+        else {
+          keywords.erase("oneOf");
+          keywords["enum"] = JsonValue{std::move(values)};
+        }
+      } else if (*type == "array" && !Get<Array>(*choices, "enum")) {
+        return Fail<Forms>(ErrorCode::Unsupported, "MCP form contains an unsupported list");
+      }
+      field = JsonValue{std::move(keywords)};
+    }
+    form_schema["properties"] = JsonValue{std::move(fields)};
+    form_schema["additionalProperties"] = JsonValue{false};
+    forms.push_back({id, {.title = "MCP · " + server, .schema = {JsonValue{std::move(form_schema)}},
+        .presentation = JsonValue{Object{{"mcp_form_message", JsonValue{*message}}}}}});
+  }
+  return AgentResult<Forms>::Success(std::move(forms));
+}
+
 AgentResult<McpToolDescription> ReadTool(const JsonValue& value) {
   const auto* name = Get<std::string>(value, "name");
   const auto* description = Get<std::string>(value, "description");
@@ -95,14 +160,36 @@ Async<ToolExecutionResult> CallMcpTool(std::shared_ptr<ToolRpc> rpc, const McpTo
   }
   Object params{{"name", JsonValue{description.name}},
                 {"arguments", std::move(call.request.arguments)}};
-  auto response = co_await rpc->Request("tools/call", std::move(params), context.StopToken(), description);
+  auto response = co_await rpc->Request("tools/call", params, context.StopToken(), description);
+  for (unsigned round = 0; response.Succeeded() && Is(response.Value(), "resultType", "input_required"); ++round) {
+    if (authority != rpc->authority || !rpc->catalog_verified)
+      co_return Fail<ToolExecutionResult>(ErrorCode::PermissionDenied, "MCP authorization changed during the call");
+    if (round == 4) co_return Fail<ToolExecutionResult>(ErrorCode::ProtocolError, "MCP form round limit exceeded");
+    auto forms = ReadForms(response.Value(), rpc->form_server_label);
+    if (!forms.Succeeded()) co_return Result::Failure(forms.Error());
+    Object answers;
+    for (auto& form : forms.Value()) {
+      auto outcome = co_await context.AskAsync(std::move(form.request));
+      if (!outcome.Succeeded()) co_return Result::Failure(outcome.Error());
+      const auto& reply = outcome.Value();
+      const bool accepted = reply.state == InteractionState::Submitted && reply.value.has_value();
+      const std::string action = accepted ? "accept" : reply.state == InteractionState::Denied ? "decline" : "cancel";
+      Object answer{{"action", JsonValue{action}}};
+      if (accepted) answer.emplace("content", *reply.value);
+      answers.emplace(std::move(form.id), JsonValue{std::move(answer)});
+    }
+    if (authority != rpc->authority || !rpc->catalog_verified)
+      co_return Fail<ToolExecutionResult>(ErrorCode::PermissionDenied, "MCP authorization changed before form continuation");
+    params.insert_or_assign("inputResponses", JsonValue{std::move(answers)});
+    if (const auto* state = Get(response.Value(), "requestState")) params.insert_or_assign("requestState", *state);
+    else params.erase("requestState");
+    response = co_await rpc->Request("tools/call", params, context.StopToken(), description);
+  }
   if (!response.Succeeded()) co_return Result::Failure(response.Error());
   if (authority != rpc->authority) {
     co_return Result::Failure(Error(ErrorCode::PermissionDenied, "MCP authorization changed during the call"));
   }
   const auto& value = response.Value();
-  if (Is(value, "resultType", "input_required"))
-    co_return Fail<ToolExecutionResult>(ErrorCode::Unsupported, "MCP tool requested an unsupported client capability");
   const auto* error = Get<bool>(value, "isError");
   const auto* content = Get<Array>(value, "content");
   const auto* structured = Get(value, "structuredContent");
@@ -123,6 +210,7 @@ ToolDefinition MakeTool(const ToolCatalogId& catalog, std::shared_ptr<ToolRpc> r
     };
   }
   const auto authority = rpc->authority;
+  if (!rpc->form_server_label.empty()) binding.concurrency = ToolConcurrency::Serial;
   return {.id = {catalog.value + "/" + tool.name}, .version = binding.version, .description = tool.description,
       .input_schema = tool.input_schema, .output_schema = tool.output_schema, .effect = binding.effect,
       .concurrency = binding.concurrency, .prepare = std::move(binding.prepare),
@@ -218,7 +306,8 @@ AgentResult<std::shared_ptr<McpToolCatalog>> McpToolCatalog::Register(
     std::shared_ptr<AgentRuntime> runtime, McpToolCatalogOptions options) {
   using Catalog = std::shared_ptr<McpToolCatalog>;
   if (!runtime || !options.exchange || !options.bind || options.client_name.empty() || options.client_version.empty() ||
-      !detail::ValidUtf8(options.client_name) || !detail::ValidUtf8(options.client_version)) {
+      !detail::ValidUtf8(options.client_name) || !detail::ValidUtf8(options.client_version) ||
+      !detail::ValidUtf8(options.form_server_label) || options.form_server_label.size() > 128) {
     return Fail<Catalog>(ErrorCode::InvalidArgument, "Invalid MCP catalog settings");
   }
   auto registered = runtime->RegisterToolCatalog(options.catalog);
@@ -228,8 +317,9 @@ AgentResult<std::shared_ptr<McpToolCatalog>> McpToolCatalog::Register(
                    {"io.modelcontextprotocol/clientInfo", JsonValue{Object{
                        {"name", JsonValue{std::move(options.client_name)}},
                        {"version", JsonValue{std::move(options.client_version)}}}}},
-                   {"io.modelcontextprotocol/clientCapabilities", JsonValue{Object{}}}},
-      .exchange = std::move(options.exchange)});
+                   {"io.modelcontextprotocol/clientCapabilities", JsonValue{options.form_server_label.empty() ?
+                       Object{} : Object{{"elicitation", JsonValue{Object{{"form", JsonValue{Object{}}}}}}}}}},
+      .exchange = std::move(options.exchange), .form_server_label = std::move(options.form_server_label)});
   return AgentResult<Catalog>::Success(Catalog(new McpToolCatalog(std::make_shared<State>(
       State{std::move(runtime), std::move(options.catalog), std::move(rpc), std::move(options.bind)}))));
 }

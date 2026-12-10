@@ -37,6 +37,10 @@ bool RuntimeState::AllowsAgentOperation(const RunExecution& run, Capability capa
 }
 
 bool RuntimeState::AllowsRunTool(const RunExecution& run, const ToolRef& tool) const {
+  if (run.view.trigger == RunTrigger::Regenerate) {
+    const auto definition = ResolveTool(tool);
+    if (!definition || definition->effect != ToolEffect::Read) return false;
+  }
   const auto* scope = Scope(run);
   if (scope && std::ranges::find(scope->tools, tool.id) == scope->tools.end()) return false;
   if (!run.delegate) return true;
@@ -222,6 +226,8 @@ Async<void> RuntimeState::CheckDelegation(const RunExecution& parent, const Dele
 Async<std::vector<DelegateOutcome>> RuntimeState::Delegate(RunId id, CommandId command, std::vector<DelegateRequest> requests) {
   using Result = AgentResult<std::vector<DelegateOutcome>>;
   auto& parent = runs.at(id);
+  if (parent.view.trigger == RunTrigger::Regenerate)
+    co_return Fail<std::vector<DelegateOutcome>>(ErrorCode::PermissionDenied, "Regeneration cannot start delegated work");
   auto& session = sessions.at(parent.view.session);
   if (command.value.empty() || requests.empty() || requests.size() > MaxBatchSize) {
     co_return Fail<std::vector<DelegateOutcome>>(ErrorCode::InvalidArgument, "A delegation command requires 1 to 32 requests");
@@ -377,7 +383,7 @@ Async<std::vector<DelegateOutcome>> RuntimeState::Delegate(RunId id, CommandId c
 }
 
 std::optional<ModelToolSpec> RuntimeState::DelegationTool(const RunExecution& run) const {
-  if (!options.max_delegation_depth || !options.max_parallel_delegates) return {};
+  if (run.view.trigger == RunTrigger::Regenerate || !options.max_delegation_depth || !options.max_parallel_delegates) return {};
   const auto& delegates = agents.at(run.view.agent.id).delegates;
   if (delegates.empty()) return {};
   auto schema = nlohmann::json::parse(R"({"type":"object","required":["requests"],"additionalProperties":false,

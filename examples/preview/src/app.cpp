@@ -13,6 +13,7 @@
 #include "goal_view.h"
 #include "general_workflow.h"
 #include "host_tools.h"
+#include "ssh_workspace.h"
 #include "link_navigation.h"
 #include "local_files.h"
 #include "markdown_images.h"
@@ -23,6 +24,7 @@
 #include "release_workflow.h"
 #include "release_skill.h"
 #include "report_chart.h"
+#include "reply_actions.h"
 #include "side_chat.h"
 #include "chat_chrome.h"
 #include "run_plan.h"
@@ -408,6 +410,97 @@ View LocalPageCard(File pages, std::string name, std::shared_ptr<kit::Conversati
   return Row{Column(std::move(content)).With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Start)), Spacer()};
 }
 
+[[huxerui::composable]]
+View ToolReconciliationDialog(DialogContext dialog, std::shared_ptr<kit::AgentRuntime> runtime, kit::SessionId session,
+    kit::ToolCallSnapshot call, std::string details) {
+  const auto note = UseState(TextEditingValue{});
+  const auto busy = UseState(false);
+  const auto error = UseState(std::string{});
+  const auto tasks = UseTaskScope();
+  const auto resources = UseService<Resources>();
+  const bool local = agentkit_preview::CanVerifyLocalFileResult(call);
+  const auto submit = [dialog, runtime, session, call, local, note, busy, error, tasks, resources](kit::ToolOutcome outcome) {
+    if (busy.Get() || note->text.find_first_not_of(" \r\n\t") == std::string::npos) return;
+    busy = true;
+    error = "";
+    auto explanation = resources->GetString(StringVariant::Format(::app::strings::ui_reconciled_evidence, note->text));
+    tasks.Launch([dialog, runtime, session, call, local, explanation = std::move(explanation), outcome, busy, error]() -> Task<void> {
+      kit::ToolExecutionResult observed{.outcome = outcome};
+      if (local) {
+        auto checked = co_await agentkit_preview::VerifyLocalFileResult(call, std::move(explanation));
+        if (!checked.Succeeded()) { error = checked.Error().message; busy = false; co_return; }
+        observed = std::move(checked).Value();
+      } else {
+        observed.reason = kit::AgentError{.code = kit::ErrorCode::InvalidState, .message = std::move(explanation)};
+      }
+      const kit::CommandId command{"ganwork:reconcile/" + call.id.value + "/" + std::to_string(static_cast<int>(observed.outcome))};
+      auto result = co_await runtime->ReconcileToolAsync(command, session, call.id, observed);
+      busy = false;
+      if (!result.Succeeded()) { error = result.Error().message; co_return; }
+      dialog.Dismiss();
+    });
+  };
+  std::vector<View> contents{
+      Text(::app::strings::ui_verify_tool_outcome, TextRole::Title),
+      Text(call.tool.id.value, TextRole::Label),
+      Text(local ? ::app::strings::ui_verify_local_result_help : ::app::strings::ui_verify_tool_outcome_help),
+  };
+  if (!details.empty()) contents.push_back(ScrollView(Text(std::move(details))).With(Frame{.max_height = 130.0F}, ScrollBar()));
+  contents.push_back(TextField(note.Get()).Label(::app::strings::ui_verification_evidence)
+      .OnChanged([note](const TextEditingValue& value) { note = value; }).Key("tool-verification-evidence"));
+  if (!error.Get().empty()) contents.push_back(Text(error.Get(), TextRole::Label));
+  const bool enabled = !busy.Get() && !note->composition && note->text.find_first_not_of(" \r\n\t") != std::string::npos;
+  std::vector<View> actions{Button(::app::strings::ui_cancel).OnClick([dialog] { dialog.Dismiss(); }).With(Enabled(!busy.Get())),
+      Button(local ? ::app::strings::ui_verify_local_result : ::app::strings::ui_verified_no_effect)
+          .OnClick([submit] { submit(kit::ToolOutcome::Failed); }).With(Enabled(enabled)).Key("tool-verified-no-effect")};
+  if (!local) actions.push_back(Button(::app::strings::ui_verified_completed).OnClick([submit] { submit(kit::ToolOutcome::Succeeded); })
+      .With(Enabled(enabled)).Key("tool-verified-completed"));
+  contents.push_back(Flow(std::move(actions)).With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
+  return Column(std::move(contents)).With(Frame{.width = 480.0F}, Padding(22.0F), Spacing(12.0F),
+      CrossAlign(CrossAxisAlignment::Stretch)).Key("tool-reconciliation-dialog");
+}
+
+[[huxerui::composable]]
+View VerifyToolOutcome(std::shared_ptr<kit::AgentRuntime> runtime, kit::SessionId session,
+    kit::ToolCallSnapshot call, std::string details) {
+  const auto dialogs = UseDialog();
+  return Button(::app::strings::ui_verify_tool_outcome).OnClick([dialogs, runtime, session, call, details] {
+    agentkit_preview::ShowPreviewDialog(dialogs, DialogFactory{[runtime, session, call, details](DialogContext dialog) {
+      return ToolReconciliationDialog(dialog, runtime, session, call, details);
+    }});
+  }).Key("verify-tool-outcome");
+}
+
+#ifdef _WIN32
+[[huxerui::composable]]
+View CheckSshToolReceipt(std::shared_ptr<kit::AgentRuntime> runtime, File evidence, kit::SessionId session,
+    kit::WorkspaceId workspace, kit::ToolCallId call) {
+  const auto tasks = UseTaskScope();
+  const auto busy = UseState(false);
+  const auto error = UseState(std::string{});
+  return Column{
+      Button(::app::strings::ui_ssh_check_receipt).OnClick([runtime, evidence, session, workspace, call, busy, error, tasks] {
+        if (busy.Get()) return;
+        busy = true;
+        error = "";
+        tasks.Launch([runtime, evidence, session, workspace, call, busy, error]() -> Task<void> {
+          auto received = co_await agentkit_preview::ReadSshToolReceipt(evidence, call, workspace);
+          if (!received.Succeeded()) error = received.Error().message;
+          else if (received.Value().outcome == kit::ToolOutcome::ResultUnknown)
+            error = received.Value().reason->message;
+          else {
+            const kit::CommandId command{"ganwork:reconcile-ssh/" + call.value};
+            auto reconciled = co_await runtime->ReconcileToolAsync(command, session, call, std::move(received).Value());
+            if (!reconciled.Succeeded()) error = reconciled.Error().message;
+          }
+          busy = false;
+        });
+      }).With(Enabled(!busy.Get())),
+      error.Get().empty() ? View(Spacer()) : View(Text(error.Get(), TextRole::Label)),
+  }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Start)).Key("verify-ssh-receipt");
+}
+#endif
+
 std::optional<View> RenderPreviewBlock(const PreviewService& service, const kit::Message& message,
     const kit::ContentBlock& block, std::shared_ptr<kit::Conversation> conversation) {
   const auto page_name = [](const kit::ResourceRef& output) {
@@ -433,6 +526,30 @@ std::optional<View> RenderPreviewBlock(const PreviewService& service, const kit:
     if (!current) return {};
     const auto call = std::ranges::find(current->tools, step->call, &kit::ToolCallSnapshot::id);
     if (call == current->tools.end()) return {};
+    if (!current->summary.active_run && agentkit_preview::CanVerifyLocalFileResult(*call)) {
+      std::string targets;
+      for (const auto& target : *call->issued_targets) {
+        if (!targets.empty()) targets += '\n';
+        targets += target.target.value;
+      }
+      return VerifyToolOutcome(service.runtime, current->summary.id, *call, std::move(targets));
+    }
+#ifdef _WIN32
+    if (call->state == kit::ToolCallState::ResultUnknown && !call->reconciliation && !current->summary.active_run &&
+        service.workspace_evidence && current->summary.workspace && agentkit_preview::IsSshWorkspaceMutation(call->tool.id))
+      return CheckSshToolReceipt(service.runtime, *service.workspace_evidence, current->summary.id, *current->summary.workspace, call->id);
+#endif
+    if (call->state == kit::ToolCallState::ResultUnknown && !call->reconciliation && !current->summary.active_run &&
+        (!call->issued_targets || call->issued_targets->empty()) && call->effects.empty() && call->artifacts.empty() &&
+        (call->tool.id == agentkit_preview::RunPowerShell ||
+         (call->tool.catalog && call->tool.catalog->value.starts_with("ganwork.mcp/")))) {
+      const auto interaction = std::ranges::find_if(current->interactions, [&](const auto& item) {
+        const auto* approval = std::get_if<kit::ToolApproval>(&item.body);
+        return approval && approval->call == call->id;
+      });
+      auto detail = interaction == current->interactions.end() ? call->progress : std::get<kit::ToolApproval>(interaction->body).preview.summary;
+      return VerifyToolOutcome(service.runtime, current->summary.id, *call, std::move(detail));
+    }
     if ((call->tool.id == agentkit_preview::RunCodeTests || call->tool.id == agentkit_preview::RunWorkspaceTests) &&
         call->output_message == message.ref) return agentkit_preview::CTestActivity(message);
     if (service.workspace_evidence && agentkit_preview::CanOpenLocalPages() && call->output_message == message.ref &&
@@ -1210,7 +1327,7 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
   auto runtime = kit::AgentRuntime::Create({
       .tasks = tasks,
       .principal = [] { return kit::AgentResult<kit::PrincipalId>::Success(preview_user); },
-      .access = [workspaces, local_files, review_user_comparisons
+      .access = [workspaces, local_files, review_user_comparisons, host
 #ifdef _WIN32
                  , web_search_available
 #endif
@@ -1232,8 +1349,24 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
 #endif
         if (request.tool && request.actor.principal != preview_user)
           co_return Result::Success({AccessDecision::Deny, "Tool access belongs to another user"});
+        if (tool == agentkit_preview::ReadMcpContext) {
+          const auto owner = host.lock();
+          if (!owner || !owner->mcp || !owner->mcp->HasEnabled()) co_return Result::Success({AccessDecision::Deny, {}});
+        }
         const auto workspace = request.workspace ? workspaces->Find(*request.workspace) : std::nullopt;
-        const bool workspace_available = workspace && workspace->NativeFolder();
+        const bool workspace_read = agentkit_preview::IsWorkspaceReadTool(tool);
+        bool remote = false;
+#ifdef _WIN32
+        remote = workspace && workspace->ssh.has_value();
+        if (request.capability == kit::Capability::DiscoverTool || request.capability == kit::Capability::ExecuteTool) {
+          if ((agentkit_preview::IsSshWorkspaceMutation(tool) && !remote) ||
+              (remote && ((agentkit_preview::IsWorkspaceTool(tool) && !workspace_read) || agentkit_preview::IsLocalFileTool(tool) ||
+                          tool == agentkit_preview::RunPowerShell))) {
+            co_return Result::Success({AccessDecision::Deny, "The tool belongs to another workspace environment"});
+          }
+        }
+#endif
+        const bool workspace_available = workspace && (workspace->NativeFolder() || (remote && workspace_read));
         if (agentkit_preview::IsWorkspaceTool(tool) && !workspace_available &&
             (request.capability == kit::Capability::DiscoverTool || request.capability == kit::Capability::ExecuteTool)) {
           co_return kit::AgentResult<kit::PolicyDecision>::Failure({
@@ -1243,6 +1376,10 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
           co_return Result::Success({AccessDecision::Allow, {}});
         const auto permissions = local_files->Current();
         const auto& call = *request.invocation;
+#ifdef _WIN32
+        if (agentkit_preview::IsSshWorkspaceMutation(tool))
+          co_return Result::Success(agentkit_preview::RouteToolReview(request, permissions->mode, true, false));
+#endif
         const bool requires_human = tool == agentkit_preview::ConfirmPreview ||
             (agentkit_preview::IsCodePatchTool(tool) && std::ranges::any_of(request.sources, [](const auto& source) {
               const auto* resource = std::get_if<kit::ResourceRef>(&source.source);
@@ -1251,9 +1388,7 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
         const bool needs_approval = agentkit_preview::IsLocalFileTool(tool) ? local_files->NeedsApproval(call, *permissions) :
             tool != agentkit_preview::CollaborationActivity &&
             tool != agentkit_preview::UpdateRunPlan &&
-            tool != agentkit_preview::GeneratePresentation && tool != agentkit_preview::ReadCodeFiles &&
-            tool != agentkit_preview::ReadWorkspaceFiles && tool != agentkit_preview::ListWorkspaceFiles &&
-            tool != agentkit_preview::SearchWorkspaceFiles &&
+            tool != agentkit_preview::GeneratePresentation && tool != agentkit_preview::ReadCodeFiles && !workspace_read &&
             tool != agentkit_preview::ReadDesign && tool != agentkit_preview::PublishDesign &&
             tool != agentkit_preview::ReadReport && tool != agentkit_preview::PrepareReleaseOutline &&
             tool != agentkit_preview::PublishReportChart;
@@ -1265,11 +1400,13 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
                         local = agentkit_preview::LocalFileResources(workspaces),
 #ifdef _WIN32
                         native = agentkit_preview::HostToolResources(workspaces, local_files),
+                        ssh = agentkit_preview::SshWorkspaceResources(workspaces),
 #endif
                         design = agentkit_preview::DesignChangeResources(runtime_ref),
                         charts = agentkit_preview::ReportChartResources(files.exports)](
                             kit::ToolInvocation invocation) -> kit::Async<std::vector<kit::ResourceAccess>> {
 #ifdef _WIN32
+        if (agentkit_preview::IsSshWorkspaceMutation(invocation.tool.id)) co_return co_await ssh(std::move(invocation));
         if (agentkit_preview::HostToolLabel(invocation.tool.id)) co_return co_await native(std::move(invocation));
 #endif
         if (agentkit_preview::IsLocalFileTool(invocation.tool.id)) co_return co_await local(std::move(invocation));
@@ -1397,8 +1534,12 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
       .instructions = instructions(std::string(selection_instructions)), .model = selected, .requires_model = {.text_stream = true},
       .budget = {.tokens = 6000, .model_turns = 2, .context_bytes = 128 << 10, .deadline = std::chrono::seconds(90)}}}));
   Require(agentkit_preview::RegisterCodeTools(registered, evidence, workspaces));
+#ifndef __EMSCRIPTEN__
+  if (service && service->mcp) Require(service->mcp->RegisterContextTool(*registered));
+#endif
 #ifdef _WIN32
   Require(agentkit_preview::RegisterHostTools(registered, local_files, std::move(web_search)));
+  Require(agentkit_preview::RegisterSshWorkspaceTools(*registered, workspaces, evidence, local_files));
 #endif
 #ifndef __EMSCRIPTEN__
   Require(agentkit_preview::RegisterLocalFileTools(registered, std::move(local_files), local_pages));
@@ -1598,6 +1739,7 @@ std::shared_ptr<PreviewService> InstallPreview(ApplicationContext& context, std:
   context.Provide(selection);
   const auto tasks = UseApplicationTaskScope();
   auto file = database ? *database : DefaultGanWorkDatabase();
+  context.Provide(agentkit_preview::MakeReplyActions(tasks, file.Parent()->Child("reply-votes.json")));
   service->local_files = std::make_shared<agentkit_preview::LocalFileAccess>(
       database ? *file.Parent() : UseApplication().Directories().temporary_directory);
   std::optional<File> temporary;
@@ -2248,6 +2390,8 @@ View PreviewConversation(kit::AgentId agent, std::shared_ptr<kit::Conversation> 
       const kit::ArtifactPreview& preview, std::shared_ptr<kit::Conversation> owner,
       State<kit::AgentChatDraftSources> sources) -> std::optional<View> {
     if (auto review = agentkit_preview::RenderWorkspaceChangeReview(preview, owner, runtime, workspace, evidence)) return review;
+    if (workspace && workspace->ssh)
+      if (auto diff = agentkit_preview::RenderWorkspacePatchReview(preview, owner, sources)) return diff;
     return fallback ? fallback(preview, std::move(owner), sources) : std::nullopt;
   };
   auto chat = [&]() -> View {
@@ -2283,6 +2427,59 @@ std::optional<View> PreviewComposerAddAction(const std::shared_ptr<PreviewServic
         next = std::move(selected);
         if (changed) changed();
       }, std::move(actions));
+}
+
+[[huxerui::composable]]
+View ProjectContextDialog(DialogContext dialog, std::shared_ptr<kit::AgentRuntime> runtime, kit::ProjectId project,
+    State<kit::AgentChatDraftSources> sources) {
+  const auto tasks = UseTaskScope();
+  const auto entries = UseState(std::optional<std::vector<kit::AgentChatCitation>>{});
+  const auto error = UseState(std::string{});
+  Lifecycle([runtime, project, tasks, entries, error] {
+    auto loading = tasks.Launch([runtime, project, entries, error]() -> Task<void> {
+      auto projects = runtime->Projects();
+      auto snapshot = co_await projects.ReadAsync(project);
+      if (!snapshot.Succeeded()) { error = snapshot.Error().message; co_return; }
+      std::vector<kit::AgentChatCitation> available;
+      for (const auto& ref : snapshot.Value().shared_context) {
+        auto item = co_await projects.ReadContextAsync(ref);
+        if (!item.Succeeded() || item.Value().state != kit::SharedContextState::Published) continue;
+        available.push_back({kit::SourceSlice{ref}, item.Value().data.title + " · v" + std::to_string(ref.version)});
+      }
+      entries = std::move(available);
+    });
+    return [loading] { loading.Cancel(); };
+  }, runtime, project);
+  std::vector<View> rows{Text(::app::strings::ui_project_context, TextRole::Title)};
+  if (!error.Get().empty()) rows.push_back(Text(error.Get(), TextRole::Label));
+  else if (!entries.Get()) rows.push_back(Text(::app::strings::ui_loading_project_context, TextRole::Label));
+  else if (entries->value().empty()) rows.push_back(Text(::app::strings::ui_no_project_context, TextRole::Label));
+  else {
+    std::vector<View> choices;
+    for (const auto& entry : entries->value()) {
+      const auto& ref = std::get<kit::SharedContextRef>(entry.source.source);
+      choices.push_back(Button(entry.text).OnClick([sources, entry, dialog] {
+        auto draft = sources.Get();
+        draft.context = entry;
+        sources = std::move(draft);
+        dialog.Dismiss();
+      }).Key("project-context/" + ref.item.value + "/" + std::to_string(ref.version)));
+    }
+    rows.push_back(ScrollView(Column(std::move(choices)).With(CrossAlign(CrossAxisAlignment::Stretch), Spacing(5.0F)))
+        .With(Frame{.max_height = 280.0F}, ScrollBar()));
+  }
+  rows.push_back(Row{Spacer(), Button(::app::strings::ui_cancel).OnClick([dialog] { dialog.Dismiss(); })});
+  return Column(std::move(rows)).With(Frame{.width = 410.0F}, Padding(22.0F), Spacing(12.0F),
+      CrossAlign(CrossAxisAlignment::Stretch)).Key("project-context-picker");
+}
+
+MenuEntry ProjectContextAction(DialogHandle dialogs, std::shared_ptr<kit::AgentRuntime> runtime, kit::ProjectId project,
+    State<kit::AgentChatDraftSources> sources) {
+  return MenuItem(::app::strings::ui_project_context, [dialogs, runtime, project, sources] {
+    agentkit_preview::ShowPreviewDialog(dialogs, DialogFactory{[runtime, project, sources](DialogContext dialog) {
+      return ProjectContextDialog(dialog, runtime, project, sources);
+    }});
+  });
 }
 
 } // namespace
@@ -2373,6 +2570,102 @@ bool CanPickPreviewFolder(const std::shared_ptr<FilePicker>& picker) {
   return picker && picker->CanOpenDirectories(true);
 #endif
 }
+
+#ifdef _WIN32
+[[huxerui::composable]]
+View OpenSshWorkspaceDialog(DialogContext dialog, std::shared_ptr<agentkit_preview::CodeWorkspaces> workspaces,
+    std::vector<std::string> aliases, std::function<void(std::optional<kit::WorkspaceId>)> opened) {
+  const auto host = UseState(TextEditingValue::FromText(aliases.size() == 1 ? aliases.front() : std::string{}));
+  const auto path = UseState(TextEditingValue::FromText("~"));
+  const auto directory = UseState(std::optional<agentkit_preview::SshDirectory>{});
+  const auto busy = UseState(false);
+  const auto error = UseState(std::string{});
+  const auto tasks = UseTaskScope();
+  const auto colors = UseTheme().colors;
+  const auto buttons = UseEnvironment<ButtonStyle>();
+  auto fields = UseEnvironment<TextFieldStyle>();
+  fields.show_label = false;
+  const auto connect = [dialog, workspaces, opened, host, path, directory, busy, error, tasks](std::string location, bool save) {
+    if (busy.Get() || host->text.empty() || location.empty()) return;
+    busy = true;
+    error = "";
+    auto alias = host->text;
+    tasks.Launch([dialog, workspaces, opened, path, directory, busy, error, alias = std::move(alias),
+                     location = std::move(location), save]() -> Task<void> {
+      auto resolved = co_await agentkit_preview::BrowseSshDirectory(std::move(alias), std::move(location));
+      if (!resolved.Succeeded()) {
+        error = resolved.Error().message;
+      } else if (save) {
+        auto added = co_await workspaces->AddSshAsync(std::move(resolved).Value().workspace);
+        if (added.Succeeded()) {
+          opened(std::move(added).Value());
+          dialog.Dismiss();
+        } else {
+          error = added.Error().message;
+        }
+      } else {
+        path = TextEditingValue::FromText(resolved.Value().workspace.root);
+        directory = std::move(resolved).Value();
+      }
+      busy = false;
+    });
+  };
+  const auto ready = !busy.Get() && !host->composition && !path->composition && !host->text.empty() && !path->text.empty();
+  const auto host_label = ::app::strings::ui_ssh_host_alias;
+  const auto path_label = ::app::strings::ui_ssh_workspace_path;
+  std::vector<View> content{Text(::app::strings::ui_ssh_workspace_help, TextRole::Label)};
+  if (!aliases.empty()) {
+    content.push_back(DraftChoice(NavigationSymbol::Folder, ::app::strings::ui_ssh_hosts, host->text, {}, "ssh-known-hosts",
+        [host, directory, aliases] {
+          std::vector<MenuEntry> entries;
+          for (const auto& alias : aliases) entries.emplace_back(MenuItem(alias, [host, directory, alias] {
+            host = TextEditingValue::FromText(alias);
+            directory = std::nullopt;
+          }));
+          return entries;
+        }, !busy.Get()));
+  }
+  content.push_back(ProvideEnvironment(fields, agentkit_preview::PreviewLabeledField(host_label,
+      TextField(host).Label(host_label).Variant(TextFieldVariant::Outlined).OnChanged([host, directory](const TextEditingValue& value) {
+        host = value;
+        directory = std::nullopt;
+      }).With(Enabled(!busy.Get())).Key("ssh-host"), colors)));
+  content.push_back(ProvideEnvironment(fields, agentkit_preview::PreviewLabeledField(path_label,
+      TextField(path).Label(path_label).Variant(TextFieldVariant::Outlined).OnChanged([path, directory](const TextEditingValue& value) {
+        path = value;
+        directory = std::nullopt;
+      }).With(Enabled(!busy.Get())).Key("ssh-directory"), colors)));
+  if (const auto listed = directory.Get(); listed) {
+    const auto& root = listed->workspace.root;
+    const auto slash = root.find_last_of('/');
+    const auto parent = slash == std::string::npos ? std::string{} : root.substr(0, slash ? slash : 1);
+    std::vector<View> children;
+    if (root != "/" && !parent.empty()) children.push_back(NavigationAction(::app::strings::ui_ssh_parent, NavigationSymbol::Folder,
+        [connect, parent] { connect(parent, false); }, !busy.Get()).Key("ssh-parent"));
+    for (const auto& child : listed->children) {
+      const auto target = root + (root.ends_with('/') ? "" : "/") + child;
+      children.push_back(NavigationAction(child, NavigationSymbol::Folder, [connect, target] { connect(target, false); },
+          !busy.Get()).Key("ssh-child/" + child));
+    }
+    if (!children.empty()) content.push_back(ScrollView(Column(std::move(children)).With(CrossAlign(CrossAxisAlignment::Stretch)))
+        .With(Frame{.max_height = 168.0F}, ScrollBar()).Key("ssh-children"));
+  }
+  if (!error.Get().empty()) content.push_back(Text(error.Get(), TextRole::Label));
+  return agentkit_preview::PreviewFormDialog(::app::strings::ui_open_ssh_workspace,
+      Column(std::move(content)).With(Padding(20.0F), Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+      Row{
+          ProvideEnvironment(agentkit_preview::PreviewSecondaryButton(buttons, colors),
+              Button(::app::strings::ui_ssh_browse).OnClick([connect, path] { connect(path->text, false); })
+                  .With(Enabled(ready)).Key("ssh-browse")),
+          Spacer(),
+          ProvideEnvironment(agentkit_preview::PreviewSecondaryButton(buttons, colors),
+              Button(::app::strings::ui_cancel).OnClick([dialog] { dialog.Dismiss(); }).With(Enabled(!busy.Get()))),
+          ProvideEnvironment(agentkit_preview::PreviewPrimaryButton(buttons, colors),
+              Button(::app::strings::ui_ssh_open).OnClick([connect, path] { connect(path->text, true); })
+                  .With(Enabled(ready)).Key("ssh-open")),
+      }.With(Spacing(8.0F)), colors, 480.0F);
+}
+#endif
 
 std::function<void()> PickPreviewFolder(const std::shared_ptr<PreviewService>& service,
     const std::shared_ptr<FilePicker>& picker, TaskScope tasks, State<bool> choosing_folder, State<std::string> error,
@@ -2681,10 +2974,13 @@ View PreviewShell() {
     tasks.Launch([service, entry, input = entry.text->text, group = entry.group.Get(), role = entry.assistant.Get(),
                   agent = new_agent, start = std::move(start), draft_start, open_session, selecting, route = selecting.Get(),
                   workspace = workspace_id, skills = entry.skills.Get(), report = entry.report.Get(),
-                  staged = entry.sources->attachments]() -> Task<void> {
+                  staged = entry.sources->attachments, context = entry.sources->context]() -> Task<void> {
       kit::SendInput first{.text = input, .skills = skills};
       const auto project = ProjectFor(workspace);
       if (report && agent == agentkit_preview::PptAgent && report->ref.project == project) first.context.push_back({report->ref});
+      if (const auto* ref = context ? std::get_if<kit::SharedContextRef>(&context->source.source) : nullptr;
+          ref && ref->project == project && std::ranges::find(first.context, context->source) == first.context.end())
+        first.context.push_back(context->source);
       for (const auto& attachment : staged) first.staged_attachments.push_back(attachment->id);
       kit::CreateSessionRequest request{
           .options = {.agent = agent, .project = project, .workspace = workspace,
@@ -2697,11 +2993,12 @@ View PreviewShell() {
       if (entry.skills.Get() == skills) entry.skills = std::vector<kit::SkillRef>{};
       if (entry.report.Get() == report) entry.report = std::nullopt;
       auto remaining = entry.sources.Get();
+      if (remaining.context == context) remaining.context.reset();
       std::erase_if(remaining.attachments, [&](const auto& item) {
         return std::ranges::find(staged, item) != staged.end();
       });
       const bool draft_consumed = entry.text->text.empty() && !entry.text->composition &&
-          remaining.attachments.empty() && entry.skills->empty() && !entry.report.Get();
+          remaining.attachments.empty() && !remaining.context && entry.skills->empty() && !entry.report.Get();
       entry.sources = std::move(remaining);
       if (draft_consumed && entry.assistant.Get() == role && entry.start.Get() == draft_start && entry.group.Get() == group) {
         entry.assistant = std::nullopt;
@@ -2999,6 +3296,17 @@ View PreviewShell() {
         .With(Padding(EdgeInsets{.left = 8.0F}));
   };
   const auto active_snapshot = selected->conversation ? selected->conversation->Snapshot() : nullptr;
+  const auto watch_session = selected->conversation;
+  const auto watch_workspace = active_snapshot ? active_snapshot->summary.workspace : std::optional<kit::WorkspaceId>{};
+  Lifecycle([service, tasks, watch_session, watch_workspace] {
+    std::optional<TaskHandle> watch;
+    if (watch_session && watch_workspace) {
+      auto folder = service->workspaces->Find(*watch_workspace);
+      if (folder && !folder->root.empty())
+        watch = tasks.Launch(agentkit_preview::WatchWorkspaceSources(service->runtime, watch_session, std::move(*folder)));
+    }
+    return [watch] { if (watch) watch->Cancel(); };
+  }, watch_session, watch_workspace);
   const auto heading_snapshot = selected->conversation && !showing_pending.Get() && comparison->showing && comparison->origin.conversation
       ? comparison->origin.conversation->Snapshot() : active_snapshot;
   const auto current_folder = heading_snapshot ? heading_snapshot->summary.workspace : workspace_id;
@@ -3099,6 +3407,15 @@ View PreviewShell() {
   sidebar_items.push_back(Column{
       NavigationAction(::app::strings::ui_open_folder, NavigationSymbol::Folder, pick_workspace, can_open_folder && !choosing_folder.Get())
           .Key("open-folder"),
+#ifdef _WIN32
+      NavigationAction(::app::strings::ui_open_ssh_workspace, NavigationSymbol::Folder,
+          [dialogs, service, use_workspace] {
+            agentkit_preview::ShowPreviewDialog(dialogs, DialogFactory{
+                [service, use_workspace, aliases = agentkit_preview::SshHostAliases()](DialogContext context) {
+                  return OpenSshWorkspaceDialog(context, service->workspaces, aliases, use_workspace);
+                }}, {.dismiss_on_outside_press = false, .dismiss_on_cancel = false});
+          }, ready.Get()).Key("open-ssh-workspace"),
+#endif
       NavigationAction(::app::strings::ui_new_group, NavigationSymbol::Plus, new_group, ready.Get()).Key("new-group"),
       NavigationAction(::app::strings::ui_pending, NavigationSymbol::Inbox, open_pending, ready.Get(), showing_pending.Get(), pending_count.Get())
           .Key("pending-navigation"),
@@ -3151,7 +3468,7 @@ View PreviewShell() {
           .draft_sources = composer.sources,
           .draft = composer.text,
           .run_controls = kit::AgentChatRunControls{composer.next,
-              [service, goal_session, next = composer.next, skills = composer.skills,
+              [service, dialogs, goal_session, next = composer.next, skills = composer.skills,
                error = composer.preference_error, sources = composer.sources](
                   const kit::SessionSummary& summary, std::optional<kit::RunStartBinding> current) {
                 std::vector<View> actions;
@@ -3162,8 +3479,10 @@ View PreviewShell() {
                   caps.file_input |= active.file_input;
                 }
                 auto save_preference = [service, id = summary.id] { SaveComposerPreference(service, id); };
-                if (auto add = PreviewComposerAddAction(service, summary.agent.id, next, sources, caps, save_preference,
-                    {MenuItem(::app::images::goal, ::app::strings::ui_goal, [goal_session, id = summary.id] { goal_session = id; })}))
+                std::vector<MenuEntry> add_items{
+                    MenuItem(::app::images::goal, ::app::strings::ui_goal, [goal_session, id = summary.id] { goal_session = id; })};
+                if (summary.project) add_items.push_back(ProjectContextAction(dialogs, service->runtime, *summary.project, sources));
+                if (auto add = PreviewComposerAddAction(service, summary.agent.id, next, sources, caps, save_preference, std::move(add_items)))
                   actions.push_back(std::move(*add));
                 if (summary.agent.id == agentkit_preview::GeneralAgent || (service->imported_skills && service->imported_skills->HasEnabled()))
                   actions.push_back(agentkit_preview::SkillPicker(service->runtime, {summary.id}, skills));
@@ -3178,8 +3497,11 @@ View PreviewShell() {
           .draft_skills = composer.skills,
           .review_request = selection.review, .interaction_request = selection.interaction,
           .agent_label = [resources](const kit::AgentRef& ref) { return resources->GetString(PreviewAgentLabel(ref)); }};
-      options.render_block = [service, select_session](const kit::Message& message, const kit::ContentBlock& block,
+      options.render_block = [service, select_session, owner = selection.id](const kit::Message& message, const kit::ContentBlock& block,
           std::shared_ptr<kit::Conversation> conversation) -> std::optional<View> {
+        if (const auto* custom = std::get_if<kit::CustomBlock>(&block.body);
+            custom && custom->type == agentkit_preview::CollaborationDispatchContent)
+          return agentkit_preview::CollaborationDispatchCard(*custom, service->runtime, owner);
         if (const auto* custom = std::get_if<kit::CustomBlock>(&block.body);
             custom && custom->type == agentkit_preview::RunPlanContent && message.run) {
           return agentkit_preview::RunPlanCard(*message.run, custom->data, std::move(conversation), service->runtime,
@@ -3198,6 +3520,9 @@ View PreviewShell() {
         if (tool.id == SearchWorkspaceFiles) return resources->GetString(::app::strings::ui_activity_search_files);
         if (const auto label = LocalFileToolLabel(tool.id)) return resources->GetString(*label);
         if (const auto label = agentkit_preview::HostToolLabel(tool.id)) return resources->GetString(*label);
+#ifdef _WIN32
+        if (const auto label = agentkit_preview::SshWorkspaceToolLabel(tool.id)) return resources->GetString(*label);
+#endif
         if (IsCodePatchTool(tool.id)) return resources->GetString(::app::strings::ui_activity_apply_changes);
         if (tool.id == RunCodeTests || tool.id == RunWorkspaceTests) return resources->GetString(::app::strings::ui_activity_workspace_tests);
         return {};
@@ -3337,7 +3662,8 @@ View PreviewShell() {
     const std::array assistants{::app::strings::ui_general, ::app::strings::ui_ppt, ::app::strings::ui_code, ::app::strings::ui_design};
     const auto chosen_group = draft_group.Get();
     const auto group = chosen_group ? std::ranges::find(nav.groups, *chosen_group, &ConversationGroup::id) : nav.groups.end();
-    const auto workspace_path = native_workspace ? native_workspace->Path() : std::string{};
+    const auto workspace_path = native_workspace ? native_workspace->Path() : workspace && workspace->ssh
+        ? agentkit_preview::WorkspaceDisplayName(*workspace) : std::string{};
     const auto choose_assistant = [assistants, assistant, new_agent, new_start, new_skills, focus_draft] {
       std::vector<MenuEntry> choices;
       for (std::size_t index = 0; index < assistants.size(); ++index) {
@@ -3385,6 +3711,17 @@ View PreviewShell() {
     if (ready.Get()) {
       std::optional<View> draft_action;
       std::vector<MenuEntry> add_items;
+      add_items.push_back(ProjectContextAction(dialogs, service->runtime, ProjectFor(workspace_id), new_sources));
+      const auto item = new_sources->context;
+      if (const auto* ref = item ? std::get_if<kit::SharedContextRef>(&item->source.source) : nullptr;
+          ref && ref->project == ProjectFor(workspace_id)) {
+        compose.push_back(Row{Text(item->text, TextRole::Label).LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow()),
+            Button(::app::strings::ui_remove_project_reference).OnClick([new_sources] {
+              auto next = new_sources.Get();
+              next.context.reset();
+              new_sources = std::move(next);
+            })}.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)).Key("draft-project-context"));
+      }
       if (new_agent == agentkit_preview::GeneralAgent || (service->imported_skills && service->imported_skills->HasEnabled())) {
         kit::SkillCatalogQuery query{new_agent, ProjectFor(workspace_id), workspace_id};
         draft_action = agentkit_preview::SkillPicker(service->runtime, std::move(query), new_skills);

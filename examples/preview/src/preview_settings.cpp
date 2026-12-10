@@ -78,6 +78,7 @@ std::vector<McpServer> ReadMcpServers(const Json& records) {
     McpServer server{record.at("id").get<std::string>(), record.at("name").get<std::string>(),
         record.value("url", std::string{}), record.value("token_reference", std::string{}),
         record.value("enabled", true), record.value("legacy", false)};
+    server.oauth_client_id = record.value("oauth_client_id", std::string{});
     if (const auto program = record.find("program"); program != record.end()) {
       server.program = McpProgram{program->at("executable").get<std::string>(),
           program->value("arguments", std::vector<std::string>{}), program->value("directory", std::string{})};
@@ -154,6 +155,7 @@ View McpServerDialog(DialogContext dialog, McpServer initial, State<PreviewSetti
   const auto name = UseState(TextEditingValue::FromText(initial.name));
   const auto endpoint = UseState(TextEditingValue::FromText(initial.url));
   const auto token = UseState(TextEditingValue::FromText(initial.token_reference));
+  const auto oauth = UseState(TextEditingValue::FromText(initial.oauth_client_id));
   const auto legacy = UseState(initial.legacy);
   const auto local = UseState(initial.program.has_value());
   const auto executable = UseState(TextEditingValue::FromText(initial.program ? initial.program->executable : ""));
@@ -168,7 +170,7 @@ View McpServerDialog(DialogContext dialog, McpServer initial, State<PreviewSetti
   const auto style = UseEnvironment<ButtonStyle>();
   auto fields = UseEnvironment<TextFieldStyle>();
   fields.show_label = false;
-  const auto save = [initial, name, endpoint, token, legacy, local, executable, directory, arguments, draft, dialog, error] {
+  const auto save = [initial, name, endpoint, token, oauth, legacy, local, executable, directory, arguments, draft, dialog, error] {
     auto server = initial;
     server.name = TrimModelField(name->text);
     server.legacy = legacy.Get();
@@ -176,6 +178,7 @@ View McpServerDialog(DialogContext dialog, McpServer initial, State<PreviewSetti
     if (local.Get()) {
       server.url.clear();
       server.token_reference.clear();
+      server.oauth_client_id.clear();
       McpProgram program{.executable = TrimModelField(executable->text), .directory = TrimModelField(directory->text)};
       std::string_view lines = arguments->text;
       while (!lines.empty()) {
@@ -190,6 +193,7 @@ View McpServerDialog(DialogContext dialog, McpServer initial, State<PreviewSetti
     } else {
       server.url = TrimModelField(endpoint->text);
       server.token_reference = TrimModelField(token->text);
+      server.oauth_client_id = TrimModelField(oauth->text);
     }
     try { ValidateMcpServer(server); }
     catch (const std::exception& invalid) { error = invalid.what(); return; }
@@ -224,6 +228,9 @@ View McpServerDialog(DialogContext dialog, McpServer initial, State<PreviewSetti
   } else {
     inputs.push_back(field(::app::strings::ui_mcp_endpoint, endpoint, "mcp-server-url"));
     inputs.push_back(field(::app::strings::ui_mcp_token, token, "mcp-server-token"));
+#ifdef _WIN32
+    inputs.push_back(field(::app::strings::ui_mcp_oauth_client, oauth, "mcp-server-oauth-client"));
+#endif
   }
   inputs.push_back(Checkbox(::app::strings::ui_mcp_legacy, legacy.Get()).OnChanged([legacy](bool value) { legacy = value; })
       .Key("mcp-server-legacy"));
@@ -356,6 +363,7 @@ kit::Async<void> SavePreviewSettings(File file, PreviewSettings settings) {
     } else {
       record["url"] = server.url;
       record["token_reference"] = server.token_reference;
+      if (!server.oauth_client_id.empty()) record["oauth_client_id"] = server.oauth_client_id;
     }
     mcp_servers.push_back(std::move(record));
   }
@@ -739,7 +747,7 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
         else value.mcp_servers.erase(found);
         draft = std::move(value);
       };
-      auto buttons = Flow{
+      std::vector<View> mcp_actions{
           Checkbox(::app::strings::ui_extension_enabled, server.enabled).OnChanged([change](bool enabled) { change(enabled); }),
           Button(::app::strings::ui_mcp_edit).OnClick([open, server] { open(server); }),
           Button(::app::strings::ui_mcp_refresh).OnClick([mcp, id = server.id, tasks, busy, error, extensions_changed] {
@@ -753,8 +761,24 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
               busy = false;
             });
           }).With(Enabled(status.has_value() && server.enabled)),
-          Button(::app::strings::ui_mcp_remove).OnClick([change] { change({}); }),
-      }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center), Enabled(!busy.Get()));
+      };
+#ifdef _WIN32
+      if (!server.oauth_client_id.empty()) {
+        mcp_actions.push_back(Button(::app::strings::ui_mcp_sign_in).OnClick([mcp, id = server.id, tasks, busy, error, extensions_changed] {
+          if (!mcp || busy.Get()) return;
+          busy = true;
+          error = "";
+          tasks.Launch([mcp, id, busy, error, extensions_changed]() -> Task<void> {
+            auto result = co_await mcp->Authorize(id);
+            if (!result.Succeeded()) error = result.Error().message;
+            extensions_changed = extensions_changed.Get() + 1;
+            busy = false;
+          });
+        }).With(Enabled(status.has_value() && server.enabled)));
+      }
+#endif
+      mcp_actions.push_back(Button(::app::strings::ui_mcp_remove).OnClick([change] { change({}); }));
+      auto buttons = Flow(std::move(mcp_actions)).With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center), Enabled(!busy.Get()));
       rows.push_back(Column{
           Text(server.name).Style({Font::System(14.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
           Text(server.program ? server.program->executable : server.url, TextRole::Label).LineLimit(1).Overflow(TextOverflow::Ellipsis),

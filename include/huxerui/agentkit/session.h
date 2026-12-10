@@ -1692,7 +1692,7 @@ public:
   Async<Receipt<RunAccepted>> RetryAsync(CommandId command, RunId source);
 
   /// @brief Reuses eligible prior input with the history prefix before that input's original message.
-  /// Verify any known changes before regenerating. Unknown issued effects still require reconciliation.
+  /// Only read-only attempts can be regenerated. The new Run can use read tools.
   /// @param command Stable ID for the new attempt.
   /// @param source Eligible root Run whose input and prior history are reused.
   /// @return The accepted regeneration attempt's receipt.

@@ -234,6 +234,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
             examples/preview/src/imported_skills.cpp
             examples/preview/src/mcp_connections.cpp
             examples/preview/src/mcp_stdio.cpp
+            examples/preview/src/mcp_oauth.cpp
             examples/preview/src/code_workspace.cpp
             examples/preview/src/code_tools.cpp
             examples/preview/src/code_tests.cpp
@@ -249,9 +250,12 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
             examples/preview/src/link_navigation.cpp
             examples/preview/src/local_files.cpp
             examples/preview/src/host_tools.cpp
+            examples/preview/src/ssh_workspace.cpp
+            examples/preview/src/ssh_workspace_protocol.cpp
             examples/preview/src/markdown_images.cpp
             examples/preview/src/release_skill.cpp
             examples/preview/src/report_chart.cpp
+            examples/preview/src/reply_actions.cpp
             examples/preview/src/run_plan.cpp
             examples/preview/src/model_catalog.cpp
             examples/preview/src/run_settings.cpp
@@ -290,9 +294,9 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
         target_compile_definitions(huxerui_agentkit_preview_tests PRIVATE
                 AGENTKIT_PREVIEW_BROWSER="${HUXERUI_AGENTKIT_TEST_BROWSER}")
     endif ()
-    target_link_libraries(huxerui_agentkit_preview_tests PRIVATE HuxerUI::testing nlohmann_json::nlohmann_json)
+    target_link_libraries(huxerui_agentkit_preview_tests PRIVATE HuxerUI::testing HuxerUI::Markdown nlohmann_json::nlohmann_json)
     if (WIN32)
-        target_link_libraries(huxerui_agentkit_preview_tests PRIVATE crypt32 winhttp)
+        target_link_libraries(huxerui_agentkit_preview_tests PRIVATE crypt32 winhttp bcrypt ws2_32 shell32 ole32 sapi)
     endif ()
     include(examples/preview/cmake/LinkNavigation.cmake)
     agentkit_preview_link_navigation(huxerui_agentkit_preview_tests)
@@ -306,6 +310,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
     add_test(NAME huxerui_agentkit_preview_tests COMMAND huxerui_agentkit_preview_tests)
     add_test(NAME huxerui_agentkit_localization_tests COMMAND huxerui_agentkit_preview_tests --localization)
     add_test(NAME huxerui_agentkit_code_turn_activity_tests COMMAND huxerui_agentkit_preview_tests --code-turn-activity)
+    add_test(NAME huxerui_agentkit_collaboration_withdrawal_tests COMMAND huxerui_agentkit_preview_tests --collaboration-withdrawal)
     add_test(NAME huxerui_agentkit_workspace_tools_tests COMMAND huxerui_agentkit_preview_tests --workspace-tools)
     add_test(NAME huxerui_agentkit_code_task_plan_tests COMMAND huxerui_agentkit_preview_tests --code-task-plan)
     add_test(NAME huxerui_agentkit_general_task_plan_tests COMMAND huxerui_agentkit_preview_tests --general-task-plan)
@@ -335,8 +340,13 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/preview_extensions_server.py" $<TARGET_FILE:huxerui_agentkit_preview_tests>)
             add_test(NAME huxerui_agentkit_ganwork_mcp_stdio_tests COMMAND "${Python3_EXECUTABLE}" -B
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/preview_extensions_server.py" $<TARGET_FILE:huxerui_agentkit_preview_tests> --stdio)
+            add_test(NAME huxerui_agentkit_ganwork_mcp_oauth_tests COMMAND "${Python3_EXECUTABLE}" -B
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/preview_extensions_server.py" $<TARGET_FILE:huxerui_agentkit_preview_tests> --oauth)
             add_test(NAME huxerui_agentkit_host_tools_tests COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/host_tools_server.py" $<TARGET_FILE:huxerui_agentkit_preview_tests>)
+            add_test(NAME huxerui_agentkit_ssh_workspace_tests COMMAND "${Python3_EXECUTABLE}" -B
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/ssh_workspace_server.py" $<TARGET_FILE:huxerui_agentkit_preview_tests>)
+            set_tests_properties(huxerui_agentkit_ssh_workspace_tests PROPERTIES SKIP_RETURN_CODE 77)
             add_test(NAME huxerui_agentkit_tool_auto_review_tests COMMAND "${Python3_EXECUTABLE}" -B
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/tool_auto_review_server.py" $<TARGET_FILE:huxerui_agentkit_preview_tests>)
         endif ()

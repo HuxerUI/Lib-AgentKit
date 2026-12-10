@@ -6,6 +6,7 @@
 #include "code_tests.h"
 #include "general_workflow.h"
 #include "host_tools.h"
+#include "ssh_workspace.h"
 #include "local_files.h"
 #include "presentation_tools.h"
 #include "preview_json.h"
@@ -178,6 +179,9 @@ kit::Async<kit::ToolReviewResult> ReviewWithModel(const kit::ModelRegistration& 
 }
 
 bool ReviewableTool(const kit::ToolInvocation& call) {
+#ifdef _WIN32
+  if (IsSshWorkspaceMutation(call.tool.id)) return true;
+#endif
   return call.tool.id == ExportReportChart || call.tool.id == ExportPresentation || call.tool.id == RunPowerShell ||
       call.tool.id == RunCodeTests || call.tool.id == RunWorkspaceTests || call.tool.id.value == "agentkit/revert" ||
       (call.effect == kit::ToolEffect::WriteResource && (IsLocalFileTool(call.tool.id) || IsCodePatchTool(call.tool.id))) ||

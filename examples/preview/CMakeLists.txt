@@ -56,9 +56,9 @@ huxerui_use_library(ganwork
         PATH "${CMAKE_CURRENT_SOURCE_DIR}/../.."
 )
 if (NOT HUXERUI_LIBRARY_GRAPH_ONLY)
-    target_link_libraries(ganwork PRIVATE nlohmann_json::nlohmann_json)
+    target_link_libraries(ganwork PRIVATE HuxerUI::Markdown nlohmann_json::nlohmann_json)
     if (WIN32)
-        target_link_libraries(ganwork PRIVATE crypt32 winhttp)
+        target_link_libraries(ganwork PRIVATE crypt32 winhttp bcrypt ws2_32 shell32 ole32 sapi)
     endif ()
     include(cmake/LinkNavigation.cmake)
     agentkit_preview_link_navigation(ganwork)

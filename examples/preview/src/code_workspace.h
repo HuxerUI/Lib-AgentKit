@@ -25,6 +25,14 @@ struct CodeEditorDrafts {
   std::set<huxerui::agentkit::ResourceId> failed_saves;
 };
 
+struct SshWorkspace {
+  std::string host;
+  std::string root;
+  std::string identity;
+
+  bool operator==(const SshWorkspace&) const = default;
+};
+
 struct CodeWorkspace {
   huxerui::agentkit::WorkspaceId id;
   std::filesystem::path root;
@@ -33,6 +41,7 @@ struct CodeWorkspace {
   bool prepared_fork = false;
   std::string browser_name;
   std::shared_ptr<CodeEditorDrafts> editor;
+  std::optional<SshWorkspace> ssh;
 
   std::optional<huxerui::File> NativeFolder() const {
     return root.empty() ? std::nullopt : std::optional{huxerui::File(root.u8string())};
@@ -52,6 +61,9 @@ public:
   huxerui::agentkit::Async<void> LoadAsync();
   huxerui::agentkit::Async<huxerui::agentkit::WorkspaceId> AddAsync(
       huxerui::File folder, std::optional<huxerui::FileReference> grant);
+#ifdef _WIN32
+  huxerui::agentkit::Async<huxerui::agentkit::WorkspaceId> AddSshAsync(SshWorkspace remote);
+#endif
   huxerui::agentkit::Async<void> RegisterForkAsync(
       huxerui::agentkit::WorkspaceId id, huxerui::File folder, std::optional<huxerui::agentkit::ProjectId> project);
   huxerui::agentkit::Async<void> CheckForkRegistrationAsync(huxerui::agentkit::WorkspaceId id,

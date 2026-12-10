@@ -8,6 +8,8 @@
 
 namespace agentkit_preview {
 
+inline const huxerui::agentkit::ToolId ReadMcpContext{"read_mcp_context"};
+
 #ifdef _WIN32
 class McpStdio;
 #endif
@@ -27,6 +29,7 @@ struct McpServer {
   bool enabled = true;
   bool legacy = false;
   std::optional<McpProgram> program;
+  std::string oauth_client_id;
   bool operator==(const McpServer&) const = default;
 };
 
@@ -41,6 +44,11 @@ public:
   huxerui::Task<void> Start();
   huxerui::agentkit::Async<void> Refresh(std::string id);
   huxerui::agentkit::Async<void> Apply(const std::vector<McpServer>& servers);
+  huxerui::agentkit::AgentResult<void> RegisterContextTool(huxerui::agentkit::AgentRuntime& runtime);
+  bool HasEnabled() const;
+#ifdef _WIN32
+  huxerui::agentkit::Async<void> Authorize(std::string id);
+#endif
 
   struct Status {
     std::size_t tools = 0;

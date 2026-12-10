@@ -157,7 +157,7 @@ void PaintDesignNode(PaintContext& paint, const DesignNode& node, Rect bounds, f
   const auto corners = CornerRadii{8.0F * scale};
   if (node.kind == "card") {
     const auto radius = CornerRadii{14.0F * scale};
-    paint.DrawShadow(bounds, Color::Rgb(38, 54, 86, 0.12F), {0, 6.0F * scale}, 18.0F * scale, 0, radius);
+    paint.DrawShadow(bounds, Color::Rgb(38, 54, 86, 0.12F), {}, 18.0F * scale, 0, radius);
     paint.DrawRect(bounds, white, radius);
     paint.DrawBorder(bounds, edge, {.width = scale}, radius);
     return;

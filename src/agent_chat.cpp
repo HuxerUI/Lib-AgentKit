@@ -5,6 +5,7 @@
 #include "chat_control_icons.h"
 #include "json_wire.h"
 #include "markdown_selection.h"
+#include "model_provider_internal.h"
 #include "runtime_internal.h"
 #include "../support/token_count.h"
 
@@ -285,7 +286,7 @@ View ChatComposerPanel(std::vector<View> content, State<bool> focused, bool bubb
   return Column(std::move(content)).With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch),
       Padding(bubbles ? 10.0F : 8.0F), CornerRadius(bubbles ? 12.0F : 11.0F),
       Background(bubbles ? colors.surface_container : colors.surface),
-      Shadow{.color = Color::Rgb(0, 0, 0, 0.10F), .offset = {0.0F, 3.0F}, .blur_radius = 9.0F, .spread = -5.0F},
+      Shadow{.color = Color::Rgb(0, 0, 0, 0.10F), .blur_radius = 9.0F, .spread = -5.0F},
       Border{focused.Get() ? colors.primary : colors.outline}).Key("agent-chat-composer");
 }
 
@@ -449,6 +450,7 @@ struct ChatTurnActivity {
   RunSnapshot run;
   std::vector<RunSnapshot> delegates;
   std::optional<MessageId> last_message;
+  std::optional<std::size_t> last_reply;
   std::optional<ChatWorkLocation> first_change;
   bool waits_for_approval = false;
 };
@@ -592,7 +594,13 @@ ChatActivityRows ActivityRows(const SessionSnapshot& snapshot, const ChatActivit
     if (!message.run) continue;
     const auto root = roots.find(*message.run);
     if (root == roots.end()) continue;
-    rows.turns.at(root->second).last_message = message.ref.message;
+    auto& turn = rows.turns.at(root->second);
+    turn.last_message = message.ref.message;
+    if (root->second == *message.run && message.author == MessageAuthor::Agent && message.state == MessageState::Complete &&
+        std::ranges::any_of(message.blocks, [](const auto& block) {
+          const auto* text = std::get_if<TextBlock>(&block.body);
+          return text && !text->text.empty();
+        })) turn.last_reply = index;
   }
   for (const auto& [id, turn] : rows.turns) {
     if (turn.last_message) rows.footers.emplace(*turn.last_message, id);
@@ -709,7 +717,8 @@ View ChatExpertGroup(std::vector<RunSnapshot> delegates, const std::set<RunId>& 
 
 [[huxerui::composable]]
 View ChatRunActivity(RunSnapshot run, bool waits_for_approval,
-                    std::function<void()> keep_reading, std::function<void()> show_changes) {
+                    std::function<void()> keep_reading, std::function<void()> show_changes, std::function<void()> regenerate,
+                    std::optional<View> reply_actions) {
   using namespace huxerui_agentkit::strings;
   const auto expanded = UseState(std::optional<bool>{});
   const auto show_reasoning = UseState(false);
@@ -764,9 +773,33 @@ View ChatRunActivity(RunSnapshot run, bool waits_for_approval,
     disclosure = disclosure ? View{Row{std::move(*disclosure), std::move(changes)}.With(Spacing(10.0F),
         CrossAlign(CrossAxisAlignment::Center))} : std::move(changes);
   }
+  if (regenerate) {
+    auto action_view = ActivityAction(Text(ui_regenerate_answer, TextRole::Label).Style(action).With(Frame{.min_height = 24.0F}),
+        theme, ui_regenerate_answer, std::move(regenerate)).Key("chat-regenerate-answer");
+    disclosure = disclosure ? View{Row{std::move(*disclosure), std::move(action_view)}.With(Spacing(10.0F),
+        CrossAlign(CrossAxisAlignment::Center))} : std::move(action_view);
+  }
   const bool busy = run.state == RunState::Running || run.state == RunState::Cancelling;
-  std::vector<View> content{ChatActivityHeader(status, std::move(time), busy, run.state == RunState::Failed,
-      std::move(disclosure))};
+  std::vector<View> content;
+  if (reply_actions) {
+    std::vector<View> footer{View(*reply_actions).With(Grow())};
+    const TextStyle metadata{Font::FromFamily(theme.typography.family, 11.0F), colors.on_surface_variant};
+    std::vector<View> details{Text(status, TextRole::Label).Style(metadata).Key("chat-assistant-status")};
+    if (time) {
+      auto label = *time;
+      if (run.timing && run.timing->ended_at) {
+        const auto elapsed = std::max(Duration::zero(), *run.timing->ended_at - run.timing->started_at);
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(elapsed).count();
+        if (seconds < 60) label = StringVariant::Format(ui_run_elapsed_seconds, seconds);
+      }
+      details.push_back(Text(std::move(label), TextRole::Label).Style(metadata).With(Tooltip(*time)).Key("chat-run-time"));
+    }
+    footer.push_back(Row(std::move(details)).With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)));
+    content.push_back(Row(std::move(footer)).With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
+    if (disclosure) content.push_back(std::move(*disclosure));
+  } else {
+    content.push_back(ChatActivityHeader(status, std::move(time), busy, run.state == RunState::Failed, std::move(disclosure)));
+  }
   if (!run.context_labels.empty()) {
     std::string paths;
     for (const auto& label : run.context_labels) {
@@ -1320,7 +1353,8 @@ View ChatToolStep(ToolCallSnapshot call, std::string label, std::shared_ptr<cons
       }
     }
     if (call.reason && (!summary || call.reason->message != summary->text))
-      details.push_back(Text(call.reason->message, TextRole::Label).Style({label_font, colors.error}));
+      details.push_back(Text(call.reason->message, TextRole::Label).Style({label_font,
+          call.reconciliation ? colors.on_surface_variant : colors.error}));
     else if (!call.progress.empty())
       details.push_back(Text(call.progress, TextRole::Label).Style({label_font, colors.on_surface_variant}));
     if (!details.empty()) body.push_back(Column(std::move(details)).With(Spacing(6.0F),
@@ -2138,6 +2172,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   const auto theme = UseTheme();
   const auto layout_style = UseEnvironment<AgentChatLayoutStyle>();
   const auto avatar_for = layout_style.chat_bubbles ? OptionalChatService<AgentChatModelAvatar>() : nullptr;
+  const auto reply_toolbar = OptionalChatService<AgentChatReplyActions>();
   const auto action_style = ChatActionStyle(UseEnvironment<ButtonStyle>(), theme);
   const auto viewport_class = UseViewportClass();
   const bool compact = viewport_class == ViewportClass::Compact;
@@ -2438,6 +2473,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
         destination.insert(destination.end(), citation->additional_sources.begin(), citation->additional_sources.end());
       };
       append(message.context, received.quote);
+      append(message.context, received.context);
       append(message.side_chat_conclusions, received.conclusion);
       auto outcome = AgentResult<void>::Success();
       if (enqueue) {
@@ -2456,6 +2492,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
         if (draft->text == input.text && !draft->composition) draft = TextEditingValue::FromText({});
         auto sources = draft_sources.Get();
         if (sources.quote == received.quote) sources.quote.reset();
+        if (sources.context == received.context) sources.context.reset();
         if (sources.conclusion == received.conclusion) sources.conclusion.reset();
         std::erase_if(sources.attachments, [&](const auto& item) {
           return std::ranges::find(received.attachments, item) != received.attachments.end();
@@ -2591,12 +2628,26 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
     if (summary_item) history_controller.ScrollToItem(*summary_item + earlier, ScrollAlignment::Start);
   }, review_ticket.Get(), summary_item, earlier);
 
+  const auto last_root = std::ranges::find_if(current->runs.rbegin(), current->runs.rend(),
+      [](const auto& run) { return !run.parent; });
+  std::optional<RunId> regenerate_source;
+  if (!active && !sending.Get() && current->summary.queued_inputs == 0 && current->summary.lifecycle == SessionLifecycle::Open &&
+      last_root != current->runs.rend() && last_root->state == RunState::Succeeded &&
+      (last_root->trigger == RunTrigger::UserInput || last_root->trigger == RunTrigger::Retry ||
+       last_root->trigger == RunTrigger::Regenerate) && !last_root->goal &&
+      (!last_root->result || last_root->result->artifacts.empty()) &&
+      std::ranges::none_of(current->runs, [&](const auto& run) { return run.parent == last_root->id; }) &&
+      std::ranges::none_of(current->tools, [&](const auto& call) {
+        return call.run == last_root->id && (call.issued_targets || !call.effects.empty() || !call.artifacts.empty() ||
+            call.state == ToolCallState::ResultUnknown);
+      })) regenerate_source = last_root->id;
+
   auto history = VirtualList(count,
       [conversation, open_artifact, selection, selection_enabled, side_chat, current, snapshot, range_anchor, earlier,
        opened_steps, opened_groups, disclosure, tasks, error, history_controller, keep_reading, focused_request = focused_interaction.Get(),
        attachment_label = options.review_attachment_label,
        history_loading, history_window, loading = history_loading.Get(), theme, action_style, restore,
-       vacant, recovering,
+       vacant, recovering, regenerate_source, sending, history_owner, reply_toolbar,
        agent_label = options.agent_label, avatar_for, links, selected, draft_sources, selection_focus, focus_cited_draft,
        inline_summary = std::move(inline_summary), render_block = options.render_block,
        activity, host_selection = options.selection.has_value(), tool_label = options.tool_label, bubbles = layout_style.chat_bubbles, narrow = compact || side_chat](std::size_t index) -> View {
@@ -2729,7 +2780,26 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
           };
         }
       }
-      auto details = ChatRunActivity(turn.run, turn.waits_for_approval, keep_reading, std::move(show_changes));
+      std::function<void()> regenerate;
+      if (regenerate_source == turn.run.id) {
+        regenerate = [conversation, tasks, sending, history_owner, error, source = turn.run.id] {
+          if (sending.Get()) return;
+          sending = true;
+          error = "";
+          tasks.Launch([conversation, sending, history_owner, error, source]() -> Task<void> {
+            const auto result = co_await conversation->RegenerateAsync(CommandId{"agent-chat:regenerate/" + source.value}, source);
+            sending = false;
+            if (history_owner.Get() == conversation && !result.Succeeded()) error = result.Error().message;
+          });
+        };
+      }
+      std::optional<View> reply_actions;
+      if (reply_toolbar && turn.run.state == RunState::Succeeded && turn.last_reply) {
+        reply_actions = (*reply_toolbar)(std::shared_ptr<const Message>(current, &current->messages[*turn.last_reply]),
+            std::exchange(regenerate, {}));
+      }
+      auto details = ChatRunActivity(turn.run, turn.waits_for_approval, keep_reading, std::move(show_changes),
+          std::move(regenerate), std::move(reply_actions));
       row.push_back(bubbles ? AssistantChatLine(std::move(details), assistant_avatar(turn.run.id, turn.run.id), narrow).Key(turn.run.id.value)
                             : std::move(details));
     }
@@ -2853,8 +2923,6 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
     if (focused) return PendingFormView(interaction, conversation, error).Key(interaction.id.value);
     return {};
   };
-  auto last_root = std::ranges::find_if(current->runs.rbegin(), current->runs.rend(),
-      [](const auto& run) { return !run.parent; });
   std::set<RunId> last_run_tree;
   const auto role_label = [&](const AgentRef& agent) {
     auto label = options.agent_label ? options.agent_label(agent) : std::string{};
@@ -2912,6 +2980,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
       message = ui_model_request_deadline;
     else if (failure.provider_code == "output_token_limit") message = ui_model_output_limit;
     else if (failure.provider_code == "context_window_exceeded") message = ui_model_context_limit;
+    else if (failure.provider_code == detail::InvalidJsonToolResponse) message = ui_model_invalid_json_tool_response;
     else if (failure.provider_code == "stream_interrupted" ||
         (failure.code == ErrorCode::ProviderFailure && failure.message == "Model response body could not be read"))
       message = ui_model_stream_interrupted;
@@ -2955,6 +3024,17 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   if (!conclusion && side_chat && bring_back) conclusion = LastCompletedReply(current->messages);
   std::vector<View> composer;
   if (!draft_sources->attachments.empty()) composer.push_back(AgentChatAttachmentChips(draft_sources));
+  if (const auto context = draft_sources->context) {
+    composer.push_back(ProvideEnvironment(action_style, Row{Text(context->text, TextRole::Label).LineLimit(1)
+        .Overflow(TextOverflow::Ellipsis).With(Grow()),
+        Button(huxerui_agentkit::strings::ui_remove_reference).OnClick([draft_sources] {
+          auto sources = draft_sources.Get();
+          sources.context.reset();
+          draft_sources = std::move(sources);
+        })}.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center), CornerRadius(5.0F),
+            Background(theme.colors.surface_container_high), Padding(EdgeInsets::Symmetric(7.0F, 0.0F))))
+        .Key("composer-context-source"));
+  }
   if (const auto quoted = draft_sources.Get().quote) {
     composer.push_back(ProvideEnvironment(action_style, Row{Text(quoted->text, TextRole::Label).LineLimit(2)
         .Overflow(TextOverflow::Ellipsis).With(Grow()),

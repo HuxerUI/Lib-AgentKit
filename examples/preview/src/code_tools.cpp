@@ -4,6 +4,8 @@
 #include "design.h"
 #include "git_process.h"
 #include "host_tools.h"
+#include "ssh_workspace.h"
+#include "mcp_connections.h"
 #include "workspace_evidence.h"
 #include "code_tests.h"
 #include "preview_json.h"
@@ -249,8 +251,6 @@ kit::AgentResult<kit::ToolExecutionResult> InspectWorkspace(File directory, Json
   const CodeWorkspace scope{.root = fs::u8path(directory.Path())};
   const auto& parent = Field(arguments, "directory");
   const auto query = search ? Field(arguments, "query") : std::string{};
-  if (search && (query.empty() || query.size() > 512 || query.find_first_of("\r\n") != query.npos))
-    return Fail<kit::ToolExecutionResult>(kit::ErrorCode::InvalidArgument, "Enter a single-line search string of up to 512 bytes");
   std::error_code error;
   fs::recursive_directory_iterator entry(scope.root, fs::directory_options::skip_permission_denied, error);
   const fs::recursive_directory_iterator end;
@@ -300,45 +300,9 @@ kit::AgentResult<kit::ToolExecutionResult> InspectWorkspace(File directory, Json
   std::ranges::stable_sort(items, [](const JsonValue& left, const JsonValue& right) {
     return Field(left, "path") < Field(right, "path");
   });
-  std::string listing;
-  for (const auto& item : items) {
-    if (!listing.empty()) listing += '\n';
-    listing += Field(item, "path");
-    if (search) listing += ':' + std::to_string(std::get<std::int64_t>(Object(item).at("line").value));
-    else if (std::get<bool>(Object(item).at("directory").value)) listing += '/';
-  }
-  std::vector<kit::ContentBlock> blocks;
-  if (!listing.empty()) blocks.push_back({{kit::NewCommandId().value}, kit::TextBlock{std::move(listing), false}});
   if (stop.stop_requested()) return Result::Success({.outcome = kit::ToolOutcome::Cancelled});
   return Result::Success({.outcome = kit::ToolOutcome::Succeeded, .model_value =
-      JsonValue{JsonValue::Object{{"entries", JsonValue{std::move(items)}}, {"truncated", JsonValue{truncated}}}},
-      .blocks = std::move(blocks)});
-}
-
-kit::AgentResult<void> RegisterWorkspaceInspection(const std::shared_ptr<kit::AgentRuntime>& runtime, bool search) {
-  JsonValue::Object fields{{"directory", JsonValue{JsonValue::Object{
-      {"type", JsonValue{std::string("string")}},
-      {"description", JsonValue{std::string("Workspace-relative directory. Use an empty string for the workspace root.")}}}}}};
-  if (search) fields.emplace("query", StringSchema());
-  const std::string title = search ? "Search workspace files" : "List workspace files";
-  return runtime->RegisterTool({
-      .id = search ? SearchWorkspaceFiles : ListWorkspaceFiles, .version = 1,
-      .description = search ? "Search for a literal string in workspace text files under the directory; return paths and line numbers."
-                            : "List files and subdirectories directly inside a workspace directory.",
-      .input_schema = {ObjectSchema(std::move(fields))}, .effect = kit::ToolEffect::Read,
-      .concurrency = kit::ToolConcurrency::ReadOnly,
-      .prepare = [title](kit::ToolPrepareContext context, kit::ToolRequest request) -> kit::Async<kit::PreparedChange> {
-        co_return kit::AgentResult<kit::PreparedChange>::Success({
-            .preview = {.title = title}, .conflict_keys = ReadClaims(context.readable),
-            .execution_data = std::move(request.arguments)});
-      },
-      .execute = [search](kit::ToolContext context, kit::PreparedToolCall call) -> kit::Async<kit::ToolExecutionResult> {
-        const auto grants = context.Resources();
-        if (grants.size() != 1) co_return Fail<kit::ToolExecutionResult>(
-            kit::ErrorCode::PermissionDenied, "No workspace directory is authorized");
-        co_return co_await RunCodeRead(context, InspectWorkspace, File(grants.front().resource.value),
-            std::move(call.change.execution_data), search);
-      }});
+      JsonValue{JsonValue::Object{{"entries", JsonValue{std::move(items)}}, {"truncated", JsonValue{truncated}}}}});
 }
 
 File EditorDraftFile(const CodeEditorDrafts& editor, const kit::ResourceId& id) {
@@ -498,6 +462,71 @@ kit::AgentResult<kit::ToolExecutionResult> ReadFiles(std::vector<kit::ResourceAc
   return Result::Success({
       .outcome = kit::ToolOutcome::Succeeded,
       .model_value = JsonValue{JsonValue::Object{{"files", JsonValue{std::move(files)}}}}});
+}
+
+kit::Async<kit::ToolExecutionResult> ReadWorkspace(const CodeWorkspaces& workspaces,
+    kit::ToolContext context, kit::PreparedToolCall call) {
+  auto grants = context.Resources();
+  const auto& tool = call.request.tool;
+  const bool inspection = tool == ListWorkspaceFiles || tool == SearchWorkspaceFiles;
+  if (inspection && grants.size() != 1)
+    co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::PermissionDenied, "No workspace directory is authorized");
+#ifdef _WIN32
+  if (std::ranges::any_of(grants, [](const auto& grant) { return IsSshWorkspaceResource(grant.resource); }))
+    co_return co_await ExecuteSshWorkspaceRead(workspaces, std::move(grants), tool, call.change.execution_data, context.StopToken());
+#endif
+  if (inspection)
+    co_return co_await RunCodeRead(context, InspectWorkspace, File(grants.front().resource.value),
+        std::move(call.change.execution_data), tool == SearchWorkspaceFiles);
+  co_return co_await RunCodeRead(context, ReadFiles, std::move(grants), std::move(call.change.execution_data), workspaces.Editor());
+}
+
+kit::Async<kit::ToolExecutionResult> ExecuteWorkspaceRead(const CodeWorkspaces& workspaces,
+    kit::ToolContext context, kit::PreparedToolCall call) {
+  const auto tool = call.request.tool;
+  auto result = co_await ReadWorkspace(workspaces, std::move(context), std::move(call));
+  if (!result.Succeeded() || !result.Value().model_value || tool == ReadCodeFiles) co_return result;
+
+  const auto& output = Object(*result.Value().model_value);
+  const auto& entries = Array(output.at(tool == ReadWorkspaceFiles ? "files" : "entries"));
+  std::string paths;
+  for (const auto& entry : entries) {
+    if (!paths.empty()) paths += '\n';
+    paths += Field(entry, "path");
+    if (tool == SearchWorkspaceFiles) paths += ':' + std::to_string(std::get<std::int64_t>(Object(entry).at("line").value));
+    else if (tool == ListWorkspaceFiles && std::get<bool>(Object(entry).at("directory").value)) paths += '/';
+  }
+  if (!paths.empty())
+    result.Value().blocks.push_back({{kit::NewCommandId().value}, kit::TextBlock{std::move(paths), false}});
+  co_return result;
+}
+
+kit::AgentResult<void> RegisterWorkspaceInspection(const std::shared_ptr<kit::AgentRuntime>& runtime,
+    std::shared_ptr<CodeWorkspaces> workspaces, bool search) {
+  JsonValue::Object fields{{"directory", JsonValue{JsonValue::Object{
+      {"type", JsonValue{std::string("string")}},
+      {"description", JsonValue{std::string("Workspace-relative directory. Use an empty string for the workspace root.")}}}}}};
+  if (search) fields.emplace("query", StringSchema());
+  const std::string title = search ? "Search workspace files" : "List workspace files";
+  return runtime->RegisterTool({
+      .id = search ? SearchWorkspaceFiles : ListWorkspaceFiles, .version = 1,
+      .description = search ? "Search for a literal string in workspace text files under the directory; return paths and line numbers."
+                            : "List files and subdirectories directly inside a workspace directory.",
+      .input_schema = {ObjectSchema(std::move(fields))}, .effect = kit::ToolEffect::Read,
+      .concurrency = kit::ToolConcurrency::ReadOnly,
+      .prepare = [title, search](kit::ToolPrepareContext context, kit::ToolRequest request) -> kit::Async<kit::PreparedChange> {
+        if (search) {
+          const auto& query = Field(request.arguments, "query");
+          if (query.empty() || query.size() > 512 || query.find_first_of("\r\n") != query.npos)
+            co_return Fail<kit::PreparedChange>(kit::ErrorCode::InvalidArgument, "Enter a single-line search string of up to 512 bytes");
+        }
+        co_return kit::AgentResult<kit::PreparedChange>::Success({
+            .preview = {.title = title}, .conflict_keys = ReadClaims(context.readable),
+            .execution_data = std::move(request.arguments)});
+      },
+      .execute = [workspaces](kit::ToolContext context, kit::PreparedToolCall call) {
+        return ExecuteWorkspaceRead(*workspaces, std::move(context), std::move(call));
+      }});
 }
 
 struct RestoreFiles {
@@ -1075,6 +1104,10 @@ kit::ToolResourceResolver CodeResources(std::shared_ptr<CodeWorkspaces> workspac
     if (!workspace) {
       co_return Fail<std::vector<kit::ResourceAccess>>(kit::ErrorCode::PermissionDenied, "Reopen the selected workspace to authorize access");
     }
+#ifdef _WIN32
+    if (workspace->ssh && IsWorkspaceReadTool(invocation.tool.id))
+      co_return co_await ResolveSshWorkspaceRead(*workspace, std::move(invocation));
+#endif
     const auto root = workspace->NativeFolder();
     if (!root) {
       co_return Fail<std::vector<kit::ResourceAccess>>(kit::ErrorCode::Unsupported,
@@ -1099,15 +1132,21 @@ kit::ToolResourceResolver CodeResources(std::shared_ptr<CodeWorkspaces> workspac
 }
 
 bool IsWorkspaceTool(const kit::ToolId& id) {
-  return id == ReadCodeFiles || id == ReadWorkspaceFiles || IsCodePatchTool(id) ||
-      id == ListWorkspaceFiles || id == SearchWorkspaceFiles || id == RunCodeTests || id == RunWorkspaceTests;
+  return IsWorkspaceReadTool(id) || id == ReadCodeFiles || IsCodePatchTool(id) || id == RunCodeTests || id == RunWorkspaceTests;
+}
+
+bool IsWorkspaceReadTool(const kit::ToolId& id) {
+  return id == ReadWorkspaceFiles || id == ListWorkspaceFiles || id == SearchWorkspaceFiles;
 }
 
 std::vector<kit::ToolId> WorkspaceModelTools(bool tests_configured) {
   std::vector<kit::ToolId> tools{ListWorkspaceFiles, SearchWorkspaceFiles, ReadWorkspaceFiles, ApplyWorkspacePatch};
   if (tests_configured) tools.push_back(RunWorkspaceTests);
 #ifdef _WIN32
-  tools.insert(tools.end(), {RunPowerShell, WebSearch, WebFetch});
+  tools.insert(tools.end(), {RunPowerShell, WebSearch, WebFetch, EditSshFile, RunSshCommand});
+#endif
+#ifndef __EMSCRIPTEN__
+  tools.push_back(ReadMcpContext);
 #endif
 #ifndef __EMSCRIPTEN__
   auto local = LocalFileTools();
@@ -1146,7 +1185,9 @@ kit::Async<kit::RunCompletion> AnswerWithWorkspaceTools(kit::RunContext run, boo
   auto tools = WorkspaceModelTools(tests_configured);
   tools.insert(tools.end(), {kit::SkillActivationTool, kit::SkillResourceTool});
   std::string instruction = "Answer the user's current task. For a request to understand a project, inspect its files before answering. "
-          "Use list_files, search_files, read_files, and apply_patch for existing files relative to a linked project. "
+          "Use list_files, search_files, and read_files with paths relative to the linked workspace. "
+          "When available, use ssh_run_command for remote tests and ssh_edit_file for remote changes with a reviewable diff. "
+          "Use apply_patch for existing local project files when it is available. "
           "Use create_file when asked to create a file or build an application. An empty directory is a valid destination. "
           "The local file tools accept absolute paths and paths relative to a linked project. Use create_directory if a new folder is needed. "
           "If no target location or linked project was specified for a deliverable, call task_directory, create the files there, "
@@ -1180,6 +1221,118 @@ bool HasCodeTargets(const std::vector<kit::TargetBaseline>& targets) {
   return !targets.empty() && std::ranges::all_of(targets, [](const auto& target) {
     return std::filesystem::u8path(target.target.value).is_absolute();
   });
+}
+
+namespace {
+
+std::optional<kit::SourceChange> CheckExternalChange(const CodeWorkspace& workspace, const kit::ResourceRef& tracked) {
+  namespace fs = std::filesystem;
+  const auto path = fs::u8path(tracked.id.value);
+  if (!path.is_absolute()) return {};
+  const auto relative = path.lexically_relative(workspace.root);
+  if (relative.empty() || *relative.begin() == "..") return {};
+  const auto utf8 = [](const fs::path& path) {
+    const auto bytes = path.generic_u8string();
+    return std::string(bytes.begin(), bytes.end());
+  };
+  const bool local_version = tracked.version.starts_with("local:");
+  if (!local_version && (tracked.version.find(':') == std::string::npos ||
+      tracked.version.find_first_not_of("0123456789:") != std::string::npos)) return {};
+  const auto file = ResolveCodeFile(workspace, utf8(relative));
+  if (!file.Succeeded()) {
+    auto parent = ResolveCodeDirectory(workspace, relative.has_parent_path() ? utf8(relative.parent_path()) : ".");
+    if (!parent.Succeeded()) return {};
+    std::error_code error;
+    const auto status = fs::symlink_status(fs::u8path(parent.Value().Path()) / relative.filename(), error);
+    if (status.type() != fs::file_type::not_found || (error && error != std::errc::no_such_file_or_directory)) return {};
+    return kit::SourceChange{{tracked}, std::nullopt, kit::SourceChangeKind::Withdrawn};
+  }
+  std::string version;
+  if (local_version) {
+    std::error_code error;
+    const auto actual = fs::u8path(file.Value().Path());
+    const auto time = fs::last_write_time(actual, error);
+    if (error) return {};
+    const auto size = fs::file_size(actual, error);
+    if (error) return {};
+    version = "local:" + std::to_string(time.time_since_epoch().count()) + ":" + std::to_string(size);
+  } else {
+    const auto bytes = ReadWorkspaceText(file.Value());
+    if (!bytes.Succeeded()) return {};
+    version = Version(bytes.Value());
+  }
+  if (version == tracked.version) return {};
+  return kit::SourceChange{{tracked}, kit::ResourceRef{tracked.id, std::move(version)}, kit::SourceChangeKind::Modified};
+}
+
+std::vector<kit::SourceChange> ScanWorkspaceSources(const CodeWorkspace& workspace, const std::vector<kit::ResourceRef>& refs) {
+  std::vector<kit::SourceChange> changed;
+  for (const auto& ref : refs) {
+    if (auto change = CheckExternalChange(workspace, ref)) changed.push_back(std::move(*change));
+  }
+  return changed;
+}
+
+} // namespace
+
+Task<void> WatchWorkspaceSources(std::shared_ptr<kit::AgentRuntime> runtime, std::shared_ptr<kit::Conversation> conversation,
+    CodeWorkspace workspace) {
+  constexpr std::size_t limit = 64;
+  std::vector<kit::ArtifactRef> inspected;
+  std::vector<kit::ResourceRef> refs;
+  std::set<kit::CommandId> recorded;
+  const auto remember = [&](const kit::ResourceRef& source) {
+    if (refs.size() < limit && std::ranges::find(refs, source) == refs.end()) refs.push_back(source);
+  };
+  for (;;) {
+    const auto snapshot = conversation->Snapshot();
+    if (!snapshot || !snapshot->summary.project || snapshot->summary.workspace != workspace.id ||
+        snapshot->summary.lifecycle != kit::SessionLifecycle::Open) co_return;
+    if (std::ranges::none_of(snapshot->tools, [](const auto& tool) { return tool.state == kit::ToolCallState::Executing; })) {
+      for (auto item = snapshot->artifacts.rbegin(); item != snapshot->artifacts.rend() && refs.size() < limit; ++item) {
+        if (std::ranges::find(inspected, *item) != inspected.end()) continue;
+        auto artifact = co_await runtime->Artifacts().ReadAsync(*item);
+        if (!artifact.Succeeded()) continue;
+        inspected.push_back(*item);
+        for (const auto& dependency : artifact.Value().dependencies) {
+          if (refs.size() >= limit) break;
+          if (const auto* resource = std::get_if<kit::ResourceRef>(&dependency.input.source)) remember(*resource);
+        }
+      }
+      for (auto tool = snapshot->tools.rbegin(); tool != snapshot->tools.rend() && refs.size() < limit; ++tool) {
+        for (const auto& effect : tool->effects) {
+          if (refs.size() >= limit) break;
+          if (effect.state == kit::ResourceEffectState::Applied && effect.after) remember(*effect.after);
+        }
+      }
+      if (!refs.empty()) {
+        auto changes = co_await RunWorker(ScanWorkspaceSources, workspace, refs);
+        const auto latest = conversation->Snapshot();
+        if (!latest || latest->summary.lifecycle != kit::SessionLifecycle::Open || latest->summary.project != snapshot->summary.project ||
+            latest->summary.workspace != workspace.id) co_return;
+        if (std::ranges::any_of(latest->tools, [](const auto& tool) { return tool.state == kit::ToolCallState::Executing; })) {
+          co_await Delay(std::chrono::seconds(2));
+          continue;
+        }
+        for (auto& change : changes) {
+          const auto& before = std::get<kit::ResourceRef>(change.before.source);
+          if (std::ranges::any_of(latest->tools, [&](const auto& tool) {
+                return std::ranges::any_of(tool.effects, [&](const auto& effect) {
+                  if (effect.state != kit::ResourceEffectState::Applied || effect.before != before) return false;
+                  return effect.after ? change.after == kit::SourceRef{*effect.after} : !change.after;
+                });
+              })) continue;
+          const auto after = change.after ? std::get<kit::ResourceRef>(*change.after).version : std::string{};
+          const kit::CommandId command{"ganwork:external-source/" + Version(snapshot->summary.project->value + "\n" +
+              before.id.value + "\n" + before.version + "\n" + after)};
+          if (recorded.contains(command)) continue;
+          auto result = co_await runtime->Artifacts().RecordSourceChangeAsync(*snapshot->summary.project, command, std::move(change));
+          if (result.Succeeded()) recorded.insert(command);
+        }
+      }
+    }
+    co_await Delay(std::chrono::seconds(2));
+  }
 }
 
 kit::Async<kit::ToolExecutionResult> ReadCodeChangeResultAsync(File evidence, CodeWorkspace workspace, kit::ToolCallSnapshot call) {
@@ -1427,22 +1580,18 @@ kit::AgentResult<void> RegisterCodeTools(const std::shared_ptr<kit::AgentRuntime
       .input_schema = CodeFileListSchema(), .output_schema = kit::JsonSchema{ObjectSchema({{"files", ArraySchema(std::move(file_schema))}})},
       .effect = kit::ToolEffect::Read, .concurrency = kit::ToolConcurrency::ReadOnly,
       .prepare = [](kit::ToolPrepareContext context, kit::ToolRequest request) -> kit::Async<kit::PreparedChange> {
+        std::vector<kit::TargetBaseline> targets;
+#ifdef _WIN32
+        for (const auto& grant : context.readable) {
+          if (IsSshWorkspaceResource(grant.resource)) targets.push_back({grant.resource, grant.current});
+        }
+#endif
         co_return kit::AgentResult<kit::PreparedChange>::Success({
-            .preview = {.title = "Read selected files"}, .conflict_keys = ReadClaims(context.readable),
+            .preview = {.title = "Read selected files"}, .targets = std::move(targets), .conflict_keys = ReadClaims(context.readable),
             .execution_data = std::move(request.arguments)});
       },
-      .execute = [drafts = workspaces->Editor()](kit::ToolContext context, kit::PreparedToolCall call) -> kit::Async<kit::ToolExecutionResult> {
-        auto result = co_await RunCodeRead(context, ReadFiles, context.Resources(), std::move(call.change.execution_data), drafts);
-        if (call.request.tool == ReadWorkspaceFiles && result.Succeeded() && result.Value().model_value) {
-          std::string paths;
-          for (const auto& file : Array(Object(*result.Value().model_value).at("files"))) {
-            if (!paths.empty()) paths += '\n';
-            paths += Field(file, "path");
-          }
-          if (!paths.empty())
-            result.Value().blocks.push_back({{kit::NewCommandId().value}, kit::TextBlock{std::move(paths), false}});
-        }
-        co_return result;
+      .execute = [workspaces](kit::ToolContext context, kit::PreparedToolCall call) {
+        return ExecuteWorkspaceRead(*workspaces, std::move(context), std::move(call));
       }};
   auto read = runtime->RegisterTool(read_definition);
   if (!read.Succeeded()) return read;
@@ -1517,9 +1666,9 @@ kit::AgentResult<void> RegisterCodeTools(const std::shared_ptr<kit::AgentRuntime
       "Omit editor_version unless the file was read from a versioned editor buffer.";
   auto model_patch = RegisterWorkspaceAlias(runtime, std::move(patch_definition), ApplyWorkspacePatch, "changes");
   if (!model_patch.Succeeded()) return model_patch;
-  auto listing = RegisterWorkspaceInspection(runtime, false);
+  auto listing = RegisterWorkspaceInspection(runtime, workspaces, false);
   if (!listing.Succeeded()) return listing;
-  return RegisterWorkspaceInspection(runtime, true);
+  return RegisterWorkspaceInspection(runtime, workspaces, true);
 }
 
 } // namespace agentkit_preview

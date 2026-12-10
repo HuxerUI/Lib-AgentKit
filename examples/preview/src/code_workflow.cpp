@@ -1027,6 +1027,31 @@ View WorkspaceChangeActivity(std::shared_ptr<kit::Conversation> conversation, st
       CornerRadius(7.0F), Background(theme.colors.surface_container_low));
 }
 
+std::optional<View> RenderWorkspacePatchReview(const kit::ArtifactPreview& preview,
+    std::shared_ptr<kit::Conversation> session, State<kit::AgentChatDraftSources> draft,
+    std::function<void(std::string, std::string)> open_editor) {
+  const auto* object = preview.structured ? std::get_if<JsonValue::Object>(&preview.structured->value) : nullptr;
+  if (!object) return std::nullopt;
+  const auto string_field = [object](const char* name) -> const std::string* {
+    const auto found = object->find(name);
+    return found == object->end() ? nullptr : std::get_if<std::string>(&found->second.value);
+  };
+  const auto* kind = string_field("kind");
+  const auto* path = string_field("path");
+  const auto* diff = string_field("diff");
+  if (!kind || *kind != CodePatchPreview || !path || !diff)
+    return std::nullopt;
+  std::function<void()> editor;
+  if (const auto* version = string_field("editor_version"); version && open_editor) {
+    editor = [open_editor, path = *path, version = *version] {
+      open_editor(path, version);
+    };
+  }
+  const bool show_filename = preview.name != *path && preview.name != File(*path).Name();
+  return CodeDiffReview(std::move(session), preview.artifact, *path, *diff, draft, std::move(editor), show_filename)
+      .Key(preview.artifact.id.value);
+}
+
 [[huxerui::composable]]
 View CodeChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr<kit::AgentRuntime> runtime,
               kit::AgentChatOptions base_options, std::optional<CodeWorkspace> workspace, std::optional<File> evidence) {
@@ -1050,26 +1075,9 @@ View CodeChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr<k
                             const kit::ArtifactPreview& preview, std::shared_ptr<kit::Conversation> session,
                             State<kit::AgentChatDraftSources> draft) -> std::optional<View> {
     if (auto design = RenderDesignArtifact(preview)) return design;
-    const auto* object = preview.structured ? std::get_if<JsonValue::Object>(&preview.structured->value) : nullptr;
-    if (!object) return fallback ? fallback(preview, std::move(session), draft) : std::nullopt;
-    const auto string_field = [object](const char* name) -> const std::string* {
-      const auto found = object->find(name);
-      return found == object->end() ? nullptr : std::get_if<std::string>(&found->second.value);
-    };
-    const auto* kind = string_field("kind");
-    const auto* path = string_field("path");
-    const auto* diff = string_field("diff");
-    if (!kind || *kind != CodePatchPreview || !path || !diff)
-      return fallback ? fallback(preview, std::move(session), draft) : std::nullopt;
-    std::function<void()> editor;
-    if (const auto* version = string_field("editor_version"); version && workspace && workspace->NativeFolder()) {
-      editor = [open_editor, path = *path, version = *version] {
-        open_editor(path, version);
-      };
-    }
-    const bool show_filename = preview.name != *path && preview.name != File(*path).Name();
-    return CodeDiffReview(std::move(session), preview.artifact, *path, *diff, draft, std::move(editor), show_filename)
-        .Key(preview.artifact.id.value);
+    if (auto diff = RenderWorkspacePatchReview(preview, session, draft,
+        workspace && workspace->NativeFolder() ? open_editor : std::function<void(std::string, std::string)>{})) return diff;
+    return fallback ? fallback(preview, std::move(session), draft) : std::nullopt;
   };
   if (base_options.review_only || !workspace || !workspace->NativeFolder())
     return PreviewChat(std::move(conversation), std::move(options));

@@ -885,8 +885,7 @@ Async<CommandReceipt> RuntimeState::Withdraw(std::shared_ptr<RuntimeState> self,
   co_return co_await self->SaveReceipt<std::monostate>(session, user, command);
 }
 
-std::optional<AgentError> RestartToolError(std::span<const ToolCallSnapshot> tools, const std::set<RunId>& runs,
-                                          bool regenerate) {
+std::optional<AgentError> RestartToolError(std::span<const ToolCallSnapshot> tools, const std::set<RunId>& runs) {
   bool applied = false;
   for (const auto& tool : tools) {
     if (!runs.contains(tool.run)) continue;
@@ -896,8 +895,8 @@ std::optional<AgentError> RestartToolError(std::span<const ToolCallSnapshot> too
     const bool partial = tool.state == ToolCallState::PartiallyApplied;
     const bool succeeded = tool.state == ToolCallState::Succeeded;
     if ((partial || succeeded) && tool.reconciliation) applied = true;
-    if (!regenerate && (partial || (succeeded && tool.issued_targets && tool.effects.empty()) ||
-        std::ranges::any_of(tool.effects, [](const auto& effect) { return effect.state == ResourceEffectState::Applied; })))
+    if (partial || (succeeded && tool.issued_targets && tool.effects.empty()) ||
+        std::ranges::any_of(tool.effects, [](const auto& effect) { return effect.state == ResourceEffectState::Applied; }))
       applied = true;
   }
   if (applied) return Error(ErrorCode::Conflict, "The original tool applied changes. Review them before starting a new request.");
@@ -919,6 +918,8 @@ Async<Receipt<RunAccepted>> RuntimeState::Restart(std::shared_ptr<RuntimeState> 
     co_return Fail<Receipt<RunAccepted>>(ErrorCode::Unsupported, "Submit a fresh artifact change plan");
   if (original->second.view.parent)
     co_return Fail<Receipt<RunAccepted>>(ErrorCode::Unsupported, "Retry the parent task to delegate again");
+  if (regenerate && (original->second.view.work_request || original->second.view.task || original->second.view.goal))
+    co_return Fail<Receipt<RunAccepted>>(ErrorCode::Unsupported, "Regeneration is available for ordinary conversation turns");
   const auto effect_error = [&] {
     std::set<RunId> related{source};
     if (!original->second.delegations.empty()) {
@@ -927,7 +928,14 @@ Async<Receipt<RunAccepted>> RuntimeState::Restart(std::shared_ptr<RuntimeState> 
         if (parent && related.contains(*parent)) related.insert(run);
       }
     }
-    return RestartToolError(session.tools, related, regenerate);
+    if (auto blocked = RestartToolError(session.tools, related)) return blocked;
+    if (regenerate && std::ranges::any_of(session.tools, [&](const auto& tool) {
+          if (!related.contains(tool.run)) return false;
+          const auto definition = self->ResolveTool(tool.tool);
+          return !definition || definition->effect != ToolEffect::Read;
+        }))
+      return std::optional{Error(ErrorCode::Conflict, "Only read-only answers can be regenerated.")};
+    return std::optional<AgentError>{};
   };
   if (auto blocked = effect_error()) co_return AgentResult<Receipt<RunAccepted>>::Failure(std::move(*blocked));
   if (original->second.artifact_action)

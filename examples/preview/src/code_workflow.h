@@ -21,6 +21,10 @@ huxerui::View CodeChat(std::shared_ptr<huxerui::agentkit::Conversation> conversa
 
 huxerui::View AppliedFileDiff(huxerui::agentkit::ArtifactRef artifact, huxerui::agentkit::PartId file, std::string diff);
 
+std::optional<huxerui::View> RenderWorkspacePatchReview(const huxerui::agentkit::ArtifactPreview& preview,
+    std::shared_ptr<huxerui::agentkit::Conversation> conversation, huxerui::State<huxerui::agentkit::AgentChatDraftSources> draft,
+    std::function<void(std::string, std::string)> open_editor = {});
+
 std::optional<huxerui::View> RenderWorkspaceChangeReview(const huxerui::agentkit::ArtifactPreview& preview,
     std::shared_ptr<huxerui::agentkit::Conversation> conversation, std::shared_ptr<huxerui::agentkit::AgentRuntime> runtime,
     std::optional<CodeWorkspace> workspace, std::optional<huxerui::File> evidence);

@@ -72,7 +72,8 @@ struct ChatCompletionsOptions {
   /// Output mode available to schema-bound model turns.
   ChatOutputFormat output_format = ChatOutputFormat::Text;
   /// Exchange tool requests and results as JSON in chat messages for endpoints without native function calling.
-  /// The adapter buffers each tool turn and supports one call per turn in this mode.
+  /// The adapter buffers each tool turn and supports one call per turn in this mode. A completed plain-text
+  /// response can be displayed as the final reply. Tool requests require a complete JSON object.
   bool tools_via_json = false;
   /// Time limits for receiving successive stream events.
   ModelStreamTimeouts stream_timeouts;

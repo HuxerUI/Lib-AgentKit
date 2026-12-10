@@ -490,6 +490,44 @@ bool MatchesLocalFileVersion(const File& file, std::string_view expected) {
   return current && current->version == expected;
 }
 
+bool CanVerifyLocalFileResult(const kit::ToolCallSnapshot& call) {
+  return IsLocalFileTool(call.tool.id) && !call.reconciliation && call.issued_targets && !call.issued_targets->empty() &&
+      (call.state == kit::ToolCallState::ResultUnknown || call.state == kit::ToolCallState::PartiallyApplied) &&
+      std::ranges::all_of(*call.issued_targets, [](const auto& target) {
+        return !target.expected || target.expected->version.starts_with("local:");
+      });
+}
+
+kit::Async<kit::ToolExecutionResult> VerifyLocalFileResult(kit::ToolCallSnapshot call, std::string evidence) {
+  using Result = kit::AgentResult<kit::ToolExecutionResult>;
+  co_return co_await huxerui::RunWorker([](kit::ToolCallSnapshot call, std::string evidence) -> Result {
+    if (!CanVerifyLocalFileResult(call)) return Fail<kit::ToolExecutionResult>(kit::ErrorCode::InvalidArgument, "No local targets to verify");
+    std::vector<kit::ResourceEffect> effects;
+    std::size_t applied = 0;
+    for (const auto& target : *call.issued_targets) {
+      auto path = ResolvePath(target.target.value);
+      if (!path.Succeeded()) return Result::Failure(path.Error());
+      std::error_code error;
+      const auto observed = FileVersion(path.Value(), target.target, error);
+      const auto prior = std::ranges::find(call.effects, target.target, &kit::ResourceEffect::resource);
+      const bool known = prior != call.effects.end() && prior->state == kit::ResourceEffectState::Applied;
+      if (error || observed != (known ? prior->after : target.expected))
+        return Fail<kit::ToolExecutionResult>(kit::ErrorCode::ResultUnknown, "A target differs from its recorded version. Its result is still unknown.");
+      if (known) {
+        effects.push_back(*prior);
+        ++applied;
+      } else {
+        effects.push_back({.resource = target.target, .state = kit::ResourceEffectState::Unchanged,
+            .before = target.expected, .after = observed});
+      }
+    }
+    const auto outcome = !applied ? kit::ToolOutcome::Failed :
+        applied == effects.size() ? kit::ToolOutcome::Succeeded : kit::ToolOutcome::PartiallyApplied;
+    return Result::Success({.outcome = outcome, .effects = std::move(effects),
+        .reason = kit::AgentError{.code = kit::ErrorCode::InvalidState, .message = std::move(evidence)}});
+  }, std::move(call), std::move(evidence));
+}
+
 LocalFileAccess::LocalFileAccess(File temporary_directory)
     : task_files_(temporary_directory.Child("ganwork-task-files")) {}
 

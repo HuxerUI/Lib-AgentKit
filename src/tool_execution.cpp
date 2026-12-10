@@ -281,6 +281,8 @@ Async<ToolResult> RuntimeState::ExecuteTool(RunId id, ToolRef ref, ToolRequest r
   if (!pinned) co_return stale();
   const auto current = [&]() { return !ref.catalog || ResolveTool(ref) == pinned; };
   const auto& definition = *pinned;
+  if (run.view.trigger == RunTrigger::Regenerate && definition.effect != ToolEffect::Read)
+    co_return failure(ToolCallState::Denied, Error(ErrorCode::PermissionDenied, "Regeneration is read-only"));
   if (session.fork_branch && !session.fork_branch->isolated && ExternalEffect(definition.effect)) {
     co_return failure(ToolCallState::Denied, Error(ErrorCode::PermissionDenied, "A shared comparison workspace may only stage candidate artifacts"));
   }

@@ -1,4 +1,6 @@
 import http.server
+import base64
+import hashlib
 import json
 import os
 import pathlib
@@ -7,6 +9,9 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 
 def tool_list():
@@ -138,7 +143,7 @@ def verify(executable, fixture, legacy, local=False):
                 if method == "initialize":
                     assert request["params"]["protocolVersion"] == "2025-11-25", "Wrong legacy initialization version"
                     body = {"jsonrpc": "2.0", "id": request["id"], "result": {
-                        "protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
+                        "protocolVersion": "2025-11-25", "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                         "serverInfo": {"name": "Release fixture", "version": "1"},
                     }}
                     self.respond(json.dumps(body).encode(), headers=(("Mcp-Session-Id", "release-fixture"),))
@@ -160,6 +165,16 @@ def verify(executable, fixture, legacy, local=False):
                 assert request["params"]["arguments"] == {}, "Wrong MCP tool arguments"
                 (fixture / "mcp-called").touch()
                 result = {"content": [], "structuredContent": {"release_count": 7}}
+            elif method == "resources/read":
+                uri = "notes://release/checklist"
+                assert request["params"]["uri"] == uri
+                assert legacy or self.headers["Mcp-Name"] == uri
+                result = {"contents": [{"uri": uri, "mimeType": "text/plain", "text": "Local release policy fixture"}]}
+            elif method == "prompts/get":
+                assert request["params"]["name"] == "release_checklist"
+                assert request["params"]["arguments"] == {"stage": "draft"}
+                assert legacy or self.headers["Mcp-Name"] == "release_checklist"
+                result = {"messages": [{"role": "user", "content": {"type": "text", "text": "Local draft checklist fixture"}}]}
             else:
                 raise ValueError(f"Unexpected MCP method {method}")
             if not legacy:
@@ -176,6 +191,23 @@ def verify(executable, fixture, legacy, local=False):
             if "response_format" in request:
                 delta = {"content": '{"route":"answer"}'}
                 reason = "stop"
+            elif any("Load the release context." in str(message.get("content")) for message in history):
+                tool_data = json.dumps([message for message in history if message["role"] == "tool"])
+                if "Local draft checklist fixture" in tool_data:
+                    delta = {"content": "The MCP resource and prompt were received."}
+                    reason = "stop"
+                else:
+                    settings = json.loads((fixture / "settings.json").read_text(encoding="utf-8"))
+                    args = {"server": settings["mcp_servers"][0]["id"]}
+                    if "Local release policy fixture" in tool_data:
+                        args.update(operation="prompt", name="release_checklist", arguments={"stage": "draft"})
+                    else:
+                        args.update(operation="resource", name="notes://release/checklist")
+                    tool = next(entry["function"] for entry in request["tools"]
+                                if entry["function"]["description"].startswith("Discover MCP servers"))
+                    delta = {"tool_calls": [{"index": 0, "id": "release-context-" + args["operation"], "type": "function",
+                                             "function": {"name": tool["name"], "arguments": json.dumps(args)}}]}
+                    reason = "tool_calls"
             elif any(message["role"] == "tool" for message in history):
                 if '"release_count":7' in json.dumps(history).replace("\\", "").replace(" ", ""):
                     delta = {"content": "The MCP fixture reports seven releases."}
@@ -224,7 +256,7 @@ def verify(executable, fixture, legacy, local=False):
         rows = [json.loads(line) for line in (fixture / "mcp-writes.jsonl").read_text(encoding="utf-8").splitlines()]
         assert len(rows) == 2 and len({row["id"] for row in rows}) == 2 and all(row["revision"] == 2 for row in rows)
         return 0
-    expected = ["tools/list", "tools/call"]
+    expected = ["tools/list", "tools/call", "resources/read", "prompts/get"]
     if legacy:
         expected = ["initialize", "notifications/initialized"] + expected
     if calls != expected:
@@ -232,9 +264,95 @@ def verify(executable, fixture, legacy, local=False):
     return 0
 
 
+def verify_oauth(executable):
+    events = []
+    registration = {}
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            pass
+
+        def reply(self, status, payload, headers=()):
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json")
+            for name, value in headers:
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+        def do_GET(self):
+            route = urllib.parse.urlsplit(self.path)
+            events.append(route.path)
+            if route.path == "/resource-metadata":
+                self.reply(200, {"resource": base + "/mcp", "authorization_servers": [base + "/issuer"]})
+            elif route.path == "/.well-known/oauth-authorization-server/issuer":
+                self.reply(200, {"issuer": base + "/issuer", "authorization_endpoint": base + "/authorize",
+                                 "token_endpoint": base + "/token", "authorization_response_iss_parameter_supported": True,
+                                 "code_challenge_methods_supported": ["S256"]})
+            elif route.path == "/authorize":
+                args = dict(urllib.parse.parse_qsl(route.query))
+                assert args["resource"] == base + "/mcp" and args["scope"] == "read"
+                assert args["response_type"] == "code" and args["client_id"] == "ganwork-fixture"
+                assert args["code_challenge_method"] == "S256"
+                assert args["redirect_uri"].startswith("http://127.0.0.1:")
+                registration.update(args)
+                callback = {"state": args["state"], "code": "fixture-code", "iss": base + "/issuer"}
+                for invalid in ({"state": "wrong"}, {"iss": ""}, {"iss": base + "/wrong"}):
+                    try:
+                        urllib.request.urlopen(args["redirect_uri"] + "?" + urllib.parse.urlencode({**callback, **invalid}), timeout=5)
+                        raise AssertionError("OAuth accepted an invalid callback")
+                    except urllib.error.HTTPError as error:
+                        assert error.code == 400
+                with urllib.request.urlopen(args["redirect_uri"] + "?" + urllib.parse.urlencode(callback), timeout=5) as response:
+                    assert response.status == 200
+                self.reply(200, {})
+            else:
+                self.reply(404, {})
+
+        def do_POST(self):
+            events.append(self.path)
+            if self.path == "/token":
+                form = dict(urllib.parse.parse_qsl(self.rfile.read(int(self.headers["Content-Length"])).decode()))
+                digest = hashlib.sha256(form["code_verifier"].encode()).digest()
+                assert base64.urlsafe_b64encode(digest).decode().rstrip("=") == registration["code_challenge"]
+                assert form["code"] == "fixture-code" and form["resource"] == base + "/mcp"
+                assert form["grant_type"] == "authorization_code" and form["client_id"] == "ganwork-fixture"
+                assert form["redirect_uri"] == registration["redirect_uri"]
+                self.reply(200, {"token_type": "Bearer", "access_token": "fixture-oauth-token"})
+            elif self.path == "/mcp" and not self.headers.get("Authorization"):
+                self.reply(401, {}, (("WWW-Authenticate", f'Bearer resource_metadata="{base}/resource-metadata", scope="read"'),))
+            elif self.path == "/mcp":
+                assert self.headers["Authorization"] == "Bearer fixture-oauth-token"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"jsonrpc":"2.0","id":"fixture","result":{"resultType":"complete"}}\n\n')
+            elif self.path == "/redirect":
+                self.reply(307, {}, (("Location", base + "/redirect-target"),))
+            else:
+                self.reply(404, {})
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        base = f"http://127.0.0.1:{server.server_port}"
+        worker = threading.Thread(target=server.serve_forever)
+        worker.start()
+        try:
+            result = subprocess.run([executable, "--mcp-oauth", base], timeout=30)
+        finally:
+            server.shutdown()
+            worker.join()
+    if result.returncode:
+        return result.returncode
+    assert events == ["/mcp", "/resource-metadata", "/.well-known/oauth-authorization-server/issuer",
+                      "/authorize", "/token", "/mcp", "/redirect"], events
+    return 0
+
+
 if __name__ == "__main__":
     if sys.argv[1] == "--peer":
         sys.exit(stdio_peer(sys.argv[2] == "legacy"))
+    if len(sys.argv) == 3 and sys.argv[2] == "--oauth":
+        sys.exit(verify_oauth(sys.argv[1]))
     local = len(sys.argv) == 3 and sys.argv[2] == "--stdio"
     for legacy in (False, True):
         with tempfile.TemporaryDirectory(prefix="GanWork MCP ") as directory:

@@ -9,6 +9,11 @@
 namespace huxerui::agentkit::detail {
 namespace {
 
+constexpr std::string_view json_tool_retry_instruction =
+    "\n\nThe previous response could not be parsed. Return exactly one JSON object with either "
+    "\"tool\" and \"arguments\" for an offered tool, or \"answer\" with your final reply. "
+    "Use the tool results already provided and continue from there.";
+
 void RecordContextLabels(RunSnapshot& run, std::vector<std::string> labels) {
   for (auto& label : labels) {
     if (std::ranges::find(run.context_labels, label) == run.context_labels.end())
@@ -196,6 +201,8 @@ Async<Round> ReadRound(RuntimeState& state, SessionData& session, RunExecution& 
   if (error) {
     auto stopped = co_await reader->StopAsync();
     static_cast<void>(stopped);
+    if (error->provider_code == InvalidJsonToolResponse &&
+        (!round.text.empty() || !round.calls.empty() || round.structured)) error->provider_code.reset();
     co_return AgentResult<Round>::Failure(std::move(*error));
   }
   if (!round.finished) co_return Fail<Round>(ErrorCode::ProtocolError, "Model stream ended without its finish event");
@@ -229,6 +236,13 @@ bool AtTokenBudget(const RunExecution& run, const Budget& budget) {
   if (!budget.tokens) return false;
   const auto input = run.view.usage.input_tokens;
   return input >= *budget.tokens || run.view.usage.output_tokens >= *budget.tokens - input;
+}
+
+bool CanRetryJsonToolResponse(RuntimeState& state, const RunExecution& run, const AgentError& error, bool retrying) {
+  if (retrying || error.code != ErrorCode::ProtocolError || error.provider_code != InvalidJsonToolResponse ||
+      run.stop.stop_requested() || (run.deadline && state.Now() >= *run.deadline)) return false;
+  const auto budget = state.RunBudget(run);
+  return !AtTokenBudget(run, budget) && run.view.usage.model_turns < budget.model_turns.value_or(32);
 }
 
 AgentError ContextWindowError(std::string message) {
@@ -844,6 +858,7 @@ Async<ModelReply> RuntimeState::RunHostModel(RunId id, ModelInput input) {
   }
 
   const auto before = run.view.usage;
+  bool retrying_json_response = false;
   for (;;) {
     if (!run.pending_calls.empty()) {
       auto dispatched = co_await DriveToolTurn(id);
@@ -889,6 +904,7 @@ Async<ModelReply> RuntimeState::RunHostModel(RunId id, ModelInput input) {
           request.tools.push_back(std::move(tool));
       }
     }
+    if (retrying_json_response && !request.tools.empty()) request.instructions += json_tool_retry_instruction;
     auto compacted = co_await CompactModelRequest(*this, session, run, model, request, inherited_items, input.instruction, authorized_at);
     if (run.stop.stop_requested()) co_return Fail<ModelReply>(ErrorCode::AlreadyClosed, "Run closed");
     if (!compacted.Succeeded()) co_return Result::Failure(compacted.Error());
@@ -908,10 +924,15 @@ Async<ModelReply> RuntimeState::RunHostModel(RunId id, ModelInput input) {
     if (run.stop.stop_requested()) co_return Fail<ModelReply>(ErrorCode::AlreadyClosed, "Run closed");
     auto response = co_await ReadRound(*this, session, run, model, std::move(request), authorized_at);
     if (!response.Succeeded()) {
+      if (CanRetryJsonToolResponse(*this, run, response.Error(), retrying_json_response)) {
+        retrying_json_response = true;
+        continue;
+      }
       SealMessage(session, run, MessageState::Interrupted);
       Persist(session);
       co_return Result::Failure(response.Error());
     }
+    retrying_json_response = false;
     auto round = std::move(response).Value();
     if ((run.delegate || !run.delegations.empty()) && OverTokenBudget(run, RunBudget(run)))
       co_return Fail<ModelReply>(ErrorCode::BudgetExceeded, "Run exceeded its token budget");
@@ -1071,6 +1092,7 @@ Task<void> RuntimeState::DriveModelConversation(RunId id) {
   auto& session = sessions.at(run.view.session);
   const auto& agent = agents.at(run.view.agent.id);
   const auto& model = *ResolveModel(run.view.model);
+  bool retrying_json_response = false;
   while (!run.stop.stop_requested()) {
     if ((run.deadline && Now() >= *run.deadline)) { Stop(run, RunEndReason::Deadline); co_return; }
     if (!run.pending_calls.empty()) {
@@ -1128,6 +1150,7 @@ Task<void> RuntimeState::DriveModelConversation(RunId id) {
       if (auto delegation = DelegationTool(run)) available.push_back(std::move(*delegation));
       request.tools = available;
     }
+    if (retrying_json_response && !request.tools.empty()) request.instructions += json_tool_retry_instruction;
     auto compacted = co_await CompactModelRequest(*this, session, run, model, request, inherited_items, run.input.text, authorized_at);
     if (run.stop.stop_requested()) co_return;
     if (!compacted.Succeeded()) { FailRun(*this, run, compacted.Error()); co_return; }
@@ -1150,7 +1173,15 @@ Task<void> RuntimeState::DriveModelConversation(RunId id) {
     if (!committed.Succeeded()) { FailRun(*this, run, committed.Error()); co_return; }
     auto response = co_await ReadRound(*this, session, run, model, std::move(request), authorized_at);
     if (run.stop.stop_requested()) co_return;
-    if (!response.Succeeded()) { FailRun(*this, run, response.Error()); co_return; }
+    if (!response.Succeeded()) {
+      if (CanRetryJsonToolResponse(*this, run, response.Error(), retrying_json_response)) {
+        retrying_json_response = true;
+        continue;
+      }
+      FailRun(*this, run, response.Error());
+      co_return;
+    }
+    retrying_json_response = false;
     auto round = std::move(response).Value();
     if ((run.delegate || !run.delegations.empty()) && OverTokenBudget(run, RunBudget(run))) {
       FailRun(*this, run, Error(ErrorCode::BudgetExceeded, "Run exceeded its token budget"));

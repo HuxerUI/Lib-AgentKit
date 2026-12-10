@@ -66,6 +66,12 @@ struct AgentChatImageLoader {
 /// It runs synchronously during rendering. Return an empty result to use the default assistant avatar.
 using AgentChatModelAvatar = std::function<std::optional<Image>(const ModelProviderRef&, Color)>;
 
+/// @brief Optional application toolbar below a completed reply in a chat with Run activity enabled.
+///
+/// The first argument owns the visible reply and its exact message version. The second argument
+/// regenerates the answer through Conversation::RegenerateAsync(). It is empty when regeneration is unavailable.
+using AgentChatReplyActions = std::function<View(std::shared_ptr<const Message>, std::function<void()>)>;
+
 /// @brief Display text and exact source slices for a composer quote or side-chat conclusion.
 struct AgentChatCitation {
   /// First source slice in reading order.
@@ -138,6 +144,8 @@ struct AgentChatDraftSources {
   bool send_as_new_task = false;
   /// Retained staged attachment entries in display order.
   std::vector<std::shared_ptr<const AgentChatAttachment>> attachments;
+  /// An explicitly selected context source and its display label, independent of the message quote.
+  std::optional<AgentChatCitation> context;
   /// Compares the stored fields for equality.
   bool operator==(const AgentChatDraftSources&) const = default;
 };

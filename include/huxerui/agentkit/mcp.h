@@ -67,6 +67,9 @@ struct McpToolCatalogOptions {
   McpToolExchange exchange;
   /// Host policy that validates and binds each discovered tool.
   McpToolBinder bind;
+  /// Trusted server label shown on interactive requests. A nonempty label enables forms and makes these tools
+  /// serial so each request can own the Run's input wait. Leave empty when the host cannot present MCP forms.
+  std::string form_server_label;
 };
 
 /// @brief Adapter that publishes MCP tools through AgentRuntime's dynamic catalog.

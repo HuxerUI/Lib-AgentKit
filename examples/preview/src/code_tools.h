@@ -20,6 +20,7 @@ inline bool IsCodePatchTool(const huxerui::agentkit::ToolId& id) {
 }
 
 bool IsWorkspaceTool(const huxerui::agentkit::ToolId& id);
+bool IsWorkspaceReadTool(const huxerui::agentkit::ToolId& id);
 
 std::vector<huxerui::agentkit::ToolId> WorkspaceModelTools(bool tests_configured);
 
@@ -45,6 +46,8 @@ struct CodeFileText {
 };
 
 huxerui::agentkit::Async<CodeEditorFile> OpenCodeEditorFile(CodeWorkspace workspace, std::string path);
+huxerui::Task<void> WatchWorkspaceSources(std::shared_ptr<huxerui::agentkit::AgentRuntime> runtime,
+    std::shared_ptr<huxerui::agentkit::Conversation> conversation, CodeWorkspace workspace);
 huxerui::agentkit::AgentResult<void> EditCodeBuffer(
     CodeEditorDrafts& drafts, CodeEditorFile& file, std::string text);
 

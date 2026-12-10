@@ -52,6 +52,11 @@ huxerui::agentkit::AgentResult<std::string> LocalDirectory(const huxerui::File& 
 
 bool MatchesLocalFileVersion(const huxerui::File& file, std::string_view expected);
 
+bool CanVerifyLocalFileResult(const huxerui::agentkit::ToolCallSnapshot& call);
+
+huxerui::agentkit::Async<huxerui::agentkit::ToolExecutionResult> VerifyLocalFileResult(
+    huxerui::agentkit::ToolCallSnapshot call, std::string evidence);
+
 huxerui::agentkit::ToolResourceResolver LocalFileResources(std::shared_ptr<CodeWorkspaces> workspaces);
 
 bool IsLocalPageArtifact(const huxerui::agentkit::ArtifactRef& artifact);

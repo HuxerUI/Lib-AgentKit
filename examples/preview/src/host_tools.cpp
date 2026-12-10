@@ -15,6 +15,8 @@ std::optional<huxerui::StringResource> HostToolLabel(const huxerui::agentkit::To
 
 #ifdef _WIN32
 #include "preview_json.h"
+#include "ssh_workspace.h"
+#include "windows_process.h"
 
 #include <huxerui/clipboard.h>
 #include <huxerui/huxerui.h>
@@ -111,7 +113,7 @@ std::wstring PowerShellCommand(const fs::path& executable, std::string_view comm
   return L"\"" + executable.wstring() + L"\" -NoLogo -NoProfile -NonInteractive -OutputFormat Text -EncodedCommand " + encoded;
 }
 
-std::vector<wchar_t> PowerShellEnvironment() {
+std::vector<wchar_t> ProcessEnvironment() {
   constexpr std::wstring_view names[]{L"APPDATA", L"CommonProgramFiles", L"COMSPEC", L"HOMEDRIVE", L"HOMEPATH", L"LOCALAPPDATA",
       L"NUMBER_OF_PROCESSORS", L"OS", L"PATH", L"PATHEXT", L"PROCESSOR_ARCHITECTURE", L"ProgramData", L"ProgramFiles",
       L"ProgramFiles(x86)", L"SystemDrive", L"SystemRoot", L"TEMP", L"TMP", L"USERNAME", L"USERPROFILE", L"WINDIR"};
@@ -142,7 +144,7 @@ struct ProcessPipe {
         SetHandleInformation(read.value, HANDLE_FLAG_INHERIT, 0);
   }
 
-  bool Drain() {
+  bool Drain(std::size_t max_output) {
     std::array<char, 8192> buffer{};
     DWORD available = 0;
     if (!PeekNamedPipe(read.value, nullptr, 0, nullptr, &available, nullptr))
@@ -151,13 +153,115 @@ struct ProcessPipe {
     DWORD count = 0;
     if (!ReadFile(read.value, buffer.data(), std::min(available, static_cast<DWORD>(buffer.size())), &count, nullptr))
       return GetLastError() == ERROR_BROKEN_PIPE;
-    constexpr std::size_t max_output = 16 << 10;
     const auto keep = std::min<std::size_t>(count, max_output - text.size());
     text.append(buffer.data(), keep);
     truncated |= keep < count;
     return true;
   }
 };
+
+HANDLE OpenProcessInput(SECURITY_ATTRIBUTES& inherit, std::string_view bytes) {
+  if (bytes.empty()) return CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  std::array<wchar_t, MAX_PATH> temporary{};
+  const auto length = GetTempPathW(static_cast<DWORD>(temporary.size()), temporary.data());
+  if (!length || length >= temporary.size()) return INVALID_HANDLE_VALUE;
+  const auto path = fs::path(temporary.data()) / Wide("ganwork-ssh-" + kit::NewCommandId().value + ".stdin");
+  Handle file{CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_DELETE, &inherit, CREATE_NEW,
+      FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr)};
+  if (file.value == INVALID_HANDLE_VALUE) return INVALID_HANDLE_VALUE;
+  DWORD written = 0;
+  if (!WriteFile(file.value, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr) || written != bytes.size() ||
+      !SetFilePointerEx(file.value, {}, nullptr, FILE_BEGIN)) return INVALID_HANDLE_VALUE;
+  return std::exchange(file.value, nullptr);
+}
+
+struct ProcessResult {
+  DWORD code;
+  std::string output;
+  std::string errors;
+  bool truncated;
+};
+
+kit::AgentResult<ProcessResult> RunNativeProcess(const fs::path& executable, std::wstring line, const std::wstring& directory,
+    std::chrono::seconds timeout, const std::function<bool()>& stopped, std::string_view stdin_bytes = {},
+    std::size_t output_limit = 16 << 10) {
+  const auto failed = [](std::string message) { return Fail<ProcessResult>(kit::ErrorCode::ProviderFailure, std::move(message)); };
+  const auto unknown = [](std::string message) { return Fail<ProcessResult>(kit::ErrorCode::ResultUnknown, std::move(message)); };
+  const auto cancelled = [] { return Fail<ProcessResult>(kit::ErrorCode::AlreadyClosed, "The process was cancelled before dispatch"); };
+  if (stopped()) return cancelled();
+  Handle job{CreateJobObjectW(nullptr, nullptr)};
+  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+  if (!job.value || !SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
+    return failed("Could not supervise the process");
+  SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+  Handle input{OpenProcessInput(inherit, stdin_bytes)};
+  ProcessPipe output, errors;
+  if (input.value == INVALID_HANDLE_VALUE || !output.Open(inherit) || !errors.Open(inherit))
+    return failed("Could not open process streams");
+  SIZE_T size = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+  std::vector<std::byte> storage(size);
+  auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+  if (!InitializeProcThreadAttributeList(attributes, 1, 0, &size))
+    return failed("Could not prepare process streams");
+  struct Attributes {
+    LPPROC_THREAD_ATTRIBUTE_LIST value;
+    ~Attributes() { DeleteProcThreadAttributeList(value); }
+  } cleanup{attributes};
+  HANDLE streams[]{input.value, output.write.value, errors.write.value};
+  if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, streams, sizeof(streams), nullptr, nullptr))
+    return failed("Could not attach process streams");
+
+  auto environment = ProcessEnvironment();
+  STARTUPINFOEXW startup{};
+  startup.StartupInfo.cb = sizeof(startup);
+  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  startup.StartupInfo.hStdInput = input.value;
+  startup.StartupInfo.hStdOutput = output.write.value;
+  startup.StartupInfo.hStdError = errors.write.value;
+  startup.lpAttributeList = attributes;
+  if (stopped()) return cancelled();
+  PROCESS_INFORMATION process{};
+  if (!CreateProcessW(executable.c_str(), line.data(), nullptr, nullptr, TRUE,
+          EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
+          environment.data(), directory.empty() ? nullptr : directory.c_str(), &startup.StartupInfo, &process))
+    return failed("Could not start the process");
+  Handle child{process.hProcess};
+  Handle thread{process.hThread};
+  if (!AssignProcessToJobObject(job.value, child.value)) {
+    TerminateProcess(child.value, 1);
+    return failed("Could not attach the process to its job");
+  }
+  if (stopped()) return cancelled();
+  if (ResumeThread(thread.value) == static_cast<DWORD>(-1))
+    return failed("Could not resume the process");
+
+  const auto deadline = std::chrono::steady_clock::now() + timeout;
+  for (;;) {
+    if (stopped() || std::chrono::steady_clock::now() >= deadline)
+      return unknown("The process stopped before completion. Check its effects before retrying.");
+    if (!output.Drain(output_limit) || !errors.Drain(16 << 10)) return unknown("Could not read the process streams");
+    const auto wait = WaitForSingleObject(child.value, 15);
+    if (wait == WAIT_OBJECT_0) break;
+    if (wait != WAIT_TIMEOUT) return unknown("Could not confirm process completion");
+  }
+  TerminateJobObject(job.value, 1);
+  for (std::size_t chunk = 0; chunk < output_limit / 8192 + 8; ++chunk) {
+    if (!output.Drain(output_limit) || !errors.Drain(16 << 10)) return unknown("Could not read final process output");
+  }
+  if (stopped()) return unknown("Process authorization changed. Check its effects before retrying.");
+  DWORD code = 0;
+  if (!GetExitCodeProcess(child.value, &code)) return unknown("Could not confirm the process exit code");
+  return kit::AgentResult<ProcessResult>::Success({code, CleanText(std::move(output.text)), CleanText(std::move(errors.text)),
+      output.truncated || errors.truncated});
+}
+
+Execution ProcessFailure(const kit::AgentError& error) {
+  return error.code == kit::ErrorCode::AlreadyClosed ? Cancelled() :
+      ProcessError(error.message, error.code == kit::ErrorCode::ResultUnknown);
+}
 
 Execution ExecutePowerShell(Json plan, std::stop_token stop, std::shared_ptr<LocalFileAccess> access) {
   const auto revision = plan.at("revision").get<std::string>();
@@ -173,84 +277,19 @@ Execution ExecutePowerShell(Json plan, std::stop_token stop, std::shared_ptr<Loc
   const auto resolved = LocalDirectory(directory);
   if (!resolved.Succeeded() || resolved.Value() != folder)
     return ProcessError("The approved PowerShell working directory is unavailable or changed", false);
-
   const auto executable = PowerShellPath();
   if (!executable) return ProcessError("Windows PowerShell is unavailable", false);
   auto line = PowerShellCommand(*executable, plan.at("command").get<std::string>());
   if (line.empty()) return ProcessError("Could not encode the PowerShell command", false);
-
-  Handle job{CreateJobObjectW(nullptr, nullptr)};
-  JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
-  limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-  if (!job.value || !SetInformationJobObject(job.value, JobObjectExtendedLimitInformation, &limits, sizeof(limits)))
-    return ProcessError("Could not supervise the PowerShell process", false);
-  SECURITY_ATTRIBUTES inherit{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
-  Handle input{CreateFileW(L"NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, &inherit,
-      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
-  ProcessPipe output, errors;
-  if (input.value == INVALID_HANDLE_VALUE || !output.Open(inherit) || !errors.Open(inherit))
-    return ProcessError("Could not open PowerShell streams", false);
-  SIZE_T size = 0;
-  InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
-  std::vector<std::byte> storage(size);
-  auto* attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-  if (!InitializeProcThreadAttributeList(attributes, 1, 0, &size))
-    return ProcessError("Could not prepare PowerShell streams", false);
-  struct Attributes {
-    LPPROC_THREAD_ATTRIBUTE_LIST value;
-    ~Attributes() { DeleteProcThreadAttributeList(value); }
-  } cleanup{attributes};
-  HANDLE streams[]{input.value, output.write.value, errors.write.value};
-  if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, streams, sizeof(streams), nullptr, nullptr))
-    return ProcessError("Could not attach PowerShell streams", false);
-
-  auto environment = PowerShellEnvironment();
-  STARTUPINFOEXW startup{};
-  startup.StartupInfo.cb = sizeof(startup);
-  startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-  startup.StartupInfo.hStdInput = input.value;
-  startup.StartupInfo.hStdOutput = output.write.value;
-  startup.StartupInfo.hStdError = errors.write.value;
-  startup.lpAttributeList = attributes;
-  if (stopped()) return Cancelled();
-  PROCESS_INFORMATION process{};
-  if (!CreateProcessW(executable->c_str(), line.data(), nullptr, nullptr, TRUE,
-          EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED,
-          environment.data(), Wide(folder).c_str(), &startup.StartupInfo, &process))
-    return ProcessError("Could not start Windows PowerShell", false);
-  Handle child{process.hProcess};
-  Handle thread{process.hThread};
-  if (!AssignProcessToJobObject(job.value, child.value)) {
-    TerminateProcess(child.value, 1);
-    return ProcessError("Could not attach PowerShell to its process job", false);
-  }
-  if (stopped()) return Cancelled();
-  if (ResumeThread(thread.value) == static_cast<DWORD>(-1))
-    return ProcessError("Could not resume PowerShell", false);
-
-  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(plan.at("timeout_seconds").get<int>());
-  for (;;) {
-    if (stopped() || std::chrono::steady_clock::now() >= deadline)
-      return ProcessError("PowerShell stopped before completion. Check its effects before retrying.", true);
-    if (!output.Drain() || !errors.Drain()) return ProcessError("Could not read the PowerShell process streams", true);
-    const auto wait = WaitForSingleObject(child.value, 15);
-    if (wait == WAIT_OBJECT_0) break;
-    if (wait != WAIT_TIMEOUT) return ProcessError("Could not confirm PowerShell completion", true);
-  }
-  TerminateJobObject(job.value, 1);
-  for (int chunk = 0; chunk < 8; ++chunk) {
-    if (!output.Drain() || !errors.Drain()) return ProcessError("Could not read final PowerShell output", true);
-  }
-  if (stopped()) return ProcessError("PowerShell authorization changed. Check its effects before retrying.", true);
-  DWORD code = 0;
-  if (!GetExitCodeProcess(child.value, &code)) return ProcessError("Could not confirm the PowerShell exit code", true);
-  auto stdout_text = CleanText(std::move(output.text));
-  auto stderr_text = CleanText(std::move(errors.text));
+  auto executed = RunNativeProcess(*executable, std::move(line), Wide(folder),
+      std::chrono::seconds(plan.at("timeout_seconds").get<int>()), stopped);
+  if (!executed.Succeeded()) return ProcessFailure(executed.Error());
+  auto [code, stdout_text, stderr_text, truncated] = std::move(executed).Value();
   const auto summary = "PowerShell exited with code " + std::to_string(code);
   // The command finished and its exit status is known. Keep its diagnostics available to the model.
   kit::ToolExecutionResult result{.outcome = kit::ToolOutcome::Succeeded,
       .model_value = DecodeJson(Json{{"exit_code", code}, {"stdout", stdout_text}, {"stderr", stderr_text},
-          {"truncated", output.truncated || errors.truncated}}),
+          {"truncated", truncated}}),
       .blocks = {{kit::BlockId{kit::NewCommandId().value}, kit::TextBlock{summary, false}}}};
   result.blocks.push_back({{kit::NewCommandId().value}, kit::TextBlock{folder + "\n" + plan.at("command").get<std::string>(), false}});
   if (!stdout_text.empty()) result.blocks.push_back({{kit::NewCommandId().value}, kit::TextBlock{std::move(stdout_text), false}});
@@ -511,6 +550,57 @@ kit::JsonSchema Schema(Json properties, const char* required) {
 }
 
 } // namespace
+
+kit::AgentResult<Json> RequestSshWorkspace(const SshWorkspace& workspace, Json request, std::stop_token stop,
+    const std::function<bool()>& access_changed) {
+  if (workspace.host.empty() || workspace.host.size() > 250 || workspace.host.starts_with('-') ||
+      !std::ranges::all_of(workspace.host, [](unsigned char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+            ch == '@' || ch == '.' || ch == '_' || ch == '-';
+      }) || workspace.root.empty() || workspace.root.size() > 4096 || workspace.root.find('\0') != std::string::npos) {
+    return Fail<Json>(kit::ErrorCode::InvalidArgument, "Enter a valid SSH host alias and remote directory");
+  }
+  std::array<wchar_t, MAX_PATH> system{};
+  const auto length = GetSystemDirectoryW(system.data(), static_cast<UINT>(system.size()));
+  if (!length || length >= system.size()) return Fail<Json>(kit::ErrorCode::Unsupported, "Windows OpenSSH is unavailable");
+  const auto executable = fs::path(std::wstring_view(system.data(), length)) / L"OpenSSH" / L"ssh.exe";
+  auto line = QuoteWindowsArgument(executable.wstring());
+  std::array<wchar_t, 32768> profile{};
+  const auto profile_length = GetEnvironmentVariableW(L"USERPROFILE", profile.data(), static_cast<DWORD>(profile.size()));
+  if (profile_length && profile_length < profile.size()) {
+    const auto config = fs::path(std::wstring_view(profile.data(), profile_length)) / L".ssh" / L"config";
+    std::error_code error;
+    if (fs::is_regular_file(config, error)) line += L" -F " + QuoteWindowsArgument(config.wstring());
+  }
+  std::string remote = "python3 -c '";
+  for (const char ch : SshWorkspaceProtocol()) {
+    if (ch == '\'') remote += "'\\''";
+    else remote += ch;
+  }
+  remote += '\'';
+  line += L" -oBatchMode=yes -oStrictHostKeyChecking=yes -oConnectTimeout=8 -oConnectionAttempts=1"
+      L" -oForwardAgent=no -oClearAllForwardings=yes -oPermitLocalCommand=no -oRequestTTY=no -T -- " +
+      QuoteWindowsArgument(Wide(workspace.host)) + L" " + QuoteWindowsArgument(Wide(remote));
+  request["root"] = workspace.root;
+  request["identity"] = workspace.identity;
+  const auto encoded = request.dump();
+  if (encoded.size() > (1U << 20)) return Fail<Json>(kit::ErrorCode::InvalidArgument, "The SSH request is too large");
+  const bool command = request.at("op") == "run";
+  const bool file_batch = request.at("op") == "read_files";
+  auto response = RunNativeProcess(executable, std::move(line), {}, command ? 140s : file_batch ? 90s : 20s,
+      [&] { return stop.stop_requested() || (access_changed && access_changed()); }, encoded, (file_batch ? 16U : 2U) << 20);
+  if (!response.Succeeded()) return kit::AgentResult<Json>::Failure(response.Error());
+  const auto& output = response.Value();
+  if (output.code != 0 || output.truncated) return Fail<Json>(kit::ErrorCode::ResultUnknown,
+      output.errors.empty() ? "SSH closed without a complete response" : output.errors);
+  auto result = Json::parse(output.output, nullptr, false);
+  if (!result.is_object() || !result.contains("ok") || !result.at("ok").is_boolean())
+    return Fail<Json>(kit::ErrorCode::ResultUnknown, "The SSH host returned an invalid workspace response");
+  if (!result.at("ok").get<bool>())
+    return Fail<Json>(kit::ErrorCode::ProviderFailure, result.value("error", std::string{"The SSH workspace request failed"}));
+  if (!result.contains("value")) return Fail<Json>(kit::ErrorCode::ResultUnknown, "The SSH workspace response is incomplete");
+  return kit::AgentResult<Json>::Success(std::move(result.at("value")));
+}
 
 bool WebSearchConfiguration::Available() const {
   if (key.empty() || key.size() > 1024 || std::ranges::any_of(key, [](unsigned char ch) { return ch <= 32 || ch >= 127; }))
