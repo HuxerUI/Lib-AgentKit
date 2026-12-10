@@ -214,8 +214,16 @@ Task<void> RuntimeState::Notify() {
   notifying = false;
 }
 
-AgentResult<const CommandRecord*> RuntimeState::Find(const PrincipalId& user, const CommandId& command,
-                                                     const CommandInput& input) const {
+Async<const CommandRecord*> RuntimeState::Find(const PrincipalId& user, const CommandId& command,
+                                               const CommandInput& input) {
+  if (command.value.empty()) co_return Fail<const CommandRecord*>(ErrorCode::InvalidArgument, "A command ID is required");
+  auto loaded = co_await LoadCommand(user, command);
+  if (!loaded.Succeeded()) co_return AgentResult<const CommandRecord*>::Failure(loaded.Error());
+  co_return FindLoadedCommand(user, command, input);
+}
+
+AgentResult<const CommandRecord*> RuntimeState::FindLoadedCommand(const PrincipalId& user, const CommandId& command,
+    const CommandInput& input) const {
   if (command.value.empty()) return Fail<const CommandRecord*>(ErrorCode::InvalidArgument, "A command ID is required");
   const auto it = commands.find({user, command});
   if (it == commands.end()) {
@@ -435,6 +443,7 @@ Async<void> AgentRuntime::StartAsync() {
     state->runs.clear();
     state->commands.clear();
     state->saved_sessions.clear();
+    state->unloaded_sessions.clear();
     state->ephemeral_sessions.clear();
     state->session_events.clear();
     state->projects.clear();

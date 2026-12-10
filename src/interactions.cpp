@@ -9,12 +9,12 @@ namespace {
 AgentError ClosedRun() { return Error(ErrorCode::AlreadyClosed, "Target run has ended"); }
 
 template<class T>
-std::optional<AgentResult<Receipt<T>>> Replay(RuntimeState& state, const PrincipalId& user,
+Task<std::optional<AgentResult<Receipt<T>>>> Replay(RuntimeState& state, const PrincipalId& user,
                                               const CommandId& command, const CommandInput& key) {
-  auto prior = state.Find(user, command, key);
-  if (!prior.Succeeded()) return AgentResult<Receipt<T>>::Failure(prior.Error());
-  if (prior.Value()) return state.ReceiptFor<T>(user, command);
-  return {};
+  auto prior = co_await state.Find(user, command, key);
+  if (!prior.Succeeded()) co_return AgentResult<Receipt<T>>::Failure(prior.Error());
+  if (prior.Value()) co_return state.ReceiptFor<T>(user, command);
+  co_return std::nullopt;
 }
 
 } // namespace
@@ -199,7 +199,7 @@ Async<Receipt<InteractionConsumed>> RuntimeState::Submit(std::shared_ptr<Runtime
   const CommandInput key = rendered ? rendered->key : CommandInput{.operation = Operation::Submit, .session = id, .reply = reply};
   const bool approved = rendered && rendered->approved;
   if (!approved) {
-    if (auto prior = Replay<InteractionConsumed>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+    if (auto prior = co_await Replay<InteractionConsumed>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   }
   if (reply.id.value.empty() || !reply.expected_version) {
     co_return Fail<Receipt<InteractionConsumed>>(ErrorCode::InvalidArgument, "Interaction ID and revision are required");
@@ -299,7 +299,7 @@ Async<Receipt<RunSteered>> RuntimeState::Steer(std::shared_ptr<RuntimeState> sel
   const CommandInput key = rendered ? rendered->key : CommandInput{.operation = Operation::Steer, .session = id, .run = expected, .input = input};
   const bool approved = rendered && rendered->approved;
   if (!approved) {
-    if (auto prior = Replay<RunSteered>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+    if (auto prior = co_await Replay<RunSteered>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   }
   auto valid = self->CheckInput(input, true);
   if (!valid.Succeeded()) co_return AgentResult<Receipt<RunSteered>>::Failure(valid.Error());
@@ -331,7 +331,7 @@ Async<Receipt<RunSteered>> RuntimeState::Steer(std::shared_ptr<RuntimeState> sel
     if (!gate.Value()) co_return co_await self->ReplayReceipt(self->ReceiptFor<RunSteered>(user, command));
   }
   if (!approved) {
-    if (auto prior = Replay<RunSteered>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+    if (auto prior = co_await Replay<RunSteered>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   }
   auto& run = found->second;
   if (Terminal(run.view.state)) co_return AgentResult<Receipt<RunSteered>>::Failure(ClosedRun());
@@ -371,7 +371,7 @@ Async<CommandReceipt> RuntimeState::Cancel(std::shared_ptr<RuntimeState> self, S
   auto access = co_await self->WithSession(id, user, Capability::ReadSession);
   if (!access.Succeeded()) co_return AgentResult<CommandReceipt>::Failure(access.Error());
   CommandInput key{.operation = Operation::Cancel, .session = id, .run = target};
-  if (auto prior = Replay<std::monostate>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+  if (auto prior = co_await Replay<std::monostate>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   auto& session = self->sessions.at(id);
   auto found = self->runs.find(target);
   if (found == self->runs.end() || found->second.view.session != id) {
@@ -381,7 +381,7 @@ Async<CommandReceipt> RuntimeState::Cancel(std::shared_ptr<RuntimeState> self, S
   permit.target.run = target;
   access = co_await self->Require(std::move(permit));
   if (!access.Succeeded()) co_return AgentResult<CommandReceipt>::Failure(access.Error());
-  if (auto prior = Replay<std::monostate>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+  if (auto prior = co_await Replay<std::monostate>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   auto& run = found->second;
   if (Terminal(run.view.state) || run.view.state == RunState::Cancelling) {
     co_return AgentResult<CommandReceipt>::Failure(ClosedRun());

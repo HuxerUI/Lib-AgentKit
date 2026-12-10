@@ -668,7 +668,7 @@ Async<CommandReceipt> RuntimeState::ReconcileTool(CommandId command, SessionId i
   CommandInput key{.operation = Operation::ReconcileTool, .session = id, .run = run_id,
       .reconciliation = ToolReconciliation{call_id, result.outcome, std::move(result.existing_artifacts),
           std::move(result.effects), std::move(result.reason)}};
-  auto duplicate = Find(user.Value(), command, key);
+  auto duplicate = co_await Find(user.Value(), command, key);
   if (!duplicate.Succeeded()) co_return Result::Failure(duplicate.Error());
   if (duplicate.Value()) co_return co_await ReplayReceipt(ReceiptFor<std::monostate>(user.Value(), command));
   if (storage_error && session.retention == SessionRetention::Stored) co_return Result::Failure(*storage_error);

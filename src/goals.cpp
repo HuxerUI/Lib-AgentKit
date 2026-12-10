@@ -265,7 +265,15 @@ Async<std::optional<GoalSnapshot>> RuntimeState::ReadGoal(SessionId id, Principa
   std::vector<RunId> readable_runs;
   for (const auto& id : result.runs) {
     auto run = runs.find(id);
-    if (run == runs.end()) continue;
+    if (run == runs.end()) {
+      const auto owner = std::ranges::find_if(unloaded_sessions, [&](const auto& entry) {
+        return std::ranges::find(entry.second.directory.runs, id) != entry.second.directory.runs.end();
+      });
+      if (owner != unloaded_sessions.end() &&
+          (co_await Require(CollaborationAccess(actor.Value(), Capability::ReadSession, sessions.at(owner->first)))).Succeeded())
+        readable_runs.push_back(id);
+      continue;
+    }
     const auto& target = sessions.at(run->second.view.session);
     const auto* image = Published(target);
     if (!image) continue;
@@ -360,7 +368,7 @@ Async<Receipt<GoalUpdated>> RuntimeState::UpdateGoal(SessionId id, PrincipalId p
   if (!readable.Succeeded()) co_return GoalReceipt::Failure(readable.Error());
   auto& session = sessions.at(id);
   const CommandInput key{.operation = Operation::Goal, .session = id, .run = bound.value_or(RunId{}), .goal = input};
-  auto check = Find(principal, command, key);
+  auto check = co_await Find(principal, command, key);
   if (!check.Succeeded()) co_return GoalReceipt::Failure(check.Error());
   if (check.Value() && !approved) co_return co_await ReplayReceipt(ReceiptFor<GoalUpdated>(principal, command));
   auto lookup = [&]() -> AgentResult<StoredGoal*> {
@@ -411,7 +419,7 @@ Async<Receipt<GoalUpdated>> RuntimeState::UpdateGoal(SessionId id, PrincipalId p
   }
   actor = GoalParty(*this, principal, id, bound, capability, approved.has_value());
   if (!actor.Succeeded()) co_return GoalReceipt::Failure(actor.Error());
-  check = Find(principal, command, key);
+  check = co_await Find(principal, command, key);
   if (!check.Succeeded()) co_return GoalReceipt::Failure(check.Error());
   if (check.Value() && !approved) co_return co_await ReplayReceipt(ReceiptFor<GoalUpdated>(principal, command));
   target = lookup();
@@ -667,7 +675,7 @@ Async<Receipt<InteractionConsumed>> RuntimeState::ApproveGoal(SessionId id, Goal
     CommandId command, InteractionReply reply) {
   const auto replay = [&]() -> Async<Receipt<InteractionConsumed>> {
     CommandInput key{.operation = Operation::Submit, .session = id, .reply = reply};
-    auto found = Find(user, command, key);
+    auto found = co_await Find(user, command, key);
     if (!found.Succeeded()) co_return AgentResult<Receipt<InteractionConsumed>>::Failure(found.Error());
     if (found.Value()) co_return co_await ReplayReceipt(ReceiptFor<InteractionConsumed>(user, command));
     co_return Fail<Receipt<InteractionConsumed>>(ErrorCode::AlreadyClosed, "Goal approval is no longer active");
@@ -783,7 +791,7 @@ Async<std::optional<Receipt<InteractionConsumed>>> RuntimeState::CheckGoalComple
   }
   const CommandInput submitted{.operation = Operation::Submit, .session = id, .reply = reply};
   if (decision) {
-    auto replay = Find(job.actor.principal, *decision, submitted);
+    auto replay = co_await Find(job.actor.principal, *decision, submitted);
     if (!replay.Succeeded()) co_return Result::Failure(replay.Error());
     if (replay.Value()) {
       auto receipt = co_await ReplayReceipt(ReceiptFor<InteractionConsumed>(job.actor.principal, *decision));

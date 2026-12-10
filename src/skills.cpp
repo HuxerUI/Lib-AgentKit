@@ -229,7 +229,7 @@ Async<Resources> RuntimeState::LoadAndActivateSkill(RunExecution& run, SkillActi
 
   const auto command = SkillCommand(run.view.id, activation);
   CommandInput key{.operation = Operation::ActivateSkill, .session = session.summary.id, .run = run.view.id, .skill = activation};
-  auto prior = Find(run.principal, command, key);
+  auto prior = co_await Find(run.principal, command, key);
   if (!prior.Succeeded()) co_return AgentResult<Resources>::Failure(prior.Error());
   if (!prior.Value()) {
     const auto revision = access_revision;

@@ -4,12 +4,12 @@ namespace huxerui::agentkit::detail {
 namespace {
 
 template<class T>
-std::optional<AgentResult<Receipt<T>>> Replay(RuntimeState& state, const ActionParty& actor,
+Task<std::optional<AgentResult<Receipt<T>>>> Replay(RuntimeState& state, const ActionParty& actor,
                                              const CommandId& command, const CommandInput& input) {
-  auto entry = state.Find(actor.principal, command, input);
-  if (!entry.Succeeded()) return AgentResult<Receipt<T>>::Failure(entry.Error());
-  if (entry.Value()) return state.ReceiptFor<T>(actor.principal, command);
-  return {};
+  auto entry = co_await state.Find(actor.principal, command, input);
+  if (!entry.Succeeded()) co_return AgentResult<Receipt<T>>::Failure(entry.Error());
+  if (entry.Value()) co_return state.ReceiptFor<T>(actor.principal, command);
+  co_return std::nullopt;
 }
 
 const SendInput& Payload(const SessionMessageRequest& request) {
@@ -168,6 +168,8 @@ Async<CollaborationRecord> RuntimeState::ReadMessage(CollaborationMessageId id, 
   using Result = AgentResult<CollaborationRecord>;
   auto actor = Actor(bound, capability);
   if (!actor.Succeeded()) co_return Result::Failure(actor.Error());
+  auto loaded = co_await LoadCollaboration(id);
+  if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
   auto found = FindMessage(id);
   if (!found || found->second.summary.from.principal != actor.Value().principal) {
     co_return Fail<CollaborationRecord>(ErrorCode::NotFound, "Message unavailable");
@@ -228,6 +230,8 @@ Async<Receipt<MessageAccepted>> RuntimeState::SendMessage(CommandId command, Ses
   }
   auto readable = co_await Require(CollaborationAccess(actor.Value(), Capability::DiscoverSession, session));
   if (!readable.Succeeded()) co_return Result::Failure(readable.Error());
+  auto loaded = co_await LoadSession(request.to);
+  if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
   if (bound) {
     const auto& agent = agents.at(actor.Value().agent->id);
     if (std::ranges::find(agent.collaboration_targets, session.summary.agent.id) == agent.collaboration_targets.end()) {
@@ -236,7 +240,7 @@ Async<Receipt<MessageAccepted>> RuntimeState::SendMessage(CommandId command, Ses
   }
   CommandInput key{.operation = Operation::SendMessage, .session = request.to, .run = bound.value_or(RunId{}), .delivery = request};
   if (!approved) {
-    if (auto replay = Replay<MessageAccepted>(*this, actor.Value(), command, key)) co_return co_await ReplayReceipt(std::move(*replay));
+    if (auto replay = co_await Replay<MessageAccepted>(*this, actor.Value(), command, key)) co_return co_await ReplayReceipt(std::move(*replay));
   }
   std::vector<Capability> confirmation;
   auto permitted = co_await CheckOperation(CollaborationAccess(actor.Value(), Capability::SendMessage, session), confirmation, approved);
@@ -271,6 +275,8 @@ Async<Receipt<MessageAccepted>> RuntimeState::SendMessage(CommandId command, Ses
     if (!access.Succeeded()) co_return Result::Failure(access.Error());
   }
   if (request.related) {
+    auto loaded = co_await LoadCollaboration(*request.related);
+    if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
     auto related = FindMessage(*request.related);
     if (!related || related->second.summary.from.principal != actor.Value().principal ||
         (related->first != request.to && related->second.summary.from.session != request.to)) {
@@ -284,7 +290,7 @@ Async<Receipt<MessageAccepted>> RuntimeState::SendMessage(CommandId command, Ses
   if (!actor.Succeeded()) co_return Result::Failure(actor.Error());
   if (actor.Value().principal != principal) co_return Fail<Receipt<MessageAccepted>>(ErrorCode::PermissionDenied, "The acting principal changed");
   if (!approved) {
-    if (auto replay = Replay<MessageAccepted>(*this, actor.Value(), command, key)) co_return co_await ReplayReceipt(std::move(*replay));
+    if (auto replay = co_await Replay<MessageAccepted>(*this, actor.Value(), command, key)) co_return co_await ReplayReceipt(std::move(*replay));
   }
   if (session.summary.lifecycle != SessionLifecycle::Open || session.summary.binding_revision != agent_revision) {
     co_return Fail<Receipt<MessageAccepted>>(ErrorCode::Conflict, "Target session changed");
@@ -352,7 +358,7 @@ Async<Receipt<MessageAccepted>> RuntimeState::StartMessage(CommandId command, Co
   auto& entry = target.collaboration.at(id);
   CommandInput key{.operation = Operation::StartRequest, .session = target_id, .message = id};
   if (!approved) {
-    if (auto prior = Replay<MessageAccepted>(*this, actor.Value(), command, key)) co_return co_await ReplayReceipt(std::move(*prior));
+    if (auto prior = co_await Replay<MessageAccepted>(*this, actor.Value(), command, key)) co_return co_await ReplayReceipt(std::move(*prior));
   }
   const auto* work = Work(entry.record);
   if (!work || entry.record.summary.delivery != DeliveryState::Queued) {
@@ -392,7 +398,7 @@ Async<Receipt<MessageAccepted>> RuntimeState::StartMessage(CommandId command, Co
     }
   }
   if (!approved) {
-    if (auto prior = Replay<MessageAccepted>(*this, actor.Value(), command, key)) co_return co_await ReplayReceipt(std::move(*prior));
+    if (auto prior = co_await Replay<MessageAccepted>(*this, actor.Value(), command, key)) co_return co_await ReplayReceipt(std::move(*prior));
   }
   auto current = Actor({}, Capability::StartSessionRun);
   if (!current.Succeeded() || current.Value().principal != actor.Value().principal) {
@@ -541,7 +547,7 @@ Async<Receipt<MessageAccepted>> RuntimeState::ReplyMessage(CommandId command, Co
   CommandInput key{.operation = Operation::Reply, .session = target.summary.id, .run = bound.value_or(RunId{}),
                    .message = id, .final_reply = reply};
   if (!approved) {
-    if (auto prior = Replay<MessageAccepted>(*this, actor.Value(), command, key)) co_return co_await ReplayReceipt(std::move(*prior));
+    if (auto prior = co_await Replay<MessageAccepted>(*this, actor.Value(), command, key)) co_return co_await ReplayReceipt(std::move(*prior));
   }
   const auto* work = Work(record);
   if (!work || record.outcome || record.summary.delivery != DeliveryState::Delivered) {
@@ -590,7 +596,7 @@ Async<Receipt<MessageAccepted>> RuntimeState::ReplyMessage(CommandId command, Co
   if (!actor.Succeeded()) co_return Result::Failure(actor.Error());
   if (actor.Value().principal != principal) co_return Fail<Receipt<MessageAccepted>>(ErrorCode::PermissionDenied, "The acting principal changed");
   if (!approved) {
-    if (auto prior = Replay<MessageAccepted>(*this, actor.Value(), command, key)) co_return co_await ReplayReceipt(std::move(*prior));
+    if (auto prior = co_await Replay<MessageAccepted>(*this, actor.Value(), command, key)) co_return co_await ReplayReceipt(std::move(*prior));
   }
   if (target.summary.binding_revision != target_binding) {
     co_return Fail<Receipt<MessageAccepted>>(ErrorCode::Conflict, "The receiving session changed");
@@ -629,7 +635,7 @@ Async<CommandReceipt> RuntimeState::WithdrawMessage(CommandId command, Collabora
   }
   CommandInput key{.operation = Operation::WithdrawMessage, .session = session.summary.id,
                    .run = bound.value_or(RunId{}), .message = id};
-  if (auto prior = Replay<std::monostate>(*this, actor.Value(), command, key)) co_return co_await ReplayReceipt(std::move(*prior));
+  if (auto prior = co_await Replay<std::monostate>(*this, actor.Value(), command, key)) co_return co_await ReplayReceipt(std::move(*prior));
   if (entry.record.summary.delivery != DeliveryState::Queued && entry.record.summary.delivery != DeliveryState::AwaitingApproval) {
     co_return Fail<CommandReceipt>(ErrorCode::AlreadyClosed, "The message has already taken effect");
   }

@@ -103,6 +103,7 @@ public:
     auto ranges = Json::array();
     for (auto& read : reads) {
       ranges.push_back({{"collection", std::move(read.collection)}, {"after", std::move(read.after)}, {"limit", read.limit}});
+      if (read.key) ranges.back()["key"] = std::move(*read.key);
     }
     auto reply = co_await Request(database_, "load", std::move(ranges));
     if (!reply.Succeeded()) co_return kit::AgentResult<kit::StoreImage>::Failure(reply.Error());

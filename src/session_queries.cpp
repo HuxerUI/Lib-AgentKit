@@ -207,19 +207,25 @@ std::shared_ptr<const SessionSnapshot> RuntimeState::Snapshot(const SessionData&
   for (auto& call : result.tools) {
     if (call.output_message && !output_messages.contains(call.output_message->message)) call.output_message.reset();
   }
+  const auto add_message = [&](const CollaborationSummary& stored) {
+    if (stored.to != session.summary.id || stored.from.principal != user) return;
+    auto summary = stored;
+    if (summary.from.session && !visible_sessions.contains({user, *summary.from.session})) {
+      summary.from.session.reset();
+      summary.from.run.reset();
+      summary.from.agent.reset();
+      summary.from.call.reset();
+    }
+    result.inbox.push_back(std::move(summary));
+  };
   for (const auto& [other_id, other] : sessions) {
+    if (other_id != session.summary.id && !visible_sessions.contains({user, other_id})) continue;
     const auto* image = Published(other);
-    if (!image || (other_id != session.summary.id && !visible_sessions.contains({user, other_id}))) continue;
-    for (const auto& [id, entry] : image->collaboration) {
-      auto summary = entry.record.summary;
-      if (summary.to != session.summary.id || summary.from.principal != user) continue;
-      if (summary.from.session && !visible_sessions.contains({user, *summary.from.session})) {
-        summary.from.session.reset();
-        summary.from.run.reset();
-        summary.from.agent.reset();
-        summary.from.call.reset();
-      }
-      result.inbox.push_back(std::move(summary));
+    if (!image) continue;
+    if (const auto cold = unloaded_sessions.find(other_id); cold != unloaded_sessions.end()) {
+      for (const auto& reply : cold->second.directory.outgoing_replies) add_message(reply);
+    } else {
+      for (const auto& [id, entry] : image->collaboration) add_message(entry.record.summary);
     }
   }
   std::erase_if(result.interactions, [&](const auto& item) { return item.recipient != user; });
@@ -288,6 +294,11 @@ Async<void> RuntimeState::WithSession(SessionId id, PrincipalId bound, Capabilit
     visible_sessions.erase({bound, id});
     co_return access;
   }
+  auto loaded = co_await LoadSession(id);
+  if (!loaded.Succeeded()) co_return loaded;
+  user = User();
+  if (!user.Succeeded()) co_return AgentResult<void>::Failure(user.Error());
+  if (user.Value() != bound) co_return Fail<void>(ErrorCode::PermissionDenied, "The acting principal changed");
   if (epoch != access_revision) co_return Fail<void>(ErrorCode::Conflict, "Conversation access changed while checking permissions");
   published = Published(it->second);
   if (!published || published->summary.lifecycle == SessionLifecycle::Deleting) {
@@ -689,6 +700,8 @@ Async<HistoryPage> RuntimeState::ReadHistory(SessionId id, HistoryQuery query, s
   }
   auto readable = co_await Require(CollaborationAccess(actor.Value(), Capability::ReadSession, found->second));
   if (!readable.Succeeded()) co_return AgentResult<HistoryPage>::Failure(readable.Error());
+  auto loaded = co_await LoadSession(id);
+  if (!loaded.Succeeded()) co_return AgentResult<HistoryPage>::Failure(loaded.Error());
   auto selections = co_await VisibleSelections(id, actor.Value().principal);
   if (!selections.Succeeded()) co_return AgentResult<HistoryPage>::Failure(selections.Error());
   const bool selection_visible = origin.kind != SessionOriginKind::SideChat ||
@@ -750,7 +763,7 @@ Async<PendingInteractionPage> RuntimeState::ListPending(InteractionFilter filter
   if (!offset.Succeeded()) co_return AgentResult<PendingInteractionPage>::Failure(offset.Error());
   for (const auto& [id, session] : sessions) {
     const auto* published = Published(session);
-    if (!published || (filter.session && *filter.session != id) ||
+    if (!published || !published->summary.pending_interactions || (filter.session && *filter.session != id) ||
         (filter.project && filter.project != published->summary.project)) continue;
     auto access = co_await WithSession(id, user.Value(), Capability::ReadSession);
     if (!access.Succeeded()) continue;
@@ -827,6 +840,8 @@ Async<CommandProgress> RuntimeState::ReadCommand(CommandLookup lookup, std::opti
       co_return Fail<CommandProgress>(ErrorCode::Conflict, "Approval version changed");
     }
   }
+  auto loaded = co_await LoadCommand(user.Value(), id);
+  if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
   const auto it = commands.find({user.Value(), id});
   if (it == commands.end()) {
     auto project_command = FindProjectCommand(user.Value(), id, true);
@@ -874,6 +889,8 @@ Async<CommandProgress> RuntimeState::ReadCommand(CommandLookup lookup, std::opti
     std::optional<SessionId> result_session;
     if (const auto* created = std::get_if<SessionCreated>(&*projection.result)) result_session = created->session;
     if (const auto* message = std::get_if<MessageAccepted>(&*projection.result)) {
+      auto loaded = co_await LoadCollaboration(message->message);
+      if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
       auto delivered = FindMessage(message->message);
       if (delivered) result_session = delivered->first;
       else projection.result.reset();

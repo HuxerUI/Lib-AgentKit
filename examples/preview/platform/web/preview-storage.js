@@ -251,8 +251,10 @@ function createPreviewStorage() {
       case 'load':
         return transact(db, ['meta', 'records'], false, (store, read, finish) => {
           const records = store('records');
-          const pages = request.length ? request.map(({ collection, after, limit }) => {
-            const bounds = IDBKeyRange.bound([collection, after], [collection, []], true);
+          const pages = request.length ? request.map(({ collection, after, limit, key }) => {
+            const bounds = key === undefined
+              ? IDBKeyRange.bound([collection, after], [collection, []], true)
+              : IDBKeyRange.only([collection, key]);
             return limit ? records.getAll(bounds, limit) : records.getAll(bounds);
           }) : [records.getAll()];
           read([store('meta').get('revision'), ...pages],

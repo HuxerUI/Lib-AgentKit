@@ -21,6 +21,17 @@ const ArtifactRecord* ProjectArtifact(const RuntimeState& runtime, ProjectId id,
   return nullptr;
 }
 
+bool HasProjectArtifactType(const RuntimeState& runtime, const ProjectId& project, const ArtifactRef& ref,
+    const std::string& type) {
+  if (const auto* artifact = ProjectArtifact(runtime, project, ref)) return artifact->metadata.type == type;
+  for (const auto& [id, slot] : runtime.unloaded_sessions) {
+    if (slot.directory.summary.project != project || slot.directory.summary.lifecycle == SessionLifecycle::Deleting) continue;
+    auto entry = std::ranges::find(slot.directory.artifacts, ref, &StoredArtifactDirectory::ref);
+    if (entry != slot.directory.artifacts.end() && entry->available && entry->type == type) return true;
+  }
+  return false;
+}
+
 AgentResult<std::vector<SourceSlice>> TaskInputs(const RuntimeState& runtime, const ProjectData& project,
                                                   const ProjectTaskSnapshot& task) {
   auto inputs = task.spec.input.context;
@@ -45,8 +56,7 @@ AgentResult<std::vector<SourceSlice>> TaskInputs(const RuntimeState& runtime, co
     }
     for (const auto& type : edge.required_artifact_types) {
       auto chosen = std::ranges::find_if(upstream.outcome->artifacts, [&](const auto& ref) {
-        const auto* artifact = ProjectArtifact(runtime, project.id, ref);
-        return artifact && artifact->metadata.type == type;
+        return HasProjectArtifactType(runtime, project.id, ref, type);
       });
       if (chosen == upstream.outcome->artifacts.end()) {
         return Fail<std::vector<SourceSlice>>(ErrorCode::NotFound, "A required upstream artifact is unavailable");
@@ -316,6 +326,8 @@ Async<Receipt<TaskUpdated>> RuntimeState::UpdateProjectTask(ProjectId id, Comman
     if (start_session->summary.active_run) co_return Fail<Receipt<TaskUpdated>>(ErrorCode::Busy, "The claimant session is busy");
     auto permit = co_await Require(CollaborationAccess(actor.Value(), Capability::StartSessionRun, *start_session));
     if (!permit.Succeeded()) co_return TaskResult::Failure(permit.Error());
+    auto loaded = co_await LoadSession(*task.claimant);
+    if (!loaded.Succeeded()) co_return TaskResult::Failure(loaded.Error());
     permit = co_await AuthorizeGoalDispatch(*start_session, actor.Value(), task.attempt_goal);
     if (!permit.Succeeded()) co_return TaskResult::Failure(permit.Error());
     if (const auto origin = ActorGoal(actor.Value()); origin && task.spec.goal && task.attempt_goal != origin) {
@@ -338,6 +350,8 @@ Async<Receipt<TaskUpdated>> RuntimeState::UpdateProjectTask(ProjectId id, Comman
     }
     std::vector<SourceSlice> output;
     for (const auto& ref : artifacts) {
+      auto loaded = co_await LoadArtifact(ref.id);
+      if (!loaded.Succeeded()) co_return TaskResult::Failure(loaded.Error());
       const auto* artifact = ProjectArtifact(*this, id, ref);
       if (!artifact || (artifact->run != task.run && !ReceivedArtifact(actor.Value(), *artifact))) {
         co_return Fail<Receipt<TaskUpdated>>(ErrorCode::PermissionDenied, "Artifact was not produced or received by this attempt");

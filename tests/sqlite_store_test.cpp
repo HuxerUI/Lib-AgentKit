@@ -47,7 +47,9 @@ public:
 
   kit::Async<kit::Revision> CommitAsync(kit::StoreTransaction transaction) override {
     const bool inject = !multi_record_only_ || std::ranges::count_if(transaction.writes,
-        [](const kit::StoreWrite& write) { return !write.collection.starts_with("agentkit.session-events/"); }) > 1;
+        [](const kit::StoreWrite& write) {
+          return write.collection != "agentkit.session-directory" && !write.collection.starts_with("agentkit.session-events/");
+        }) > 1;
     auto result = co_await store_->CommitAsync(std::move(transaction));
     if (result.Succeeded() && inject && std::exchange(drop_, false)) {
       co_return kit::AgentResult<kit::Revision>::Failure(
@@ -264,12 +266,93 @@ huxerui::Task<void> VerifyColdEventAccess(kit::Conversation& session, LostReceip
   may_read = true;
 }
 
+huxerui::Task<void> VerifyColdReference(huxerui::File file, kit::SessionId parent, kit::SourceSlice source) {
+  auto store = std::make_shared<LostReceiptStore>(
+      Take(co_await agentkit_host::OpenSqliteSessionStoreAsync(file)), true);
+  auto runtime = RegisterRuntime(store, std::make_shared<CountingModel>());
+  Take(co_await runtime->StartAsync());
+  Check(store->loaded_ranges.size() == 1, "a settled reference source was loaded at startup");
+  kit::CreateSessionRequest request{
+      .options = {.agent = {"test.agent"}, .retention = kit::SessionRetention::Ephemeral},
+      .initial = kit::SendInput{.text = "Explain the selection"}, .side_chat = kit::SideChatSeed{parent, {source}}};
+  Take(co_await runtime->Sessions().CreateAsync(kit::NewCommandId(), std::move(request)));
+  Check(store->loaded_ranges.size() == 2 && store->loaded_ranges.back().size() == 1 &&
+        store->loaded_ranges.back().front().collection == "agentkit.session" &&
+        store->loaded_ranges.back().front().key == parent.value,
+        "resolving a reference did not load exactly its unopened source checkpoint");
+  Take(co_await runtime->CloseAsync());
+}
+
+std::shared_ptr<kit::AgentRuntime> ColdReplyRuntime(std::shared_ptr<kit::SessionStore> store, const kit::SessionId& source) {
+  auto runtime = RegisterRuntime(std::move(store), std::make_shared<CountingModel>());
+  Take(runtime->RegisterAgent({
+      .definition = {.ref = {{"test.collaboration"}, 1}, .display_name = "Collaboration", .model = {"test.model"},
+                     .collaboration_targets = {{"test.collaboration"}},
+                     .capabilities = {kit::Capability::SendMessage, kit::Capability::WaitForResult, kit::Capability::Reply}},
+      .run = [&source](kit::RunContext run, kit::RunInput input) -> kit::Async<kit::RunCompletion> {
+        if (input.work_request) {
+          Take(co_await run.Collaboration().ReplyAsync(kit::NewCommandId(), *input.work_request,
+              {.status = kit::ReplyStatus::Succeeded, .summary = "Source review"}));
+        } else if (input.input.text == "Ask the source") {
+          auto request = Take(co_await run.Collaboration().SendMessageAsync(kit::NewCommandId(), {
+              .to = source, .body = kit::WorkRequest{.input = {.text = "Review source"}, .request_start = true}}));
+          auto reply = Take(co_await run.Collaboration().WaitForReplyAsync(std::get<kit::MessageAccepted>(request.outcome).message));
+          Check(reply.end == kit::ReplyEnd::Received, "the fork did not receive the reply");
+        }
+        co_return kit::AgentResult<kit::RunCompletion>::Success({});
+      }}));
+  return runtime;
+}
+
+huxerui::Task<void> VerifyColdReply(huxerui::File file) {
+  kit::SessionId source;
+  kit::SessionId fork;
+  kit::CollaborationMessageId reply;
+  {
+    auto runtime = ColdReplyRuntime(Take(co_await agentkit_host::OpenSqliteSessionStoreAsync(file)), source);
+    Take(co_await runtime->StartAsync());
+    auto created = Take(co_await runtime->Sessions().CreateAsync(kit::NewCommandId(), {
+        .options = {.agent = {"test.collaboration"}}, .initial = kit::SendInput{.text = "Source history"}}));
+    source = std::get<kit::SessionCreated>(created.outcome).session;
+    auto original = Take(co_await runtime->Sessions().OpenAsync(source));
+    co_await Eventually([&] { return !original->Snapshot()->summary.active_run; }, "source run did not settle");
+    const auto history = original->Snapshot();
+    auto copied = Take(co_await runtime->Sessions().ForkAsync(kit::NewCommandId(), {
+        .from = {source, history->messages.front().ref.message, history->through_sequence},
+        .options = {.agent = {"test.collaboration"}}}));
+    fork = std::get<kit::SessionCreated>(copied.outcome).session;
+    auto conversation = Take(co_await runtime->Sessions().OpenAsync(fork));
+    Take(co_await conversation->SendAsync(kit::NewCommandId(), {.text = "Ask the source"}));
+    co_await Eventually([&] { return !conversation->Snapshot()->summary.active_run && !original->Snapshot()->summary.active_run; },
+        "the collaboration runs did not settle");
+    const auto snapshot = conversation->Snapshot();
+    Check(snapshot->inbox.size() == 1 && snapshot->inbox.front().from.session == source, "the fork did not display its reply");
+    reply = snapshot->inbox.front().id;
+    Take(co_await runtime->CloseAsync());
+  }
+  auto store = std::make_shared<LostReceiptStore>(
+      Take(co_await agentkit_host::OpenSqliteSessionStoreAsync(file)), true);
+  auto runtime = ColdReplyRuntime(store, source);
+  Take(co_await runtime->StartAsync());
+  auto conversation = Take(co_await runtime->Sessions().OpenAsync(fork));
+  const auto snapshot = conversation->Snapshot();
+  Check(snapshot->inbox.size() == 1 && snapshot->inbox.front().id == reply && snapshot->inbox.front().from.session == source,
+        "the fork lost the reply from its unopened source after restart");
+  Check(store->loaded_ranges.size() == 2 && store->loaded_ranges.back().front().key == fork.value,
+        "opening the fork loaded the source checkpoint to display a reply summary");
+  const auto record = Take(co_await runtime->Collaboration().ReadMessageAsync(reply));
+  Check(record.reply && record.reply->summary == "Source review" && store->loaded_ranges.size() == 3 &&
+        store->loaded_ranges.back().front().key == source.value, "reading the reply did not load its source checkpoint");
+  Take(co_await runtime->CloseAsync());
+}
+
 huxerui::Task<void> VerifyRuntimeReopen(huxerui::File file) {
   auto command = kit::NewCommandId();
   kit::CreateSessionRequest request{
       .options = {.agent = {"test.agent"}, .retention = kit::SessionRetention::Stored},
       .initial = kit::SendInput{.text = "Persistent title"}};
   kit::Receipt<kit::SessionCreated> first;
+  kit::SourceSlice source;
   kit::Sequence cursor = 0;
   std::vector<kit::SessionEvent> live;
   {
@@ -305,6 +388,7 @@ huxerui::Task<void> VerifyRuntimeReopen(huxerui::File file) {
     const auto& increment = std::get<kit::MessageDelta>(delta->body);
     const auto final = session->Snapshot();
     const auto& complete = final->messages.back();
+    source = {complete.ref, {}, kit::SourceTextRange{complete.blocks.front().id, 0, 5}};
     Check(increment.message == opened.ref && increment.block == opened.blocks.front().id &&
           std::get<kit::TextBlock>(opened.blocks.front().body).text + increment.utf8 ==
               std::get<kit::TextBlock>(complete.blocks.front().body).text &&
@@ -316,6 +400,7 @@ huxerui::Task<void> VerifyRuntimeReopen(huxerui::File file) {
     events.Reset();
     Take(co_await runtime->CloseAsync());
   }
+  co_await VerifyColdReference(file, std::get<kit::SessionCreated>(first.outcome).session, source);
   {
     auto store = std::make_shared<LostReceiptStore>(
         Take(co_await agentkit_host::OpenSqliteSessionStoreAsync(file)), true);
@@ -326,16 +411,19 @@ huxerui::Task<void> VerifyRuntimeReopen(huxerui::File file) {
           !may_read && request.capability == kit::Capability::ReadSession ? kit::AccessDecision::Deny : kit::AccessDecision::Allow});
     });
     Take(co_await runtime->StartAsync());
+    auto catalog = Take(co_await runtime->Sessions().ListAsync({}, {}));
     Check(store->loaded_ranges.size() == 1 && store->loaded_ranges.front().size() == 2 &&
-          std::ranges::none_of(store->loaded_ranges.front(),
-              [](const auto& read) { return read.collection.starts_with("agentkit.session-events/"); }),
-          "starting with completed sessions read their event journals");
-    auto original = Take(co_await runtime->Commands().ReadAsync(command));
+          store->loaded_ranges.front().front().collection == "agentkit.session-directory",
+          "listing completed sessions read their checkpoints");
     auto replay = Take(co_await runtime->Sessions().CreateAsync(command, request));
+    auto original = Take(co_await runtime->Commands().ReadAsync(command));
     Check(original.accepted.commit == replay.stamp.commit && replay.stamp.commit == first.stamp.commit,
           "reopen returned the original command receipt");
     const auto created = std::get<kit::SessionCreated>(replay.outcome);
-    auto catalog = Take(co_await runtime->Sessions().ListAsync({}, {}));
+    Check(store->loaded_ranges.size() == 2 && store->loaded_ranges.back().size() == 1 &&
+          store->loaded_ranges.back().front().collection == "agentkit.session" &&
+          store->loaded_ranges.back().front().key == created.session.value,
+          "replay did not locate the exact unopened checkpoint");
     auto history = Take(co_await runtime->Sessions().ReadHistoryAsync(created.session, {}));
     Check(catalog.sessions.size() == 1 && catalog.sessions.front().title == "Persistent title" &&
           history.messages.size() == 2 && history.messages.back().run == created.initial_run && model->starts == 0,
@@ -353,7 +441,7 @@ huxerui::Task<void> VerifyRuntimeReopen(huxerui::File file) {
       }
     }));
     co_await Eventually([&] { return replayed == live.size(); }, "SQLite did not replay the complete journal");
-    Check(store->loaded_ranges.size() == 2 && store->loaded_ranges.back().size() == 1 &&
+    Check(store->loaded_ranges.size() == 3 && store->loaded_ranges.back().size() == 1 &&
           store->loaded_ranges.back().front().collection == "agentkit.session-events/" + created.session.value &&
           store->loaded_ranges.back().front().limit == 256,
           "event replay did not load a bounded range from the selected session");
@@ -459,7 +547,8 @@ huxerui::Task<void> RecoverStreamingCheckpoint(huxerui::File file, const Streami
   auto model = std::make_shared<CountingModel>();
   auto runtime = RegisterRuntime(store, model);
   Take(co_await runtime->StartAsync());
-  Check(store->loaded_ranges.size() == 2 && store->loaded_ranges.back().size() == 1 &&
+  Check(store->loaded_ranges.size() == 3 && store->loaded_ranges[1].front().key == saved.session.value &&
+        store->loaded_ranges.back().size() == 1 &&
         store->loaded_ranges.back().front().collection == "agentkit.session-events/" + saved.session.value &&
         std::stoull(store->loaded_ranges.back().front().after) == saved.cursor - 2,
         "stream recovery did not seek to the saved checkpoint");
@@ -889,6 +978,10 @@ huxerui::Task<void> UseLegacyToolPlanFields(huxerui::File file, kit::SessionId s
   auto image = Take(co_await store->LoadAsync());
   const auto record = std::ranges::find(image.records, session.value, &kit::StoreValue::key);
   Check(record != image.records.end(), "approval checkpoint was not stored");
+  const auto directory = std::ranges::find_if(image.records, [&](const auto& row) {
+    return row.collection == "agentkit.session-directory" && row.key == session.value;
+  });
+  Check(directory != image.records.end(), "approval directory was not stored");
   const auto* begin = reinterpret_cast<const std::uint8_t*>(record->data.data());
   auto document = nlohmann::json::from_cbor(begin, begin + record->data.size());
   Check(document.at("schema") == 1, "session checkpoint did not use schema 1");
@@ -905,7 +998,8 @@ huxerui::Task<void> UseLegacyToolPlanFields(huxerui::File file, kit::SessionId s
   const auto cbor = nlohmann::json::to_cbor(document);
   const auto* bytes = reinterpret_cast<const std::byte*>(cbor.data());
   kit::StoreTransaction transaction{{kit::NewCommandId().value}, image.revision,
-      {{record->collection, record->key, record->revision, huxerui::Bytes(bytes, bytes + cbor.size())}}};
+      {{record->collection, record->key, record->revision, huxerui::Bytes(bytes, bytes + cbor.size())},
+       {directory->collection, directory->key, directory->revision, directory->data}}};
   Take(co_await store->CommitAsync(std::move(transaction)));
 }
 
@@ -1758,6 +1852,10 @@ huxerui::Task<void> UseLegacyReworkPlanField(huxerui::File file, kit::SessionId 
   auto image = Take(co_await store->LoadAsync());
   const auto row = std::ranges::find(image.records, session.value, &kit::StoreValue::key);
   Check(row != image.records.end(), "rework was not stored");
+  const auto directory = std::ranges::find_if(image.records, [&](const auto& entry) {
+    return entry.collection == "agentkit.session-directory" && entry.key == session.value;
+  });
+  Check(directory != image.records.end(), "rework directory was not stored");
   const auto* begin = reinterpret_cast<const std::uint8_t*>(row->data.data());
   auto document = nlohmann::json::from_cbor(begin, begin + row->data.size());
   unsigned converted = 0;
@@ -1773,7 +1871,8 @@ huxerui::Task<void> UseLegacyReworkPlanField(huxerui::File file, kit::SessionId 
   const auto cbor = nlohmann::json::to_cbor(document);
   const auto* bytes = reinterpret_cast<const std::byte*>(cbor.data());
   kit::StoreTransaction transaction{{kit::NewCommandId().value}, image.revision,
-      {{row->collection, row->key, row->revision, huxerui::Bytes(bytes, bytes + cbor.size())}}};
+      {{row->collection, row->key, row->revision, huxerui::Bytes(bytes, bytes + cbor.size())},
+       {directory->collection, directory->key, directory->revision, directory->data}}};
   Take(co_await store->CommitAsync(std::move(transaction)));
 }
 
@@ -4186,13 +4285,14 @@ huxerui::Task<void> ReopenWorkspaceFork(huxerui::File file, WorkspaceForkProbe& 
   Take(co_await runtime->CloseAsync());
   auto reopened = ForkRuntime(Take(co_await agentkit_host::OpenSqliteSessionStoreAsync(file)), probe);
   Take(co_await reopened->StartAsync());
+  auto use = co_await reopened->Sessions().CreateAsync(kit::NewCommandId(), {.options = {.agent = {"fork.agent"}, .workspace = retired}});
+  Check(!use.Succeeded() && use.Error().code == kit::ErrorCode::AlreadyClosed,
+        "an unopened source session hid a retired workspace");
   Take(co_await reopened->Sessions().AbandonWorkspaceForkAsync(abandoned, cleanup, retired));
   auto retry = co_await reopened->Sessions().ForkAsync(abandoned, cleanup);
   auto allocate = co_await reopened->Sessions().ForkAsync(kit::NewCommandId(), cleanup);
-  auto use = co_await reopened->Sessions().CreateAsync(kit::NewCommandId(), {.options = {.agent = {"fork.agent"}, .workspace = retired}});
   Check(!retry.Succeeded() && retry.Error().code == kit::ErrorCode::AlreadyClosed &&
-        !allocate.Succeeded() && allocate.Error().code == kit::ErrorCode::AlreadyClosed &&
-        !use.Succeeded() && use.Error().code == kit::ErrorCode::AlreadyClosed,
+        !allocate.Succeeded() && allocate.Error().code == kit::ErrorCode::AlreadyClosed,
         "a retired workspace or plan was reused after restart");
   Take(co_await reopened->CloseAsync());
 }
@@ -4255,6 +4355,7 @@ int main() {
       co_await VerifyStore(file);
       co_await VerifyRuntimeReopen(file);
     });
+    RunInApplication([&] { return VerifyColdReply(file); });
     StreamingCheckpoint streaming;
     RunInApplication([&] { return SaveStreamingCheckpoint(file, streaming); });
     RunInApplication([&] { return RecoverStreamingCheckpoint(file, streaming); });

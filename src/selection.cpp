@@ -70,6 +70,8 @@ Async<std::string> RuntimeState::ResolveSelection(SessionId id, ActionParty acto
   };
   auto allowed = co_await authorize(source->second);
   if (!allowed.Succeeded()) co_return Result::Failure(allowed.Error());
+  auto loaded = co_await LoadSession(id);
+  if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
   std::string text;
   if (const auto* ref = std::get_if<MessageRef>(&slice.source)) {
     if (!ref->version || !slice.parts.empty() ||
@@ -80,6 +82,8 @@ Async<std::string> RuntimeState::ResolveSelection(SessionId id, ActionParty acto
     if (origin != source) {
       allowed = co_await authorize(origin->second);
       if (!allowed.Succeeded()) co_return Result::Failure(allowed.Error());
+      loaded = co_await LoadSession(ref->session);
+      if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
     }
     const auto* image = published(source);
     const auto* original = published(origin);

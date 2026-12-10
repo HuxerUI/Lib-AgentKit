@@ -114,6 +114,24 @@ Async<Receipt<ForkReviewCreated>> RuntimeState::ReadComparisonCommand(const Comm
 Async<Receipt<ForkReviewCreated>> RuntimeState::CreateForkReview(CommandId command, ForkReviewRequest request,
     std::optional<RunId> bound, std::optional<OperationPlan> approved) {
   using Result = AgentResult<Receipt<ForkReviewCreated>>;
+  if (!unloaded_sessions.empty()) {
+    auto actor = Actor(bound, Capability::CreateComparison);
+    if (!actor.Succeeded()) co_return Result::Failure(actor.Error());
+    if (unloaded_sessions.contains(request.from.session)) {
+      auto allowed = co_await Require(CollaborationAccess(actor.Value(), Capability::ReadSession, sessions.at(request.from.session)));
+      if (!allowed.Succeeded()) co_return Result::Failure(allowed.Error());
+      auto loaded = co_await LoadSession(request.from.session);
+      if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
+    }
+    auto loaded = co_await LoadCommand(actor.Value().principal, command);
+    if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
+  }
+  co_return co_await CreateLoadedForkReview(std::move(command), std::move(request), std::move(bound), std::move(approved));
+}
+
+Async<Receipt<ForkReviewCreated>> RuntimeState::CreateLoadedForkReview(CommandId command, ForkReviewRequest request,
+    std::optional<RunId> bound, std::optional<OperationPlan> approved) {
+  using Result = AgentResult<Receipt<ForkReviewCreated>>;
   auto actor = co_await ProjectActor(request.project, bound, Capability::CreateComparison);
   if (!actor.Succeeded()) co_return Result::Failure(actor.Error());
   std::vector<Capability> confirmation;
@@ -147,7 +165,7 @@ Async<Receipt<ForkReviewCreated>> RuntimeState::CreateForkReview(CommandId comma
   auto replay_command = [&]() -> Async<std::optional<Receipt<ForkReviewCreated>>> {
     using Replay = AgentResult<std::optional<Receipt<ForkReviewCreated>>>;
     if (commands.contains({actor.Value().principal, command})) {
-      auto staged = Find(actor.Value().principal, command, key);
+      auto staged = FindLoadedCommand(actor.Value().principal, command, key);
       if (!staged.Succeeded()) co_return Replay::Failure(staged.Error());
       if (approved) {
         if (staged.Value()->progress.state != CommandState::Scheduled)
@@ -365,6 +383,8 @@ Async<void> RuntimeState::AbandonComparisonWorkspace(CommandId command, Workspac
   if (!options.store) co_return Fail<void>(ErrorCode::Unsupported, "Abandoning a candidate workspace requires durable storage");
   auto user = User();
   if (!user.Succeeded()) co_return AgentResult<void>::Failure(user.Error());
+  auto loaded = co_await LoadCommand(user.Value(), command);
+  if (!loaded.Succeeded()) co_return loaded;
   const auto key = std::pair{user.Value(), command};
   const auto found = commands.find(key);
   if (found == commands.end() || !found->second.input.comparison || !found->second.plan || !found->second.plan->comparison)
@@ -423,6 +443,8 @@ Async<std::vector<ForkReviewSummary>> RuntimeState::ListForkReviews(SessionId so
   if (!actor.Succeeded()) co_return Result::Failure(actor.Error());
   auto allowed = co_await Require(CollaborationAccess(actor.Value(), Capability::ReadSession, found->second));
   if (!allowed.Succeeded()) co_return Result::Failure(allowed.Error());
+  auto loaded = co_await LoadSession(source);
+  if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
   const auto* image = PublishedProject(project);
   if (!image) co_return Result::Success({});
   const auto revision = image->revision;
@@ -514,6 +536,10 @@ Async<ForkReviewSnapshot> RuntimeState::ReadForkReview(ForkReviewId id, std::opt
       allowed = co_await ValidateProjectSources(*project, actor.Value(), candidate.validation->evidence->sources);
       if (!allowed.Succeeded()) candidate.validation->evidence.reset();
     }
+    if (Active(candidate.state) && candidate.run && options.store) {
+      auto loaded = co_await LoadSession(candidate.session);
+      if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
+    }
     const auto session = sessions.find(candidate.session);
     const auto* current = session == sessions.end() ? nullptr : Published(session->second);
     if (!current || current->summary.lifecycle == SessionLifecycle::Deleting) continue;
@@ -531,10 +557,14 @@ Async<ForkReviewSnapshot> RuntimeState::ReadForkReview(ForkReviewId id, std::opt
   if (view.selected) {
     const auto candidate = std::ranges::find(visible, *view.selected, &ForkCandidate::id);
     const auto& adopted_in = PublishedProject(*project)->fork_adoptions;
-    const auto binding = adopted_in.find(id);
-    const auto target = binding == adopted_in.end() ? sessions.end() : sessions.find(binding->second.session);
-    const auto command = binding == adopted_in.end() ? commands.end() :
-        commands.find({binding->second.principal, binding->second.command});
+    const auto stored_binding = adopted_in.find(id);
+    const auto binding = stored_binding == adopted_in.end() ? std::nullopt : std::optional{stored_binding->second};
+    if (binding) {
+      auto loaded = co_await LoadCommand(binding->principal, binding->command);
+      if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
+    }
+    const auto target = binding ? sessions.find(binding->session) : sessions.end();
+    const auto command = binding ? commands.find({binding->principal, binding->command}) : commands.end();
     if (candidate == visible.end() || command == commands.end() || !command->second.input.adoption ||
         std::ranges::find(candidate->artifacts, command->second.input.adoption->candidate_artifact) == candidate->artifacts.end() ||
         target == sessions.end() ||

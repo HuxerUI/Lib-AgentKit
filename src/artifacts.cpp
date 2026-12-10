@@ -118,6 +118,8 @@ Async<StoredArtifact> RuntimeState::ReadArtifact(ArtifactRef ref, ActionParty ac
     auto readable = co_await ReadArtifact(ref, {.kind = ActionParty::Kind::User, .principal = user.Value()});
     if (!readable.Succeeded()) co_return readable;
   }
+  auto loaded = co_await LoadArtifact(ref.id);
+  if (!loaded.Succeeded()) co_return AgentResult<StoredArtifact>::Failure(loaded.Error());
   for (const auto& [id, session] : sessions) {
     const auto* image = Published(session);
     if (!image || image->summary.lifecycle == SessionLifecycle::Deleting || !FindArtifact(*image, ref)) continue;
@@ -483,6 +485,8 @@ Async<ArtifactImpact> RuntimeState::InspectArtifactImpact(ArtifactImpactQuery qu
   }
   auto actor = co_await ProjectAccess(query.project, bound, Capability::ReadProject);
   if (!actor.Succeeded()) co_return Result::Failure(actor.Error());
+  auto loaded = co_await LoadProjectSessions(query.project);
+  if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
   std::optional<SourceChange> recorded;
   std::optional<SharedContextRef> withdrawn_context;
   if (query.change_command) {
@@ -720,6 +724,11 @@ Async<std::vector<ArtifactRef>> RuntimeState::PublishArtifacts(
     std::optional<Revision> latest;
     const ArtifactRecord* previous = nullptr;
     if (draft.id) {
+      if (std::ranges::any_of(unloaded_sessions, [&](const auto& entry) {
+            return std::ranges::any_of(entry.second.directory.artifacts, [&](const auto& artifact) {
+              return artifact.ref.id == artifact_id;
+            });
+          })) co_return Fail<std::vector<ArtifactRef>>(ErrorCode::Conflict, "Artifact is registered in another session");
       for (const auto& [candidate_id, candidate] : sessions) {
         for (const auto& item : candidate.artifacts) {
           const auto& ref = item.record.metadata.ref;

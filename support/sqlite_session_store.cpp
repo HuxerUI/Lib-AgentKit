@@ -108,7 +108,9 @@ db::Result<kit::StoreImage> Load(db::Transaction& txn, const std::vector<kit::St
   kit::StoreImage image{*revision, {}};
   for (const auto& range : reads) {
     const auto limit = range.limit ? static_cast<std::int64_t>(range.limit) : -1;
-    auto rows = txn.Query<kit::StoreValue>(
+    auto rows = range.key ? txn.Query<kit::StoreValue>(
+        "SELECT collection, record_key, revision, data FROM agentkit_store_records WHERE collection = ? AND record_key = ?",
+        ReadValue, range.collection, *range.key) : txn.Query<kit::StoreValue>(
         "SELECT collection, record_key, revision, data FROM agentkit_store_records "
         "WHERE collection = ? AND record_key > ? ORDER BY record_key LIMIT ?",
         ReadValue, range.collection, range.after, limit);

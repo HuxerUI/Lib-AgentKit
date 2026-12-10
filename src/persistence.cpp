@@ -378,6 +378,9 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SessionData, summary, retention,
     runs, tools, interactions, queue, queue_owners, replies, artifacts, collaboration, current_goal, goals, fork_branch,
     event_sequence)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(StoredSession, data, runs, commands)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(StoredArtifactDirectory, ref, type, available)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(StoredSessionDirectory, summary, origin, recover, commands, artifacts, messages,
+    outgoing_replies, runs, retired_workspaces)
 void to_json(nlohmann::json& out, const StoredSessionEvent& value) {
   out = {{"event", value.event}, {"command_owner", value.command_owner}, {"pending_recipients", value.pending_recipients}};
   if (value.stream_sequence) out["stream_sequence"] = *value.stream_sequence;
@@ -400,9 +403,37 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(ProjectData, id, revision, tasks
 namespace {
 
 constexpr std::string_view collection = "agentkit.session";
+constexpr std::string_view directory_collection = "agentkit.session-directory";
 constexpr std::string_view project_collection = "agentkit.project";
 constexpr unsigned project_schema_version = 2;
 constexpr unsigned session_schema_version = 1;
+
+StoredSessionDirectory DirectoryFor(const StoredSession& image) {
+  const auto& data = image.data;
+  StoredSessionDirectory directory{data.summary, data.origin};
+  directory.recover = data.summary.active_run || data.summary.pending_interactions || data.summary.queued_inputs ||
+      data.current_goal || std::ranges::any_of(image.runs, [](const auto& run) { return !Terminal(run.view.state); });
+  for (const auto& entry : image.commands) {
+    const auto& record = entry.record;
+    directory.commands.emplace_back(entry.principal, record.progress.accepted.command);
+    directory.recover |= record.plan && (record.progress.state == CommandState::Scheduled ||
+        record.progress.state == CommandState::AwaitingApproval);
+    if (record.retired_workspace && record.input.workspace_choice && record.input.workspace_choice->copy_plan)
+      directory.retired_workspaces.push_back({*record.input.workspace_choice->copy_plan, *record.retired_workspace});
+    directory.retired_workspaces.insert(directory.retired_workspaces.end(), record.retired_comparison_workspaces.begin(),
+        record.retired_comparison_workspaces.end());
+  }
+  for (const auto& artifact : data.artifacts) {
+    directory.artifacts.push_back({artifact.record.metadata.ref, artifact.record.metadata.type,
+        artifact.record.availability == ArtifactAvailability::Available});
+  }
+  for (const auto& [id, message] : data.collaboration) {
+    directory.messages.push_back(id);
+    if (message.record.summary.to != data.summary.id) directory.outgoing_replies.push_back(message.record.summary);
+  }
+  directory.runs = data.runs;
+  return directory;
+}
 
 std::string EventCollection(const SessionId& session) {
   return "agentkit.session-events/" + session.value;
@@ -1076,6 +1107,11 @@ std::shared_ptr<SaveTicket> RuntimeState::Persist(const SessionData& session, bo
   std::map<SessionId, const SessionData*> affected{{session.summary.id, &session}};
   if (other) affected.emplace(other->summary.id, other);
   for (const auto* entry : additional) affected.emplace(entry->summary.id, entry);
+  if (std::ranges::any_of(affected, [&](const auto& entry) { return unloaded_sessions.contains(entry.first); })) {
+    auto ticket = std::make_shared<SaveTicket>();
+    Complete(ticket, Fail<void>(ErrorCode::InvalidState, "Session must be loaded before it can be saved"));
+    return ticket;
+  }
   std::optional<std::pair<PrincipalId, CommandId>> command_scope;
   bool ambiguous_command = false;
   const auto associate = [&](const PrincipalId& principal, const CommandId& command) {
@@ -1217,6 +1253,9 @@ Task<void> RuntimeState::WritePending() {
       auto prior = previously_saved == saved_sessions.end() ? std::nullopt
           : std::optional<Revision>(previously_saved->second.revision);
       request.writes.push_back({std::string(collection), session_id.value, prior, std::move(encoded).Value()});
+      auto directory = EncodeStoreRecord("directory", DirectoryFor(image), session_schema_version);
+      if (!directory.Succeeded()) { storage_error = directory.Error(); break; }
+      request.writes.push_back({std::string(directory_collection), session_id.value, prior, std::move(directory).Value()});
     }
     if (!storage_error && !durable_sessions.empty()) {
       std::map<SessionId, std::vector<StoredSessionEvent>> journals;
@@ -1330,7 +1369,8 @@ const SessionData* RuntimeState::Published(const SessionData& session) const {
     return published == ephemeral_sessions.end() ? nullptr : &published->second.data;
   }
   auto saved = saved_sessions.find(session.summary.id);
-  return saved == saved_sessions.end() ? nullptr : &saved->second.image.data;
+  if (saved != saved_sessions.end()) return &saved->second.image.data;
+  return unloaded_sessions.contains(session.summary.id) ? &session : nullptr;
 }
 
 Async<std::vector<StoredSessionEvent>> RuntimeState::ReadStoredEvents(const SessionId& id, Sequence after,
@@ -1372,17 +1412,225 @@ Async<std::vector<StoredSessionEvent>> RuntimeState::ReadStoredEvents(const Sess
   co_return AgentResult<Events>::Success(std::move(result));
 }
 
+namespace {
+
+AgentResult<void> ValidateSessionLinks(const StoredSession& image, const std::map<ProjectId, ProjectData>& projects) {
+  const auto& session = image.data;
+  for (const auto& stored : image.commands) {
+    const auto& command = stored.record;
+    if (command.input.operation != Operation::CreateComparison || command.progress.state != CommandState::Applied) continue;
+    const auto& request = *command.input.comparison;
+    const auto& created = std::get<ForkReviewCreated>(*command.progress.result);
+    const auto project = projects.find(request.project);
+    if (project == projects.end()) return Fail<void>(ErrorCode::PersistenceFailure, "Approved comparison has no project");
+    const auto review = project->second.fork_reviews.find(created.review);
+    if (review == project->second.fork_reviews.end() || review->second.request != request ||
+        !std::ranges::equal(created.branches, review->second.candidates, {}, std::identity{}, &ForkCandidate::session))
+      return Fail<void>(ErrorCode::PersistenceFailure, "Approved comparison does not match its command");
+  }
+  if (session.fork_branch) {
+    const auto project = projects.find(*session.summary.project);
+    if (project == projects.end()) return Fail<void>(ErrorCode::PersistenceFailure, "Comparison branch has no project");
+    const auto review = project->second.fork_reviews.find(session.fork_branch->review);
+    if (review == project->second.fork_reviews.end() || std::ranges::none_of(review->second.candidates, [&](const auto& candidate) {
+          return candidate.id == session.fork_branch->candidate && candidate.session == session.summary.id &&
+              candidate.run == session.fork_branch->run;
+        })) return Fail<void>(ErrorCode::PersistenceFailure, "Comparison branch has no registered candidate");
+  }
+  if (session.summary.project) {
+    const auto project = projects.find(*session.summary.project);
+    if (project != projects.end()) for (const auto& [review, adoption] : project->second.fork_adoptions) {
+      if (adoption.session != session.summary.id) continue;
+      const auto& comparison = project->second.fork_reviews.at(review);
+      if (std::ranges::none_of(image.commands, [&](const auto& command) {
+            const auto& record = command.record;
+            return command.principal == adoption.principal && record.progress.accepted.command == adoption.command &&
+                record.input.operation == Operation::AdoptCandidate && record.input.adoption && record.artifact_change &&
+                record.input.adoption->review == review && record.input.adoption->candidate == comparison.selected &&
+                record.input.adoption->target_session == adoption.session && record.artifact_change->call == comparison.adoption_call;
+          })) return Fail<void>(ErrorCode::PersistenceFailure, "Comparison adoption has no matching command");
+    }
+  }
+  return AgentResult<void>::Success();
+}
+
+} // namespace
+
+Async<SavedSession> RuntimeState::ReadSessionCheckpoint(const SessionId& id) {
+  using Result = AgentResult<SavedSession>;
+  const auto& slot = unloaded_sessions.at(id);
+  std::vector<StoreRead> reads{{.collection = std::string(collection), .key = id.value}};
+  auto stored = co_await options.store->LoadAsync(std::move(reads));
+  if (!stored.Succeeded()) co_return Result::Failure(stored.Error());
+  if (stage == Stage::Closed) co_return Fail<SavedSession>(ErrorCode::RuntimeClosed, "Agent runtime closed");
+  const auto& records = stored.Value().records;
+  if (stored.Value().revision > store_revision && (records.empty() || records.front().revision > slot.revision)) {
+    const auto error = Error(ErrorCode::Conflict, "Store changed before the session checkpoint could be loaded");
+    if (stage == Stage::Started && !storage_error) storage_error = error;
+    co_return Result::Failure(error);
+  }
+  if (records.size() != 1 || records.front().collection != collection || records.front().key != id.value ||
+      records.front().revision != slot.revision || records.front().revision > stored.Value().revision)
+    co_return Fail<SavedSession>(ErrorCode::PersistenceFailure, "Session checkpoint does not match its directory");
+  if (stage == Stage::Starting && stored.Value().revision != store_revision)
+    co_return Fail<SavedSession>(ErrorCode::Conflict, "Store changed while recovering sessions");
+  auto decoded = DecodeStoredSession(records.front(), tools);
+  if (!decoded.Succeeded()) co_return Result::Failure(decoded.Error());
+  auto image = std::move(decoded).Value();
+  if (nlohmann::json(DirectoryFor(image)) != nlohmann::json(slot.directory))
+    co_return Fail<SavedSession>(ErrorCode::PersistenceFailure, "Invalid session directory");
+  auto links = ValidateSessionLinks(image, projects);
+  if (!links.Succeeded()) co_return Result::Failure(links.Error());
+  auto& checkpoint = image.data;
+  if (std::ranges::any_of(checkpoint.messages, [](const auto& message) { return message.state == MessageState::Streaming; })) {
+    while (true) {
+      auto tail = co_await ReadStoredEvents(id, checkpoint.event_sequence, UINT64_MAX, stored.Value().revision);
+      if (!tail.Succeeded()) co_return Result::Failure(tail.Error());
+      for (const auto& event : tail.Value())
+        if (!ReplayStreamDelta(checkpoint, event))
+          co_return Fail<SavedSession>(ErrorCode::PersistenceFailure, "Invalid stream delta after the session checkpoint");
+      if (tail.Value().size() < session_event_page_size) break;
+    }
+  }
+  for (auto& run : image.runs) {
+    if (auto& usage = run.view.context_usage; usage && !usage->context_window_tokens) {
+      if (const auto* model = ResolveModel(run.view.model)) usage->context_window_tokens = model->context_limits.context_window;
+    }
+  }
+  co_return Result::Success({slot.revision, std::move(image)});
+}
+
+Async<void> RuntimeState::LoadSession(const SessionId& id) {
+  const auto cold = unloaded_sessions.find(id);
+  if (cold == unloaded_sessions.end()) co_return AgentResult<void>::Success();
+  if (cold->second.loading) co_return co_await WhenSaved(cold->second.loading);
+  auto ticket = std::make_shared<SaveTicket>();
+  cold->second.loading = ticket;
+  try {
+    options.tasks.Launch([self = shared_from_this(), id, ticket] { return self->InstallLoadedSession(id, ticket); });
+  } catch (const std::logic_error&) {
+    cold->second.loading.reset();
+    co_return Fail<void>(ErrorCode::RuntimeClosed, "The application task scope is unavailable");
+  }
+  co_return co_await WhenSaved(std::move(ticket));
+}
+
+Task<void> RuntimeState::InstallLoadedSession(SessionId id, std::shared_ptr<SaveTicket> ticket) {
+  const auto cold = unloaded_sessions.find(id);
+  if (cold == unloaded_sessions.end()) {
+    Complete(ticket, AgentResult<void>::Success());
+    co_return;
+  }
+  auto result = Fail<void>(ErrorCode::PersistenceFailure, "Could not load the session checkpoint");
+  try {
+    auto loaded = co_await ReadSessionCheckpoint(id);
+    result = loaded.Succeeded() ? InstallSession(loaded.Value().image) : AgentResult<void>::Failure(loaded.Error());
+    if (result.Succeeded()) {
+      saved_sessions.emplace(id, std::move(loaded).Value());
+      unloaded_sessions.erase(cold);
+    }
+  } catch (...) {
+    ReportException(std::current_exception());
+    result = Fail<void>(ErrorCode::PersistenceFailure, "Could not load the session checkpoint");
+  }
+  if (!result.Succeeded()) {
+    cold->second.loading.reset();
+  }
+  Complete(ticket, result);
+}
+
+Async<void> RuntimeState::LoadCommand(const PrincipalId& user, const CommandId& command) {
+  const auto key = std::pair{user, command};
+  if (commands.contains(key)) co_return AgentResult<void>::Success();
+  const auto found = std::ranges::find_if(unloaded_sessions, [&](const auto& entry) {
+    return std::ranges::find(entry.second.directory.commands, key) != entry.second.directory.commands.end();
+  });
+  if (found == unloaded_sessions.end()) co_return AgentResult<void>::Success();
+  const auto id = found->first;
+  co_return co_await LoadSession(id);
+}
+
+Async<void> RuntimeState::LoadCollaboration(const CollaborationMessageId& id) {
+  const auto found = std::ranges::find_if(unloaded_sessions, [&](const auto& entry) {
+    return std::ranges::find(entry.second.directory.messages, id) != entry.second.directory.messages.end();
+  });
+  if (found == unloaded_sessions.end()) co_return AgentResult<void>::Success();
+  const auto session = found->first;
+  co_return co_await LoadSession(session);
+}
+
+Async<void> RuntimeState::LoadArtifact(const ArtifactId& id) {
+  std::vector<SessionId> candidates;
+  for (const auto& [session, slot] : unloaded_sessions)
+    if (std::ranges::any_of(slot.directory.artifacts, [&](const auto& artifact) { return artifact.ref.id == id; }))
+      candidates.push_back(session);
+  for (const auto& session : candidates) {
+    auto loaded = co_await LoadSession(session);
+    if (!loaded.Succeeded()) co_return loaded;
+  }
+  co_return AgentResult<void>::Success();
+}
+
+Async<void> RuntimeState::LoadProjectSessions(const ProjectId& id) {
+  std::vector<SessionId> candidates;
+  for (const auto& [session, slot] : unloaded_sessions)
+    if (slot.directory.summary.project == id) candidates.push_back(session);
+  for (const auto& session : candidates) {
+    auto loaded = co_await LoadSession(session);
+    if (!loaded.Succeeded()) co_return loaded;
+  }
+  co_return AgentResult<void>::Success();
+}
+
+AgentResult<void> RuntimeState::InstallSession(StoredSession image) {
+  const auto id = image.data.summary.id;
+  if (std::ranges::any_of(image.runs, [&](const auto& run) { return runs.contains(run.view.id); }) ||
+      std::ranges::any_of(image.commands, [&](const auto& command) {
+        return commands.contains({command.principal, command.record.progress.accepted.command});
+      })) return Fail<void>(ErrorCode::PersistenceFailure, "Duplicate stored run or command");
+  sessions.at(id) = std::move(image.data);
+  for (auto& entry : image.runs) {
+    auto run_id = entry.view.id;
+    const auto restoring = CanRestore(entry, sessions.at(id));
+    entry.view.model_active = false;
+    std::map<ToolCallId, ToolAttempt> attempts;
+    for (auto& [call, plan] : entry.tool_plans) attempts.emplace(call, ToolAttempt{std::move(plan)});
+    if (!entry.host_model_step && entry.host_skill_input)
+      entry.host_model_step = HostedModelStep{.input_index = entry.host_skill_input};
+    runs.emplace(std::move(run_id), RunExecution{
+        .view = std::move(entry.view), .principal = std::move(entry.principal), .input = std::move(entry.input),
+        .artifact_action = std::move(entry.artifact_action),
+        .items = std::move(entry.items), .separate_inherited_history = entry.separate_inherited_history,
+        .pending_steers = std::move(entry.pending_steers),
+        .continuation = std::move(entry.continuation), .pending_calls = std::move(entry.pending_calls),
+        .model_boundary = entry.model_boundary, .deadline = entry.deadline,
+        .model_skill_resources = std::move(entry.model_skill_resources),
+        .tool_attempts = std::move(attempts),
+        .checkpoint = std::move(entry.checkpoint), .form_requests = std::move(entry.form_requests),
+        .tool_requests = std::move(entry.tool_requests),
+        .restoring = restoring, .host_model_step = std::move(entry.host_model_step),
+        .delegate = std::move(entry.delegate), .delegations = std::move(entry.delegations),
+        .model_history = std::move(entry.model_history)});
+  }
+  for (auto& entry : image.commands) {
+    auto key = std::pair(std::move(entry.principal), entry.record.progress.accepted.command);
+    commands.emplace(std::move(key), std::move(entry.record));
+  }
+  return AgentResult<void>::Success();
+}
+
 Async<void> RuntimeState::LoadStored() {
   if (!options.store) co_return AgentResult<void>::Success();
-  std::vector<StoreRead> reads{{std::string(collection)}, {std::string(project_collection)}};
+  std::vector<StoreRead> reads{{std::string(directory_collection)}, {std::string(project_collection)}};
   auto stored_image = co_await options.store->LoadAsync(std::move(reads));
   if (!stored_image.Succeeded()) co_return AgentResult<void>::Failure(stored_image.Error());
-  std::map<SessionId, SavedSession> recovered;
+  store_revision = stored_image.Value().revision;
   std::set<std::pair<PrincipalId, CommandId>> command_keys;
   std::set<RunId> run_ids;
+  std::set<SessionId> recover;
   for (const auto& row : stored_image.Value().records) {
-    if (row.collection != collection && row.collection != project_collection) continue;
-    if (!row.revision || row.revision > stored_image.Value().revision || row.data.empty()) {
+    if ((row.collection != directory_collection && row.collection != project_collection) ||
+        !row.revision || row.revision > store_revision || row.data.empty()) {
       co_return Fail<void>(ErrorCode::PersistenceFailure, "Invalid stored record revision or data");
     }
     if (row.collection == project_collection) {
@@ -1401,110 +1649,61 @@ Async<void> RuntimeState::LoadStored() {
       }
       continue;
     }
-    auto session = DecodeStoredSession(row, tools);
-    if (!session.Succeeded()) co_return AgentResult<void>::Failure(session.Error());
-    auto& checkpoint = session.Value().data;
-    if (std::ranges::any_of(checkpoint.messages, [](const auto& message) { return message.state == MessageState::Streaming; })) {
-      while (true) {
-        auto tail = co_await ReadStoredEvents(checkpoint.summary.id, checkpoint.event_sequence, UINT64_MAX,
-            stored_image.Value().revision);
-        if (!tail.Succeeded()) co_return AgentResult<void>::Failure(tail.Error());
-        for (const auto& event : tail.Value())
-          if (!ReplayStreamDelta(checkpoint, event))
-            co_return Fail<void>(ErrorCode::PersistenceFailure, "Invalid stream delta after the session checkpoint");
-        if (tail.Value().size() < session_event_page_size) break;
-      }
-    }
-    for (auto& run : session.Value().runs) {
-      if (!run_ids.insert(run.view.id).second) co_return Fail<void>(ErrorCode::PersistenceFailure, "Duplicate stored run");
-      if (auto& usage = run.view.context_usage; usage && !usage->context_window_tokens) {
-        if (const auto* model = ResolveModel(run.view.model)) usage->context_window_tokens = model->context_limits.context_window;
-      }
-    }
-    for (const auto& item : session.Value().commands) {
-      if (!command_keys.emplace(item.principal, item.record.progress.accepted.command).second) {
-        co_return Fail<void>(ErrorCode::PersistenceFailure, "Duplicate stored command");
-      }
-    }
-    if (!recovered.emplace(SessionId{row.key}, SavedSession{row.revision, std::move(session).Value()}).second) {
-      co_return Fail<void>(ErrorCode::PersistenceFailure, "Duplicate stored session");
+    try {
+      const auto* begin = reinterpret_cast<const std::uint8_t*>(row.data.data());
+      const auto document = nlohmann::json::from_cbor(begin, begin + row.data.size());
+      if (document.at("schema").get<unsigned>() != session_schema_version)
+        co_return Fail<void>(ErrorCode::Unsupported, "Unknown AgentKit session directory schema");
+      auto directory = document.at("directory").get<StoredSessionDirectory>();
+      const auto id = directory.summary.id;
+      if (row.key.empty() || id.value != row.key ||
+          std::ranges::any_of(directory.commands, [&](const auto& key) { return !command_keys.insert(key).second; }) ||
+          std::ranges::any_of(directory.runs, [&](const auto& run) { return !run_ids.insert(run).second; }))
+        co_return Fail<void>(ErrorCode::PersistenceFailure, "Invalid session directory entry");
+      if (directory.recover) recover.insert(id);
+      if (!sessions.emplace(id, SessionData{directory.summary, SessionRetention::Stored, directory.origin}).second)
+        co_return Fail<void>(ErrorCode::PersistenceFailure, "Duplicate stored session directory");
+      unloaded_sessions.emplace(id, UnloadedSession{row.revision, std::move(directory)});
+    } catch (const std::exception& error) {
+      co_return Fail<void>(ErrorCode::PersistenceFailure, error.what());
     }
   }
-  store_revision = stored_image.Value().revision;
-  saved_sessions = std::move(recovered);
-  for (const auto& [id, saved] : saved_sessions) {
-    const auto& session = saved.image.data;
-    for (const auto& stored : saved.image.commands) {
-      const auto& command = stored.record;
-      if (command.input.operation != Operation::CreateComparison || command.progress.state != CommandState::Applied) continue;
-      const auto& request = *command.input.comparison;
-      const auto& created = std::get<ForkReviewCreated>(*command.progress.result);
-      const auto project = projects.find(request.project);
-      if (project == projects.end()) co_return Fail<void>(ErrorCode::PersistenceFailure, "Approved comparison has no project");
-      const auto review = project->second.fork_reviews.find(created.review);
-      if (review == project->second.fork_reviews.end() || review->second.request != request ||
-          !std::ranges::equal(created.branches, review->second.candidates, {}, std::identity{}, &ForkCandidate::session))
-        co_return Fail<void>(ErrorCode::PersistenceFailure, "Approved comparison does not match its command");
-    }
-    if (!session.fork_branch) continue;
-    const auto project = projects.find(*session.summary.project);
-    if (project == projects.end()) co_return Fail<void>(ErrorCode::PersistenceFailure, "Comparison branch has no project");
-    const auto review = project->second.fork_reviews.find(session.fork_branch->review);
-    if (review == project->second.fork_reviews.end() || std::ranges::none_of(review->second.candidates, [&](const auto& candidate) {
-          return candidate.id == session.fork_branch->candidate && candidate.session == id && candidate.run == session.fork_branch->run;
-        })) co_return Fail<void>(ErrorCode::PersistenceFailure, "Comparison branch has no registered candidate");
-  }
-  for (const auto& [id, project] : projects) {
+  for (const auto& [project_id, project] : projects) {
     for (const auto& [review, adoption] : project.fork_adoptions) {
-      const auto stored = saved_sessions.find(adoption.session);
-      const auto& comparison = project.fork_reviews.at(review);
-      if (stored == saved_sessions.end() || stored->second.image.data.summary.project != id ||
-          std::ranges::none_of(stored->second.image.commands, [&](const auto& command) {
-            const auto& record = command.record;
-            return command.principal == adoption.principal && record.progress.accepted.command == adoption.command &&
-                record.input.operation == Operation::AdoptCandidate && record.input.adoption && record.artifact_change &&
-                record.input.adoption->review == review && record.input.adoption->candidate == comparison.selected &&
-                record.input.adoption->target_session == adoption.session && record.artifact_change->call == comparison.adoption_call;
-          })) co_return Fail<void>(ErrorCode::PersistenceFailure, "Comparison adoption has no matching command");
+      const auto target = sessions.find(adoption.session);
+      if (target == sessions.end() || target->second.summary.project != project_id)
+        co_return Fail<void>(ErrorCode::PersistenceFailure, "Comparison adoption has no matching session");
     }
+    for (const auto& [task_id, entry] : project.tasks) {
+      const auto& task = entry.snapshot;
+      if (task.state == ProjectTaskState::Running && task.claimant && unloaded_sessions.contains(*task.claimant))
+        recover.insert(*task.claimant);
+    }
+  }
+  if (store_revision && unloaded_sessions.empty()) {
+    std::vector<StoreRead> probe{{.collection = std::string(collection), .limit = 1}};
+    auto previous = co_await options.store->LoadAsync(std::move(probe));
+    if (!previous.Succeeded()) co_return AgentResult<void>::Failure(previous.Error());
+    if (!previous.Value().records.empty())
+      co_return Fail<void>(ErrorCode::Unsupported, "Stored session checkpoints have no directory");
+  }
+  for (const auto& id : recover) {
+    auto checkpoint = co_await ReadSessionCheckpoint(id);
+    if (!checkpoint.Succeeded()) co_return AgentResult<void>::Failure(checkpoint.Error());
+    saved_sessions.emplace(id, std::move(checkpoint).Value());
+    unloaded_sessions.erase(id);
   }
   std::vector<std::pair<SessionId, std::optional<RunId>>> interrupted;
-  for (auto& [id, saved] : saved_sessions) {
-    auto image = saved.image;
+  for (const auto& id : recover) {
+    auto image = saved_sessions.at(id).image;
     if (std::ranges::any_of(image.runs, [&](const auto& run) {
           return !Terminal(run.view.state) && !CanRestore(run, image.data);
         })) {
       interrupted.emplace_back(id, image.data.summary.active_run);
       co_await SettleInterrupted(image, *this);
     }
-    sessions.emplace(id, std::move(image.data));
-    for (auto& entry : image.runs) {
-      auto run_id = entry.view.id;
-      const auto restoring = CanRestore(entry, sessions.at(id));
-      entry.view.model_active = false;
-      std::map<ToolCallId, ToolAttempt> attempts;
-      for (auto& [call, plan] : entry.tool_plans) attempts.emplace(call, ToolAttempt{std::move(plan)});
-      if (!entry.host_model_step && entry.host_skill_input)
-        entry.host_model_step = HostedModelStep{.input_index = entry.host_skill_input};
-      runs.emplace(std::move(run_id), RunExecution{
-          .view = std::move(entry.view), .principal = std::move(entry.principal), .input = std::move(entry.input),
-          .artifact_action = std::move(entry.artifact_action),
-          .items = std::move(entry.items), .separate_inherited_history = entry.separate_inherited_history,
-          .pending_steers = std::move(entry.pending_steers),
-          .continuation = std::move(entry.continuation), .pending_calls = std::move(entry.pending_calls),
-          .model_boundary = entry.model_boundary, .deadline = entry.deadline,
-          .model_skill_resources = std::move(entry.model_skill_resources),
-          .tool_attempts = std::move(attempts),
-          .checkpoint = std::move(entry.checkpoint), .form_requests = std::move(entry.form_requests),
-          .tool_requests = std::move(entry.tool_requests),
-          .restoring = restoring, .host_model_step = std::move(entry.host_model_step),
-          .delegate = std::move(entry.delegate), .delegations = std::move(entry.delegations),
-          .model_history = std::move(entry.model_history)});
-    }
-    for (auto& entry : image.commands) {
-      auto key = std::pair(std::move(entry.principal), entry.record.progress.accepted.command);
-      commands.emplace(std::move(key), std::move(entry.record));
-    }
+    auto installed = InstallSession(std::move(image));
+    if (!installed.Succeeded()) co_return installed;
   }
   for (const auto& [id, active] : interrupted) {
     auto& session = sessions.at(id);

@@ -441,6 +441,30 @@ struct SavedSession {
   StoredSession image;
 };
 
+struct StoredArtifactDirectory {
+  ArtifactRef ref;
+  std::string type;
+  bool available;
+};
+
+struct StoredSessionDirectory {
+  SessionSummary summary;
+  SessionOrigin origin;
+  bool recover = false;
+  std::vector<std::pair<PrincipalId, CommandId>> commands;
+  std::vector<StoredArtifactDirectory> artifacts;
+  std::vector<CollaborationMessageId> messages;
+  std::vector<CollaborationSummary> outgoing_replies;
+  std::vector<RunId> runs;
+  std::vector<RetiredComparisonWorkspace> retired_workspaces;
+};
+
+struct UnloadedSession {
+  Revision revision;
+  StoredSessionDirectory directory;
+  std::shared_ptr<SaveTicket> loading;
+};
+
 using ArtifactVersions = std::set<std::pair<ArtifactId, Revision>>;
 void CollectArtifactRefs(ArtifactVersions& refs, const ContentBlock& block);
 
@@ -591,6 +615,7 @@ public:
   bool dirty = false;
   Revision store_revision = 0;
   std::map<SessionId, SavedSession> saved_sessions;
+  std::map<SessionId, UnloadedSession> unloaded_sessions;
   std::map<SessionId, StoredSession> ephemeral_sessions;
   std::map<SessionId, std::deque<StoredSessionEvent>> session_events;
   std::map<ProjectId, ProjectData> projects;
@@ -621,6 +646,22 @@ public:
 
   Async<void> LoadStored();
 
+  Async<void> LoadSession(const SessionId& id);
+
+  Async<SavedSession> ReadSessionCheckpoint(const SessionId& id);
+
+  Task<void> InstallLoadedSession(SessionId id, std::shared_ptr<SaveTicket> ticket);
+
+  Async<void> LoadCommand(const PrincipalId& user, const CommandId& command);
+
+  Async<void> LoadCollaboration(const CollaborationMessageId& id);
+
+  Async<void> LoadArtifact(const ArtifactId& id);
+
+  Async<void> LoadProjectSessions(const ProjectId& id);
+
+  AgentResult<void> InstallSession(StoredSession image);
+
   Async<std::vector<StoredSessionEvent>> ReadStoredEvents(const SessionId& id, Sequence after, Sequence through,
       std::optional<Revision> recovery_revision = {});
 
@@ -644,8 +685,10 @@ public:
 
   const SessionData* Published(const SessionData& session) const;
 
-  AgentResult<const CommandRecord*> Find(const PrincipalId& user, const CommandId& command,
-                                         const CommandInput& input) const;
+  Async<const CommandRecord*> Find(const PrincipalId& user, const CommandId& command, const CommandInput& input);
+
+  AgentResult<const CommandRecord*> FindLoadedCommand(const PrincipalId& user, const CommandId& command,
+      const CommandInput& input) const;
 
   void Accept(const PrincipalId& user, const CommandId& command, CommandInput input,
               const SessionData& session, CommandValue value, CommandState status = CommandState::Applied);
@@ -1223,7 +1266,11 @@ public:
                                                      const CommandId& command, const ProjectCommand& input) {
     using Result = AgentResult<std::optional<Receipt<T>>>;
     if (command.value.empty()) return Fail<std::optional<Receipt<T>>>(ErrorCode::InvalidArgument, "A command ID is required");
-    if (commands.contains({actor.principal, command})) {
+    const auto key = std::pair{actor.principal, command};
+    if (commands.contains(key) || std::ranges::any_of(unloaded_sessions, [&](const auto& entry) {
+          const auto& commands = entry.second.directory.commands;
+          return std::ranges::find(commands, key) != commands.end();
+        })) {
       return Fail<std::optional<Receipt<T>>>(ErrorCode::Conflict, "The command ID is bound to a session operation");
     }
     auto existing = FindProjectCommand(actor.principal, command, false);
@@ -1255,6 +1302,9 @@ public:
 
   Async<Receipt<ForkReviewCreated>> CreateForkReview(CommandId command, ForkReviewRequest request, std::optional<RunId> actor,
                                                    std::optional<OperationPlan> approved = {});
+
+  Async<Receipt<ForkReviewCreated>> CreateLoadedForkReview(CommandId command, ForkReviewRequest request,
+      std::optional<RunId> actor, std::optional<OperationPlan> approved);
 
   Async<void> AbandonComparisonWorkspace(CommandId comparison, WorkspaceCopyPlanRef copy, WorkspaceId allocated);
 

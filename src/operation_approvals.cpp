@@ -32,7 +32,7 @@ Async<void> RuntimeState::StageOperation(PrincipalId principal, CommandId comman
   auto access = co_await WithSession(home, principal,
       input.operation == Operation::RenderedAction ? Capability::ReadSession : Capability::SubmitInteraction);
   if (!access.Succeeded()) co_return access;
-  auto prior = Find(principal, command, input);
+  auto prior = co_await Find(principal, command, input);
   if (!prior.Succeeded()) co_return AgentResult<void>::Failure(prior.Error());
   if (prior.Value()) co_return AgentResult<void>::Success();
 

@@ -6268,6 +6268,10 @@ void VerifyDesignRevert(const File& directory) {
           const auto image = LiveTake(co_await store->LoadAsync());
           const auto row = std::ranges::find(image.records, session_id.value, &kit::StoreValue::key);
           if (row == image.records.end()) throw std::runtime_error("The original design session was not stored");
+          const auto directory = std::ranges::find_if(image.records, [&](const auto& entry) {
+            return entry.collection == "agentkit.session-directory" && entry.key == session_id.value;
+          });
+          if (directory == image.records.end()) throw std::runtime_error("The original design directory was not stored");
           const auto* start = reinterpret_cast<const std::uint8_t*>(row->data.data());
           auto document = nlohmann::json::from_cbor(start, start + row->data.size());
           document["schema"] = 1;
@@ -6303,7 +6307,8 @@ void VerifyDesignRevert(const File& directory) {
           const auto encoded = nlohmann::json::to_cbor(document);
           const auto* bytes = reinterpret_cast<const std::byte*>(encoded.data());
           kit::StoreTransaction update{{kit::NewCommandId().value}, image.revision,
-              {{row->collection, row->key, row->revision, Bytes(bytes, bytes + encoded.size())}}};
+              {{row->collection, row->key, row->revision, Bytes(bytes, bytes + encoded.size())},
+               {directory->collection, directory->key, directory->revision, directory->data}}};
           LiveTake(co_await store->CommitAsync(std::move(update)));
         } catch (...) {
           failure = std::current_exception();

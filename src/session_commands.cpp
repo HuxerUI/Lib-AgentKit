@@ -7,12 +7,12 @@ namespace detail {
 namespace {
 
 template<class T>
-std::optional<AgentResult<Receipt<T>>> Replay(RuntimeState& state, const PrincipalId& user,
+Task<std::optional<AgentResult<Receipt<T>>>> Replay(RuntimeState& state, const PrincipalId& user,
                                              const CommandId& command, const CommandInput& input) {
-  auto previous = state.Find(user, command, input);
-  if (!previous.Succeeded()) return AgentResult<Receipt<T>>::Failure(previous.Error());
-  if (previous.Value()) return state.ReceiptFor<T>(user, command);
-  return {};
+  auto previous = co_await state.Find(user, command, input);
+  if (!previous.Succeeded()) co_return AgentResult<Receipt<T>>::Failure(previous.Error());
+  if (previous.Value()) co_return state.ReceiptFor<T>(user, command);
+  co_return std::nullopt;
 }
 
 AgentResult<void> CheckOpen(const SessionData& session) {
@@ -291,7 +291,7 @@ Async<Receipt<SessionCreated>> RuntimeState::Create(std::shared_ptr<RuntimeState
   }
   auto resolve_replay = [&]() -> Async<std::optional<Receipt<SessionCreated>>> {
     if (approved) co_return AgentResult<std::optional<Receipt<SessionCreated>>>::Success({});
-    auto prior = self->Find(user, command, key);
+    auto prior = co_await self->Find(user, command, key);
     if (!prior.Succeeded()) co_return AgentResult<std::optional<Receipt<SessionCreated>>>::Failure(prior.Error());
     if (!prior.Value()) co_return AgentResult<std::optional<Receipt<SessionCreated>>>::Success({});
     if (prior.Value()->retired_workspace)
@@ -343,6 +343,8 @@ Async<Receipt<SessionCreated>> RuntimeState::Create(std::shared_ptr<RuntimeState
     allowed = co_await self->CheckOperation(
         self->CollaborationAccess(actor.Value(), Capability::ForkSession, source->second), confirmation, approved);
     if (!allowed.Succeeded()) co_return Result::Failure(allowed.Error());
+    auto loaded = co_await self->LoadSession(fork->session);
+    if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
     const auto* published = self->Published(source->second);
     if (!published || published->summary.lifecycle == SessionLifecycle::Deleting ||
         !fork->through_sequence || fork->through_sequence > published->sequence) {
@@ -602,6 +604,10 @@ Async<Receipt<SessionCreated>> RuntimeState::Create(std::shared_ptr<RuntimeState
 }
 
 bool RuntimeState::WorkspaceRetired(const WorkspaceId& workspace) const {
+  if (std::ranges::any_of(unloaded_sessions, [&](const auto& entry) {
+        const auto& retired = entry.second.directory.retired_workspaces;
+        return std::ranges::find(retired, workspace, &RetiredComparisonWorkspace::workspace) != retired.end();
+      })) return true;
   return std::ranges::any_of(commands, [&](const auto& entry) {
     const auto& record = entry.second;
     return record.retired_workspace == workspace ||
@@ -611,6 +617,10 @@ bool RuntimeState::WorkspaceRetired(const WorkspaceId& workspace) const {
 }
 
 bool RuntimeState::WorkspaceCopyRetired(const WorkspaceCopyPlanRef& copy) const {
+  if (std::ranges::any_of(unloaded_sessions, [&](const auto& entry) {
+        const auto& retired = entry.second.directory.retired_workspaces;
+        return std::ranges::find(retired, copy, &RetiredComparisonWorkspace::copy) != retired.end();
+      })) return true;
   return std::ranges::any_of(commands, [&](const auto& entry) {
     const auto& record = entry.second;
     return (record.retired_workspace && record.input.workspace_choice && record.input.workspace_choice->copy_plan == copy) ||
@@ -647,7 +657,7 @@ Async<void> RuntimeState::AbandonWorkspaceFork(CommandId command, ForkSessionReq
 
   CommandInput key{.operation = Operation::Fork, .options = std::move(request.options), .work = std::move(request.initial),
                    .fork = std::move(request.from), .workspace_choice = std::move(request.workspace)};
-  auto prior = Find(user.Value(), command, key);
+  auto prior = co_await Find(user.Value(), command, key);
   if (!prior.Succeeded()) co_return AgentResult<void>::Failure(prior.Error());
   if (prior.Value()) {
     const auto state = prior.Value()->progress.state;
@@ -682,7 +692,7 @@ Async<Receipt<RunAccepted>> RuntimeState::Send(std::shared_ptr<RuntimeState> sel
       .operation = Operation::Send, .session = id, .input = input, .start = start};
   const bool approved = rendered && rendered->approved;
   if (!approved) {
-    if (auto prior = Replay<RunAccepted>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+    if (auto prior = co_await Replay<RunAccepted>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   }
   auto valid = self->CheckInput(input, true);
   if (!valid.Succeeded()) co_return AgentResult<Receipt<RunAccepted>>::Failure(valid.Error());
@@ -707,7 +717,7 @@ Async<Receipt<RunAccepted>> RuntimeState::Send(std::shared_ptr<RuntimeState> sel
     if (!gate.Value()) co_return co_await self->ReplayReceipt(self->ReceiptFor<RunAccepted>(user, command));
   }
   if (!approved) {
-    if (auto prior = Replay<RunAccepted>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+    if (auto prior = co_await Replay<RunAccepted>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   }
   auto open = CheckOpen(session);
   if (!open.Succeeded()) co_return AgentResult<Receipt<RunAccepted>>::Failure(open.Error());
@@ -735,7 +745,7 @@ Async<Receipt<InputQueued>> RuntimeState::Queue(std::shared_ptr<RuntimeState> se
   if (!access.Succeeded()) co_return AgentResult<Receipt<InputQueued>>::Failure(access.Error());
   auto& session = self->sessions.at(id);
   CommandInput key{.operation = Operation::Queue, .session = id, .input = input, .start = start};
-  if (auto prior = Replay<InputQueued>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+  if (auto prior = co_await Replay<InputQueued>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   auto checked = self->CheckInput(input, true);
   if (!checked.Succeeded()) co_return AgentResult<Receipt<InputQueued>>::Failure(checked.Error());
   auto binding = co_await self->ResolveStart(session, user, start);
@@ -750,7 +760,7 @@ Async<Receipt<InputQueued>> RuntimeState::Queue(std::shared_ptr<RuntimeState> se
   input.side_chat_conclusions.clear();
   input.recovered_conclusions.clear();
   input.recovered_steer_conclusions.clear();
-  if (auto prior = Replay<InputQueued>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+  if (auto prior = co_await Replay<InputQueued>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   auto open = CheckOpen(session);
   if (!open.Succeeded()) co_return AgentResult<Receipt<InputQueued>>::Failure(open.Error());
   if (!attachments.Value().empty() && attachment_epoch != self->access_revision)
@@ -854,7 +864,7 @@ Async<CommandReceipt> RuntimeState::Withdraw(std::shared_ptr<RuntimeState> self,
   auto access = co_await self->WithSession(id, user, Capability::SubmitInput);
   if (!access.Succeeded()) co_return AgentResult<CommandReceipt>::Failure(access.Error());
   CommandInput key{.operation = Operation::Withdraw, .session = id, .queue_item = item};
-  if (auto prior = Replay<std::monostate>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+  if (auto prior = co_await Replay<std::monostate>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   auto& session = self->sessions.at(id);
   auto found = std::ranges::find(session.queue, item, &QueuedInput::id);
   if (found == session.queue.end() || session.queue_owners.at(item) != user ||
@@ -899,7 +909,7 @@ Async<Receipt<RunAccepted>> RuntimeState::Restart(std::shared_ptr<RuntimeState> 
   auto access = co_await self->WithSession(id, user, Capability::SubmitInput);
   if (!access.Succeeded()) co_return AgentResult<Receipt<RunAccepted>>::Failure(access.Error());
   CommandInput key{.operation = regenerate ? Operation::Regenerate : Operation::Retry, .session = id, .run = source};
-  if (auto prior = Replay<RunAccepted>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+  if (auto prior = co_await Replay<RunAccepted>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   auto& session = self->sessions.at(id);
   const auto original = self->runs.find(source);
   if (original == self->runs.end() || original->second.view.session != id) {
@@ -942,7 +952,7 @@ Async<Receipt<RunAccepted>> RuntimeState::Restart(std::shared_ptr<RuntimeState> 
   }
   auto attachments = co_await self->CheckModelAttachments(session, user, input.attachments, binding.Value().model);
   if (!attachments.Succeeded()) co_return AgentResult<Receipt<RunAccepted>>::Failure(attachments.Error());
-  if (auto prior = Replay<RunAccepted>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+  if (auto prior = co_await Replay<RunAccepted>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   if (session.summary.lifecycle != SessionLifecycle::Open || version != session.summary.binding_revision) {
     co_return Fail<Receipt<RunAccepted>>(ErrorCode::Conflict, "Session binding changed");
   }
@@ -965,7 +975,7 @@ Async<CommandReceipt> RuntimeState::UpdateMetadata(std::shared_ptr<RuntimeState>
   auto access = co_await self->WithSession(id, user.Value(), Capability::UpdateSession);
   if (!access.Succeeded()) co_return AgentResult<CommandReceipt>::Failure(access.Error());
   CommandInput key{.operation = Operation::Metadata, .session = id, .metadata = change, .expected = expected};
-  if (auto prior = Replay<std::monostate>(*self, user.Value(), command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+  if (auto prior = co_await Replay<std::monostate>(*self, user.Value(), command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   auto& session = self->sessions.at(id);
   auto& summary = session.summary;
   if (!expected) co_return Fail<CommandReceipt>(ErrorCode::InvalidArgument, "Expected metadata revision is required");
@@ -1015,13 +1025,13 @@ Async<CommandReceipt> RuntimeState::Transfer(std::shared_ptr<RuntimeState> self,
   auto access = co_await self->WithSession(id, user, Capability::ReadSession);
   if (!access.Succeeded()) co_return AgentResult<CommandReceipt>::Failure(access.Error());
   CommandInput key{.operation = Operation::Transfer, .session = id, .transfer = request};
-  if (auto prior = Replay<std::monostate>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+  if (auto prior = co_await Replay<std::monostate>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   auto& session = self->sessions.at(id);
   auto permit = Request(user, Capability::TransferAgent, &session);
   permit.new_agent = request.next;
   access = co_await self->Require(std::move(permit));
   if (!access.Succeeded()) co_return AgentResult<CommandReceipt>::Failure(access.Error());
-  if (auto prior = Replay<std::monostate>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
+  if (auto prior = co_await Replay<std::monostate>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   if (!request.expected_binding || request.next.value.empty() ||
       (request.handoff_summary && !ValidUtf8(*request.handoff_summary))) {
     co_return Fail<CommandReceipt>(ErrorCode::InvalidArgument, "Invalid transfer request");

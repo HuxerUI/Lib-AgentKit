@@ -456,7 +456,7 @@ Async<Receipt<ChangePlanAccepted>> RuntimeState::PrepareArtifactChange(CommandId
     if (!selected.Succeeded()) co_return Result::Failure(selected.Error());
     candidate = std::move(selected).Value();
   }
-  auto duplicate = Find(user, command, key);
+  auto duplicate = co_await Find(user, command, key);
   if (!duplicate.Succeeded()) co_return Result::Failure(duplicate.Error());
   if (duplicate.Value()) {
     auto replay = co_await ReplayReceipt(ReceiptFor<ChangePlanAccepted>(user, command));
@@ -569,7 +569,7 @@ Async<Receipt<ChangePlanAccepted>> RuntimeState::PrepareArtifactChange(CommandId
   if (current.Value().principal != user || revision != access_revision || (key.rework && !Latest(session, key.rework->baseline)) ||
       session.summary.lifecycle != SessionLifecycle::Open)
     co_return Fail<Receipt<ChangePlanAccepted>>(ErrorCode::Conflict, "The target or authorization changed during preparation");
-  duplicate = Find(user, command, key);
+  duplicate = co_await Find(user, command, key);
   if (!duplicate.Succeeded()) co_return Result::Failure(duplicate.Error());
   if (duplicate.Value()) co_return co_await ReplayReceipt(ReceiptFor<ChangePlanAccepted>(user, command));
   if (same_run && (session.summary.active_run != bound || !AvailableRun(runs.at(*bound))))

@@ -33,7 +33,7 @@ struct StoreValue {
   std::vector<std::byte> data;
 };
 
-/// @brief A range of records in one collection, ordered by key.
+/// @brief A range or exact key in one collection.
 struct StoreRead {
   /// Exact collection name.
   std::string collection;
@@ -41,6 +41,8 @@ struct StoreRead {
   std::string after;
   /// Maximum number of records. Zero reads the rest of the range.
   std::uint32_t limit = 0;
+  /// Reads one exact key from the collection when set. The range bounds are ignored.
+  std::optional<std::string> key;
 };
 
 /// @brief A consistent read of committed runtime records.
@@ -69,8 +71,8 @@ public:
   /// @brief Releases the host storage implementation.
   virtual ~SessionStore() = default;
 
-  /// @brief Loads each requested range at the same committed store revision.
-  /// @param reads Ranges in result order, with keys in ascending order within each range.
+  /// @brief Loads each requested range or key at the same committed store revision.
+  /// @param reads Queries in result order, with keys in ascending order within each range.
   /// Empty reads all collections in collection and key order.
   /// @return The matching records and the store revision at which they were read.
   virtual Async<StoreImage> LoadAsync(std::vector<StoreRead> reads = {}) = 0;

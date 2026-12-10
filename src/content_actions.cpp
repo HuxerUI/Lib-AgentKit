@@ -137,7 +137,7 @@ Async<CommandReceipt> RuntimeState::DispatchRenderedAction(SessionId id, Princip
   auto access = co_await WithSession(id, user, Capability::ReadSession);
   if (!access.Succeeded()) co_return Result::Failure(access.Error());
   CommandInput key{.operation = Operation::RenderedAction, .session = id, .rendered_action = action};
-  auto prior = Find(user, command, key);
+  auto prior = co_await Find(user, command, key);
   if (!prior.Succeeded()) co_return Result::Failure(prior.Error());
   if (prior.Value()) co_return co_await ReplayReceipt(Result::Success(OriginalReceipt(*prior.Value())));
   auto [pending, inserted] = preparing_actions.emplace(std::pair(user, command), key);
@@ -270,7 +270,7 @@ Async<bool> RuntimeState::CheckRenderedCommit(const RenderedExecution& execution
       (approved && (approved->target_binding != binding || approved->run_start != start))) {
     co_return Fail<bool>(ErrorCode::Conflict, "The action target changed");
   }
-  auto prior = Find(user, command, key);
+  auto prior = co_await Find(user, command, key);
   if (!prior.Succeeded()) co_return Result::Failure(prior.Error());
   if (approved && (!prior.Value() || prior.Value()->progress.state != CommandState::Scheduled || prior.Value()->progress.result))
     co_return Fail<bool>(ErrorCode::AlreadyClosed, "The approved action is no longer scheduled");

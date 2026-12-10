@@ -198,11 +198,15 @@ Async<void> RuntimeState::ValidateProjectSources(ProjectId id, ActionParty actor
     } else if (const auto* message = std::get_if<MessageRef>(&slice.source)) {
       auto session = sessions.find(message->session);
       const auto* image = session == sessions.end() ? nullptr : Published(session->second);
-      if (!image || image->summary.project != id || std::ranges::none_of(image->messages, [&](const auto& item) {
-            return item.ref == *message && item.state == MessageState::Complete;
-          })) co_return Fail<void>(ErrorCode::NotFound, "The message source version is unavailable");
+      if (!image || image->summary.project != id) co_return Fail<void>(ErrorCode::NotFound, "The message source version is unavailable");
       auto allowed = co_await Require(CollaborationAccess(actor, Capability::ReadSession, *image));
       if (!allowed.Succeeded()) co_return allowed;
+      auto loaded = co_await LoadSession(message->session);
+      if (!loaded.Succeeded()) co_return loaded;
+      image = Published(session->second);
+      if (!image || std::ranges::none_of(image->messages, [&](const auto& item) {
+            return item.ref == *message && item.state == MessageState::Complete;
+          })) co_return Fail<void>(ErrorCode::NotFound, "The message source version is unavailable");
     } else {
       const auto& resource = std::get<ResourceRef>(slice.source);
       if (resource.id.value.empty() || resource.version.empty()) co_return Fail<void>(ErrorCode::InvalidArgument, "Source resource version is required");
