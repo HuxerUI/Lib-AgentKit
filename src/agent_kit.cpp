@@ -361,12 +361,13 @@ AgentResult<void> AgentRuntime::RegisterTool(ToolDefinition tool) {
                          [](const auto& item) { return item->version; });
 }
 
-AgentResult<void> AgentRuntime::RegisterContextProvider(ContextProviderId id, ContextProvider provider) {
+AgentResult<void> AgentRuntime::RegisterContextProvider(ContextProviderId id, ContextProvider provider, ContextSourceDiscovery discover) {
   if (state_->stage != RuntimeState::Stage::Registering) return Fail<void>(ErrorCode::InvalidState, "Registration closed");
   if (id.value.empty() || !provider) return Fail<void>(ErrorCode::InvalidArgument, "Invalid context provider");
-  if (!state_->context.emplace(std::move(id), std::move(provider)).second) {
+  if (!state_->context.emplace(id, std::move(provider)).second) {
     return Fail<void>(ErrorCode::Conflict, "Context provider ID already registered");
   }
+  if (discover) state_->context_source_discovery.emplace(std::move(id), std::move(discover));
   return AgentResult<void>::Success();
 }
 

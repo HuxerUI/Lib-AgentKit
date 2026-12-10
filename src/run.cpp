@@ -9,6 +9,13 @@
 namespace huxerui::agentkit::detail {
 namespace {
 
+void RecordContextLabels(RunSnapshot& run, std::vector<std::string> labels) {
+  for (auto& label : labels) {
+    if (std::ranges::find(run.context_labels, label) == run.context_labels.end())
+      run.context_labels.push_back(std::move(label));
+  }
+}
+
 struct PendingCall {
   std::string id;
   std::string name;
@@ -861,7 +868,8 @@ Async<ModelReply> RuntimeState::RunHostModel(RunId id, ModelInput input) {
         .continuation = allow_tools ? run.continuation : std::nullopt,
         .allow_server_state = false, .instructions = agent.instructions, .items = run.items,
         .output_schema = input.output_schema, .deadline = run.deadline, .stop = run.stop.get_token()};
-    auto context = co_await AssembleProjectInput(run, input.context);
+    std::vector<std::string> context_labels;
+    auto context = co_await AssembleProjectInput(run, context_labels, input.context);
     if (!context.Succeeded()) co_return Result::Failure(context.Error());
     for (auto& item : context.Value()) request.items.push_back(std::move(item));
     auto goal_context = co_await GoalContext(run);
@@ -892,6 +900,7 @@ Async<ModelReply> RuntimeState::RunHostModel(RunId id, ModelInput input) {
     if (AtTokenBudget(run, budget) || run.view.usage.model_turns >= budget.model_turns.value_or(32))
       co_return Fail<ModelReply>(ErrorCode::BudgetExceeded, "Run reached its model budget");
     ++run.view.usage.model_turns;
+    RecordContextLabels(run.view, std::move(context_labels));
     run.view.model_active = true;
     ++session.sequence;
     auto committed = co_await WhenSaved(Persist(session));
@@ -1089,7 +1098,8 @@ Task<void> RuntimeState::DriveModelConversation(RunId id) {
       if (!skills.Succeeded()) { FailRun(*this, run, skills.Error()); co_return; }
       if (authorized_at != access_revision) continue;
     }
-    auto context = co_await AssembleProjectInput(run);
+    std::vector<std::string> context_labels;
+    auto context = co_await AssembleProjectInput(run, context_labels);
     if (run.stop.stop_requested()) co_return;
     if (!context.Succeeded()) { FailRun(*this, run, context.Error()); co_return; }
     auto goal_context = co_await GoalContext(run);
@@ -1131,6 +1141,7 @@ Task<void> RuntimeState::DriveModelConversation(RunId id) {
       co_return;
     }
     ++run.view.usage.model_turns;
+    RecordContextLabels(run.view, std::move(context_labels));
     run.view.model_active = true;
     run.model_boundary = false;
     ++session.sequence;

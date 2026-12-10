@@ -469,7 +469,8 @@ public:
   /// @brief Adds a resolver for authorized resource selections under its host-assigned ID.
   /// @param id Host-assigned identifier listed in AgentDefinition::context.
   /// @param provider Callback serving selections from an authorized resource version.
-  AgentResult<void> RegisterContextProvider(ContextProviderId id, ContextProvider provider);
+  /// @param discover Optional discovery callback for workspace Runs without delegated or explicitly restricted source scopes.
+  AgentResult<void> RegisterContextProvider(ContextProviderId id, ContextProvider provider, ContextSourceDiscovery discover = {});
 
   /// @brief Registers an agent definition and optional workflow entry points.
   /// @param agent Agent dependencies and workflow entry points, including an optional restore callback.

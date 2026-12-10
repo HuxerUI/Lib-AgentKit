@@ -77,6 +77,7 @@ huxerui::ApplicationHook MakeRunSettingsTestInstaller(huxerui::File database, hu
 huxerui::ApplicationHook MakeCodeTestInstaller(
     huxerui::File database, huxerui::File workspace, huxerui::agentkit::ModelRegistration model, huxerui::File ctest,
     PreviewStoreAdapter adapt_store = {}, ConfiguredPreviewDriver drive = {});
+int RunProjectInstructionsAcceptance(huxerui::File root, huxerui::File profile);
 
 namespace {
 
@@ -1740,6 +1741,21 @@ void VerifyExpertTimeline(const File& data, const File& workspace) {
       group.Find(UiSelector::Key("chat-expert-conclusion")).Count() == 2; },
       "The timeline did not show both expert statuses and conclusions");
   std::cout << "The restored conversation displayed both completed experts and their conclusions in the timeline\n";
+}
+
+void VerifyProjectInstructionsTimeline(const File& data) {
+  const Application application{App, {.application_hooks = {MakePreviewInstaller(data.Child("sessions.sqlite3"), false)}}};
+  UiTest ui(application, {.viewport = {1080.0F, 880.0F}, .resources = {.locale = Locale::FromLanguageTag("en-US")}});
+  for (const auto* name : {"alpha", "beta"}) {
+    const auto row = ConversationRow(ui, "Project rules " + std::string(name));
+    Wait(ui, [&] { return row.Exists() && row.One().in_viewport; }, "The project instructions conversation did not reopen");
+    row.Tap();
+    const auto history = ui.Find(UiSelector::Key("agent-chat-history"));
+    const auto label = UiSelector::Text("Context used: AGENTS.md \xc2\xb7 components/" + std::string(name) + "/AGENTS.md");
+    Wait(ui, [&] { return history.Exists() && history.Find(label).Exists(); },
+        "The restored conversation did not display its project instruction files");
+  }
+  std::cout << "Both restored timelines displayed their own project instruction files\n";
 }
 #endif
 
@@ -8694,7 +8710,8 @@ void VerifyHostTools(const File& root, std::string url, bool full_access = false
   std::vector<HostToolCase> cases{
       {"PowerShell process result", "run_powershell", "Run PowerShell", {{"command",
           "Set-Content -Path approved.txt -Value created; "
-          "[Console]::WriteLine('GanWork \xe6\xb5\x8b\xe8\xaf\x95'); [Console]::Error.WriteLine('fixture error'); exit 7"}}},
+          "[Console]::WriteLine('GanWork \xe6\xb5\x8b\xe8\xaf\x95'); [Console]::Error.WriteLine('fixture error'); exit 7"},
+          {"working_directory", ""}}},
       {"Denied PowerShell", "run_powershell", "Run PowerShell",
           {{"command", "Set-Content -Path denied.txt -Value denied"}, {"working_directory", workspace.Path()}}, true},
       {"Standalone PowerShell", "run_powershell", "Run PowerShell", {{"command", "Set-Content -Path isolated.txt -Value isolated"}}},
@@ -11121,6 +11138,14 @@ void VerifyLocalization(const File& root) {
 
 int main(int argc, char** argv) {
 #ifdef _WIN32
+  if (argc == 4 && std::string_view(argv[1]) == "--project-instructions") {
+    try { return RunProjectInstructionsAcceptance(File(argv[2]), File(argv[3])); }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
+  if (argc == 3 && std::string_view(argv[1]) == "--project-instructions-timeline") {
+    try { VerifyProjectInstructionsTimeline(File(argv[2])); return 0; }
+    catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
   if ((argc == 3 || argc == 4) && (std::string_view(argv[1]) == "--tool-auto-review" ||
       std::string_view(argv[1]) == "--mcp-full-access")) {
     try {

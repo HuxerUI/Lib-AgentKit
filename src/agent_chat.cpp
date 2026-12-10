@@ -767,6 +767,14 @@ View ChatRunActivity(RunSnapshot run, bool waits_for_approval,
   const bool busy = run.state == RunState::Running || run.state == RunState::Cancelling;
   std::vector<View> content{ChatActivityHeader(status, std::move(time), busy, run.state == RunState::Failed,
       std::move(disclosure))};
+  if (!run.context_labels.empty()) {
+    std::string paths;
+    for (const auto& label : run.context_labels) {
+      if (!paths.empty()) paths += " · ";
+      paths += label;
+    }
+    content.push_back(Text(StringVariant::Format(ui_run_context_sources, paths), TextRole::Label).Style(action));
+  }
   if (has_work && open) {
     std::vector<View> entries;
     const TextStyle note{Font::System(13.0F), colors.on_surface_variant};

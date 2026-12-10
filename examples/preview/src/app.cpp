@@ -28,6 +28,7 @@
 #include "run_plan.h"
 #include "run_settings.h"
 #include "preview_settings.h"
+#include "project_instructions.h"
 #include "preview_store.h"
 #include "preview_theme.h"
 #include "workspace_evidence.h"
@@ -1335,11 +1336,15 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
   const bool workspace_tests = test_runner.has_value() && (code || can_add_models);
   Require(agentkit_preview::RegisterCollaborationActivity(*registered));
   Require(agentkit_preview::RegisterRunPlan(*registered));
+  Require(agentkit_preview::RegisterProjectInstructions(*registered, workspaces));
   const auto register_workspace_agent = [&](kit::AgentRegistration agent) {
     auto tools = agentkit_preview::WorkspaceModelTools(workspace_tests);
     agent.definition.tools.insert(agent.definition.tools.end(), tools.begin(), tools.end());
     agent.definition.tools.push_back(agentkit_preview::UpdateRunPlan);
     agent.definition.content_types.push_back(agentkit_preview::RunPlanContent);
+    agent.definition.context.insert(agent.definition.context.begin(), agentkit_preview::ProjectInstructionsContext);
+    agent.definition.instructions += "\nWhen working in a project, inspect newly identified target directories before editing "
+        "or running their tests. Follow the project instructions supplied for the files in scope.";
     if (service && service->imported_skills) agent.definition.skill_sources.push_back(agentkit_preview::ImportedSkills);
     agent.definition.tool_catalogs = catalogs;
     Require(registered->RegisterAgent(agentkit_preview::WithConversationCollaboration(registered, std::move(agent), [host] {
@@ -3642,6 +3647,24 @@ ApplicationHook MakeCodeTestInstaller(File database, File workspace, kit::ModelR
     if (drive) UseApplicationTaskScope().Launch([service, drive]() -> Task<void> {
       auto started = co_await WaitForRuntime(service);
       co_await drive(std::move(started), service->startup_workspace, ProjectFor(service->startup_workspace));
+    });
+  };
+}
+
+ApplicationHook MakeProjectInstructionsTestInstaller(File database, File first, File second, File profile,
+    std::function<Task<void>(std::shared_ptr<kit::AgentRuntime>, kit::WorkspaceId, kit::WorkspaceId, kit::ModelProviderRef)> drive,
+    std::function<void(std::string)> failure) {
+  return [database = std::move(database), first = std::move(first), second = std::move(second), profile = std::move(profile),
+          drive = std::move(drive), failure = std::move(failure)](ApplicationContext& context) {
+    auto model = LoadPreviewModelForTest(profile);
+    const auto ref = model.ref;
+    auto service = InstallPreview(context, database, false, first, std::move(model));
+    UseApplicationTaskScope().Launch([service, second, ref, drive, failure]() -> Task<void> {
+      auto started = co_await WaitForRuntime(service);
+      if (!started.Succeeded()) { failure(started.Error().message); co_return; }
+      auto added = co_await service->workspaces->AddAsync(second, {});
+      if (!added.Succeeded()) { failure(added.Error().message); co_return; }
+      co_await drive(std::move(started).Value(), *service->startup_workspace, std::move(added).Value(), ref);
     });
   };
 }

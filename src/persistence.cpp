@@ -217,6 +217,7 @@ void to_json(nlohmann::json& wire, const RunSnapshot& run) {
   wire["reasoning_summary"] = run.reasoning_summary;
   wire["model_active"] = run.model_active;
   if (run.context_usage) wire["context_usage"] = *run.context_usage;
+  if (!run.context_labels.empty()) wire["context_labels"] = run.context_labels;
 }
 
 void from_json(const nlohmann::json& wire, RunSnapshot& run) {
@@ -243,6 +244,7 @@ void from_json(const nlohmann::json& wire, RunSnapshot& run) {
   run.reasoning_summary = wire.value("reasoning_summary", std::string{});
   run.model_active = wire.value("model_active", false);
   run.context_usage = wire.value("context_usage", std::optional<ModelContextUsage>{});
+  run.context_labels = wire.value("context_labels", std::vector<std::string>{});
 }
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(FormRequest, title, schema, presentation, expires_at)

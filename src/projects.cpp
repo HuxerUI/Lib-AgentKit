@@ -406,7 +406,8 @@ Async<std::vector<ContextFragment>> ReadResourceContext(RuntimeState& runtime, c
   const auto epoch = runtime.access_revision;
   std::vector<ContextFragment> fragments;
   for (const auto& provider : providers) {
-    auto found = co_await runtime.context.at(provider)({actor, run.view.model.id, remaining, bytes_left, run.stop.get_token()});
+    auto found = co_await runtime.context.at(provider)({actor, run.view.model.id, remaining, bytes_left,
+        run.stop.get_token(), runtime.sessions.at(run.view.session).summary.workspace});
     if (run.stop.stop_requested()) co_return Fail<std::vector<ContextFragment>>(ErrorCode::AlreadyClosed, "Run closed");
     if (epoch != runtime.access_revision)
       co_return Fail<std::vector<ContextFragment>>(ErrorCode::Conflict, "Resource context access changed");
@@ -420,6 +421,8 @@ Async<std::vector<ContextFragment>> ReadResourceContext(RuntimeState& runtime, c
       }
       if (text && !ValidUtf8(*text))
         co_return Fail<std::vector<ContextFragment>>(ErrorCode::ProtocolError, "Context provider returned invalid UTF-8");
+      if (fragment.label.size() > 1024 || !ValidUtf8(fragment.label))
+        co_return Fail<std::vector<ContextFragment>>(ErrorCode::ProtocolError, "Context provider returned an invalid source label");
       if (json) {
         auto valid = ValidateJson(*json, JsonSchema{JsonValue{true}});
         if (!valid.Succeeded()) co_return Result::Failure(valid.Error());
@@ -437,7 +440,8 @@ Async<std::vector<ContextFragment>> ReadResourceContext(RuntimeState& runtime, c
 
 } // namespace
 
-Async<std::vector<ModelContent>> RuntimeState::AssembleProjectInput(const RunExecution& run, std::vector<SourceSlice> extra) {
+Async<std::vector<ModelContent>> RuntimeState::AssembleProjectInput(const RunExecution& run,
+    std::vector<std::string>& labels, std::vector<SourceSlice> extra) {
   using Result = AgentResult<std::vector<ModelContent>>;
   if (run.delegate && std::ranges::any_of(extra, [&](const auto& source) {
         return std::ranges::find(run.input.context, source) == run.input.context.end();
@@ -445,13 +449,30 @@ Async<std::vector<ModelContent>> RuntimeState::AssembleProjectInput(const RunExe
   for (const auto& source : run.input.context) {
     if (std::ranges::find(extra, source) == extra.end()) extra.push_back(source);
   }
+  const auto& session = sessions.at(run.view.session);
+  if (session.summary.workspace && !run.delegate && !Scope(run)) {
+    const auto epoch = access_revision;
+    for (const auto& provider : agents.at(run.view.agent.id).context) {
+      const auto discovery = context_source_discovery.find(provider);
+      if (discovery == context_source_discovery.end()) continue;
+      auto discovered = co_await discovery->second({*session.summary.workspace, run.input.text, run.items, run.stop.get_token()});
+      if (!discovered.Succeeded()) co_return Result::Failure(discovered.Error());
+      if (run.stop.stop_requested()) co_return Fail<std::vector<ModelContent>>(ErrorCode::AlreadyClosed, "Run closed");
+      if (access_revision != epoch)
+        co_return Fail<std::vector<ModelContent>>(ErrorCode::Conflict, "Resource context access changed");
+      for (auto& source : discovered.Value()) {
+        if (!std::holds_alternative<ResourceRef>(source.source))
+          co_return Fail<std::vector<ModelContent>>(ErrorCode::ProtocolError, "Context source discovery must return resource references");
+        if (std::ranges::find(extra, source) == extra.end()) extra.push_back(std::move(source));
+      }
+    }
+  }
   if (extra.empty()) co_return Result::Success({});
   if (const auto* scope = Scope(run); scope && std::ranges::any_of(extra, [&](const auto& input) {
         return std::ranges::find(scope->inputs, input) == scope->inputs.end();
       })) {
     co_return Fail<std::vector<ModelContent>>(ErrorCode::PermissionDenied, "The source is outside the work request");
   }
-  const auto& session = sessions.at(run.view.session);
   const auto authorized_at = access_revision;
   auto request = Request(run.principal, Capability::SendToModel, &session, &run);
   auto actor = request.actor;
@@ -485,6 +506,7 @@ Async<std::vector<ModelContent>> RuntimeState::AssembleProjectInput(const RunExe
     if (std::holds_alternative<ResourceRef>(source.source)) {
       auto fragment = std::ranges::find(resource_context, source, &ContextFragment::source);
       if (fragment != resource_context.end()) {
+        if (!fragment->label.empty()) labels.push_back(std::move(fragment->label));
         content.push_back(std::move(fragment->content));
         resource_context.erase(fragment);
       }

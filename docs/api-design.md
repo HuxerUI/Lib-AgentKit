@@ -705,6 +705,7 @@ struct RunSnapshot {
   std::optional<RunCompletion> result;
   std::optional<AgentError> failure;
   std::optional<ExecutionProfileRef> execution_profile;
+  std::vector<std::string> context_labels;
 };
 
 struct FormRequest {
@@ -1318,11 +1319,13 @@ struct ContextRequest {
   std::vector<SourceSlice> selected;
   std::uint64_t byte_limit;
   std::stop_token stop;
+  std::optional<WorkspaceId> workspace;
 };
 
 struct ContextFragment {
   SourceSlice source;
   ModelContent content;
+  std::string label;
 };
 
 struct ContextSnapshot {
@@ -1330,9 +1333,19 @@ struct ContextSnapshot {
 };
 
 using ContextProvider = std::function<Async<ContextSnapshot>(ContextRequest)>;
+
+struct ContextDiscoveryRequest {
+  WorkspaceId workspace;
+  std::string_view input;
+  std::span<const ModelItem> items;
+  std::stop_token stop;
+};
+
+using ContextSourceDiscovery = std::function<Async<std::vector<SourceSlice>>(ContextDiscoveryRequest)>;
 ```
 
 - 执行器检查模型能力和预算，向上下文提供器获取已授权的版本化片段，再以当前模型接收方校验并装配历史与工具声明。`ModelTurnRequest` 拥有数据，适配器持有鉴权，续轮状态通过下述契约传递。工具名映射由本轮声明确定。
+- 宿主可为提供器登记来源发现回调，为绑定工作区的常规 Run 自动发现资源引用。引用由现有的来源和模型接收方权限校验处理。片段可提供展示名称，实际装入模型请求的名称累积记录在 `RunSnapshot::context_labels`。
 - `SendInput::context` 和 `ModelInput::context` 中的 `ResourceRef` 按 `AgentDefinition::context` 的登记顺序交给宿主提供器。每次调用只传递尚未解析的已授权切片，以及 Run、模型接收方、剩余额度和取消令牌。提供器可跳过不负责的资源。返回片段须保留请求的资源 ID、版本与位置，正文可用 UTF-8 文本或 JSON，角色为 `Context`。宿主负责核对实际版本和 UTF-8 选区边界。运行时按输入顺序组装片段，发送前再核对授权。缺少提供器时返回 `Unsupported`，所有提供器均未能解析时返回 `NotFound`，返回额外切片、重复切片或替换版本时返回 `ProtocolError`。读取中撤权使该轮停止，超出额度时返回 `BudgetExceeded`。
 - 当输入引用完整的产物版本且宿主提供结构化预览时，执行器可将该预览作为模型上下文。装配前复核来源和 `SendToModel`，装配后核对解析结果的产物 ID 和版本并再次检查权限。准备工具时，`ToolPrepareContext::sources` 提供获准的输入引用。工具将实际使用的来源登记到 `PreparedChange::inputs`，由执行器在写入前复核。
 - 每条流只允许一个读者。适配器解码供应商格式，文本增量以有效 UTF-8 交付，工具参数可以按字节分段。正常流含一个结束事件。EOF 之前缺少结束、顺序错误、调用 ID 重复或超长数据返回 `ProtocolError`。传输错误返回 `ProviderFailure`，截断保留已显示内容并关闭该轮。
@@ -2697,7 +2710,7 @@ public:
   AgentResult<void> RegisterTool(ToolDefinition tool);
   AgentResult<void> RegisterToolCatalog(ToolCatalogId catalog);
   Async<void> ReplaceToolCatalogAsync(ToolCatalogId catalog, ToolCatalogSnapshot snapshot);
-  AgentResult<void> RegisterContextProvider(ContextProviderId id, ContextProvider provider);
+  AgentResult<void> RegisterContextProvider(ContextProviderId id, ContextProvider provider, ContextSourceDiscovery discover = {});
   AgentResult<void> RegisterSkillSource(SkillSourceId id, std::shared_ptr<SkillSource> source);
   AgentResult<void> RegisterAgent(AgentRegistration agent);
   AgentResult<void> RegisterContentComponent(ContentComponentRegistration component);

@@ -8,6 +8,7 @@
 #include <huxerui/agentkit/session.h>
 #include <huxerui/stream.h>
 
+#include <span>
 #include <stop_token>
 
 namespace huxerui::agentkit {
@@ -365,6 +366,8 @@ struct ContextRequest {
   std::uint64_t byte_limit;
   /// Cancellation signal for the current context read.
   std::stop_token stop;
+  /// Workspace bound to the conversation, when present.
+  std::optional<WorkspaceId> workspace;
 };
 
 /// @brief Resolved model content for one exact requested selection.
@@ -373,6 +376,8 @@ struct ContextFragment {
   SourceSlice source;
   /// Context-role text or JSON to submit after reauthorization.
   ModelContent content;
+  /// Optional user-visible source label. Use a concise label suitable for the conversation transcript.
+  std::string label;
 };
 
 /// @brief One ContextProvider response to a ContextRequest.
@@ -383,5 +388,21 @@ struct ContextSnapshot {
 
 /// @brief Host reader for versioned ResourceRef context. The runtime validates contents and preserves input order.
 using ContextProvider = std::function<Async<ContextSnapshot>(ContextRequest)>;
+
+/// @brief Inputs for discovering context sources in a Run's workspace before a model turn.
+struct ContextDiscoveryRequest {
+  /// Workspace bound to the Run.
+  WorkspaceId workspace;
+  /// Current user input, used to identify relevant context sources.
+  std::string_view input;
+  /// Model conversation prefix assembled for this turn, including tool calls and results.
+  std::span<const ModelItem> items;
+  /// Cancellation signal for the current discovery.
+  std::stop_token stop;
+};
+
+/// @brief Discovers versioned resource references for authorization and resolution by a ContextProvider.
+/// @note The request borrows input and items for the duration of the callback invocation. Copy any needed values before returning an async task.
+using ContextSourceDiscovery = std::function<Async<std::vector<SourceSlice>>(ContextDiscoveryRequest)>;
 
 } // namespace huxerui::agentkit

@@ -948,6 +948,8 @@ struct RunSnapshot {
   bool model_active = false;
   /// Occupancy of the latest model request with a known input budget, when available.
   std::optional<ModelContextUsage> context_usage;
+  /// Display labels of context fragments supplied to model turns in this Run.
+  std::vector<std::string> context_labels;
 };
 
 /// @brief Versioned interaction payload requesting user data.

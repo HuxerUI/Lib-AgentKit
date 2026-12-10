@@ -228,6 +228,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
     include(examples/preview/cmake/Skills.cmake)
     add_executable(huxerui_agentkit_preview_tests
             tests/preview_test.cpp
+            tests/project_instructions_test.cpp
             examples/preview/src/app.cpp
             examples/preview/src/attachment_imports.cpp
             examples/preview/src/imported_skills.cpp
@@ -255,6 +256,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
             examples/preview/src/model_catalog.cpp
             examples/preview/src/run_settings.cpp
             examples/preview/src/preview_settings.cpp
+            examples/preview/src/project_instructions.cpp
             examples/preview/src/release_workflow.cpp
             examples/preview/src/side_chat.cpp
             examples/preview/src/workspace_evidence.cpp

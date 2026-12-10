@@ -529,11 +529,11 @@ kit::ToolResourceResolver HostToolResources(std::shared_ptr<CodeWorkspaces> work
       co_return Result::Success({});
     const auto arguments = EncodeJson(invocation.arguments);
     std::optional<huxerui::File> folder;
-    if (arguments.contains("working_directory")) {
-      const auto path = arguments.at("working_directory").get<std::string>();
-      if (path.empty() || path.size() > 4096 || !fs::u8path(path).is_absolute())
+    const auto directory = arguments.value("working_directory", std::string{});
+    if (!directory.empty()) {
+      if (directory.size() > 4096 || !fs::u8path(directory).is_absolute())
         co_return Fail<Grants>(kit::ErrorCode::InvalidArgument, "The working directory must be an absolute local path");
-      folder.emplace(path);
+      folder.emplace(directory);
     } else if (invocation.workspace) {
       const auto workspace = workspaces->Find(*invocation.workspace);
       if (workspace) folder = workspace->NativeFolder();
@@ -552,7 +552,8 @@ kit::AgentResult<void> RegisterHostTools(const std::shared_ptr<kit::AgentRuntime
   auto shell = runtime->RegisterTool({.id = RunPowerShell, .version = 1,
       .description = "Run a Windows PowerShell command. Returns exit_code, stdout, stderr, and truncated. "
           "The default working directory is the linked project or this run's private task directory.",
-      .input_schema = Schema({{"command", {{"type", "string"}}}, {"working_directory", {{"type", "string"}}},
+      .input_schema = Schema({{"command", {{"type", "string"}}}, {"working_directory", {{"type", "string"},
+          {"description", "Absolute directory. Omit this field or leave it empty to use the default working directory."}}},
           {"timeout_seconds", {{"type", "integer"}, {"minimum", 1}, {"maximum", 120}}}}, "command"),
       .effect = kit::ToolEffect::ExternalSubmit,
       .prepare = [access](kit::ToolPrepareContext context, kit::ToolRequest request) {

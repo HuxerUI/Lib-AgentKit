@@ -593,6 +593,7 @@ public:
   Async<void> ValidateToolBlocks(const SessionData& session, const RunExecution& run, std::vector<ContentBlock>& blocks);
   std::map<AgentId, HostWorkflow> workflows;
   std::map<ContextProviderId, ContextProvider> context;
+  std::map<ContextProviderId, ContextSourceDiscovery> context_source_discovery;
   std::map<SessionId, SessionData> sessions;
   std::map<RunId, RunExecution> runs;
   std::map<std::pair<PrincipalId, CommandId>, CommandRecord> commands;
@@ -1354,7 +1355,8 @@ public:
 
   Async<void> ValidateInputSources(const SessionData& session, ActionParty actor, const std::vector<SourceSlice>& sources);
 
-  Async<std::vector<ModelContent>> AssembleProjectInput(const RunExecution& run, std::vector<SourceSlice> extra = {});
+  Async<std::vector<ModelContent>> AssembleProjectInput(const RunExecution& run, std::vector<std::string>& labels,
+      std::vector<SourceSlice> extra = {});
 
   ProjectData* FinishProjectRun(const RunSnapshot& run);
 
