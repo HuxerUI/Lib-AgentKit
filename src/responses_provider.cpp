@@ -240,7 +240,9 @@ public:
         const auto& envelope = response ? *response : event;
         const auto* error = Member(envelope, "error");
         if (auto context = ModelContextError(error ? *error : envelope)) return AgentResult<bool>::Failure(std::move(*context));
-        return Fail<bool>(ErrorCode::ProviderFailure, "Responses request did not complete");
+        auto err = Error(ErrorCode::ProviderFailure, "Responses request did not complete");
+        err.provider_code = std::string(TransientStreamError);
+        return AgentResult<bool>::Failure(std::move(err));
       }
       if (type == "response.created" && store_) {
         if (!response_id_.empty()) throw std::invalid_argument("Response stream was created twice");
@@ -273,7 +275,9 @@ public:
       }
       return AgentResult<bool>::Success(false);
     } catch (const std::exception&) {
-      return Fail<bool>(ErrorCode::ProtocolError, "Malformed Responses event");
+      auto err = Error(ErrorCode::ProtocolError, "Malformed Responses event");
+      err.provider_code = std::string(TransientMalformedEvent);
+      return AgentResult<bool>::Failure(std::move(err));
     }
   }
 
@@ -344,7 +348,11 @@ private:
                reason == "context_window_exceeded") events.emplace_back(ModelFinished{ModelFinishReason::ContextLimit});
       else if (reason == "max_output_tokens" || reason == "max_messages") {
         events.emplace_back(ModelFinished{ModelFinishReason::Length});
-      } else return Fail<bool>(ErrorCode::ProviderFailure, "Responses turn ended incomplete");
+      } else {
+        auto err = Error(ErrorCode::ProviderFailure, "Responses turn ended incomplete");
+        err.provider_code = std::string(TransientStreamError);
+        return AgentResult<bool>::Failure(std::move(err));
+      }
       return AgentResult<bool>::Success(true);
     }
     const auto& output = response.at("output");
@@ -406,8 +414,8 @@ private:
       if (item.kind == OutputKind::Function) events.emplace_back(ModelToolFinished{item.call_id});
     }
     if (structured_ && calls_.empty()) {
-      auto value = ParseJson(text);
-      if (!value.Succeeded()) return Fail<bool>(ErrorCode::ProtocolError, "Structured response is invalid JSON");
+      auto value = ParseStructuredModelJson(text, "Structured response is invalid JSON");
+      if (!value.Succeeded()) return AgentResult<bool>::Failure(value.Error());
       events.emplace_back(ModelStructuredOutput{std::move(value).Value()});
     }
     auto resume = SaveResume(output, !text.empty());

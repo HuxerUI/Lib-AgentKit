@@ -231,40 +231,62 @@ public:
       auto document = Json::parse(frame.data);
       if (const auto* failure = Member(document, "error")) {
         if (auto context = ModelContextError(*failure)) return AgentResult<bool>::Failure(std::move(*context));
-        return Fail<bool>(ErrorCode::ProviderFailure, "Model reported a stream error");
+        auto err = Error(ErrorCode::ProviderFailure, "Model reported a stream error");
+        err.provider_code = std::string(TransientStreamError);
+        return AgentResult<bool>::Failure(std::move(err));
       }
       if (frame.type == "error") {
         if (auto context = ModelContextError(document)) return AgentResult<bool>::Failure(std::move(*context));
-        return Fail<bool>(ErrorCode::ProviderFailure, "Model reported a stream error");
+        auto err = Error(ErrorCode::ProviderFailure, "Model reported a stream error");
+        err.provider_code = std::string(TransientStreamError);
+        return AgentResult<bool>::Failure(std::move(err));
       }
       const auto* usage = Member(document, "usage");
+      bool has_usage = false;
       if (usage) {
+        if (!usage->is_object()) throw std::invalid_argument("Usage record is invalid");
         const auto* input = Member(*usage, "prompt_tokens");
         const auto* output = Member(*usage, "completion_tokens");
-        if (!input || !output) throw std::invalid_argument("Usage record is incomplete");
-        events.emplace_back(ModelUsage{{.input_tokens = Count(*input), .output_tokens = Count(*output)}});
+        if (input && output) {
+          events.emplace_back(ModelUsage{{.input_tokens = Count(*input), .output_tokens = Count(*output)}});
+          has_usage = true;
+        }
       }
-      auto choices = document.at("choices");
-      if (!choices.is_array() || choices.size() > 1) throw std::invalid_argument("Only one model choice is supported");
-      if (choices.empty()) return finish_ && usage ? Finish(events) : AgentResult<bool>::Success(false);
-      if (finish_) throw std::invalid_argument("Unexpected delta after the final choice");
-      const auto& choice = choices.front();
-      if (Count(choice.at("index")) != 0) throw std::invalid_argument("Unexpected model choice index");
+      const auto* choices = Member(document, "choices");
+      if (!choices) {
+        if (usage) return finish_ && has_usage ? Finish(events) : AgentResult<bool>::Success(false);
+        throw std::invalid_argument("Missing choices array");
+      }
+      if (!choices->is_array() || choices->size() > 1) throw std::invalid_argument("Only one model choice is supported");
+      if (choices->empty()) return finish_ && has_usage ? Finish(events) : AgentResult<bool>::Success(false);
+      const auto& choice = choices->front();
+      if (finish_) {
+        const auto* delta = Member(choice, "delta");
+        const bool empty_delta = !delta || (delta->is_object() &&
+            String(*delta, "content").empty() && String(*delta, "refusal").empty() && !Member(*delta, "tool_calls"));
+        if (empty_delta) return has_usage ? Finish(events) : AgentResult<bool>::Success(false);
+        throw std::invalid_argument("Unexpected delta after the final choice");
+      }
+      if (const auto* index = Member(choice, "index"); index && Count(*index) != 0)
+        throw std::invalid_argument("Unexpected model choice index");
       if (const auto* delta = Member(choice, "delta")) DecodeDelta(*delta, events);
       auto finish = String(choice, "finish_reason");
       if (!finish.empty()) {
-        if (finish == "stop") finish_ = refused_ ? ModelFinishReason::Refused : ModelFinishReason::Completed;
+        if (finish == "stop" || finish == "eos" || finish == "end_turn" || finish == "completed")
+          finish_ = refused_ ? ModelFinishReason::Refused : ModelFinishReason::Completed;
         else if (finish == "tool_calls") finish_ = ModelFinishReason::ToolCalls;
         else if (finish == "length" || finish == "max_tokens") finish_ = ModelFinishReason::Length;
         else if (finish == "context_length_exceeded" || finish == "model_context_window_exceeded" ||
                  finish == "context_window_exceeded") finish_ = ModelFinishReason::ContextLimit;
         else if (finish == "content_filter" || finish == "sensitive") finish_ = ModelFinishReason::Filtered;
         else return Fail<bool>(ErrorCode::ProtocolError, "Model returned an unsupported finish reason");
-        if (!request_usage_ || usage) return Finish(events);
+        if (!request_usage_ || has_usage) return Finish(events);
       }
       return AgentResult<bool>::Success(false);
     } catch (const std::exception&) {
-      return Fail<bool>(ErrorCode::ProtocolError, "Malformed Chat Completions event");
+      auto err = Error(ErrorCode::ProtocolError, "Malformed Chat Completions event");
+      err.provider_code = std::string(TransientMalformedEvent);
+      return AgentResult<bool>::Failure(std::move(err));
     }
   }
 
@@ -301,7 +323,8 @@ private:
     if (!json_tool_id_.empty()) throw std::invalid_argument("Unexpected native tool call in JSON mode");
     if (!tools->is_array()) throw std::invalid_argument("Invalid tool call delta");
     for (const auto& chunk : *tools) {
-      auto index = Count(chunk.at("index"));
+      const auto* idx_field = Member(chunk, "index");
+      auto index = idx_field ? Count(*idx_field) : (tools->size() == 1 ? std::uint64_t{0} : throw std::invalid_argument("Missing tool call index"));
       if (index >= (multiple_ ? 128 : 1)) throw std::invalid_argument("Tool call index exceeds limits");
       auto& call = calls_[static_cast<std::size_t>(index)];
       auto type = String(chunk, "type");
@@ -340,26 +363,31 @@ private:
     const auto json = UnwrapJsonFence(text);
     auto parsed = ParseJson(json);
     const auto* object = parsed.Succeeded() ? std::get_if<JsonValue::Object>(&parsed.Value().value) : nullptr;
-    if (object && object->contains("answer") &&
-        (object->size() == 1 || (object->size() == 2 && object->contains("progress")))) {
+    if (object && object->contains("answer") && !object->contains("tool")) {
       if (const auto* answer = std::get_if<std::string>(&object->at("answer").value); answer && !TrimWhitespace(*answer).empty()) {
         events.emplace_back(ModelTextDelta{*answer});
         return Result::Success(ModelFinishReason::Completed);
       }
     }
-    if (object && object->contains("tool") && object->contains("arguments") &&
-        (object->size() == 2 || (object->size() == 3 && object->contains("progress")))) {
+    if (object && object->contains("tool") && object->contains("arguments") && !object->contains("answer")) {
       const auto* offered = std::get_if<std::string>(&object->at("tool").value);
       const auto* name = offered ? names_.Offered(*offered) : nullptr;
       if (!name) return Fail<ModelFinishReason>(ErrorCode::ProtocolError, "Model requested an unoffered JSON tool");
-      auto arguments = ToWireJson(object->at("arguments")).dump();
+      std::string arguments;
+      if (const auto* raw_args = std::get_if<std::string>(&object->at("arguments").value)) {
+        auto nested = ParseJson(TrimWhitespace(*raw_args));
+        arguments = nested.Succeeded() ? ToWireJson(nested.Value()).dump() : ToWireJson(object->at("arguments")).dump();
+      } else {
+        arguments = ToWireJson(object->at("arguments")).dump();
+      }
       if (arguments.size() > max_argument_bytes)
         return Fail<ModelFinishReason>(ErrorCode::ProtocolError, "JSON tool arguments exceed the size limit");
       if (const auto note = object->find("progress"); note != object->end()) {
         constexpr std::size_t progress_limit = 1024;
-        if (const auto* text = std::get_if<std::string>(&note->second.value);
-            text && text->size() <= progress_limit && text->find_first_not_of(" \t\r\n") != std::string::npos) {
-          events.emplace_back(ModelTextDelta{*text});
+        if (const auto* progress_text = std::get_if<std::string>(&note->second.value);
+            progress_text && progress_text->size() <= progress_limit &&
+            progress_text->find_first_not_of(" \t\r\n") != std::string::npos) {
+          events.emplace_back(ModelTextDelta{*progress_text});
         }
       }
       events.emplace_back(ModelToolStarted{json_tool_id_, *name});
@@ -415,8 +443,8 @@ private:
       if (!result.Succeeded()) return AgentResult<bool>::Failure(result.Error());
       reason = result.Value();
     } else if (reason == ModelFinishReason::Completed && structured_) {
-      auto result = ParseJson(tools_via_json_ ? UnwrapJsonFence(structured_text_) : std::string_view(structured_text_));
-      if (!result.Succeeded()) return Fail<bool>(ErrorCode::ProtocolError, "Structured model output is invalid JSON");
+      auto result = ParseStructuredModelJson(structured_text_, "Structured model output is invalid JSON");
+      if (!result.Succeeded()) return AgentResult<bool>::Failure(result.Error());
       events.emplace_back(ModelStructuredOutput{std::move(result).Value()});
     }
     if ((reason == ModelFinishReason::ToolCalls || reason == ModelFinishReason::Completed) &&

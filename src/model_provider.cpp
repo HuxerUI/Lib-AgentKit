@@ -29,7 +29,75 @@ std::string Base64(std::span<const std::byte> bytes) {
   return encoded;
 }
 
+std::string_view TrimModelText(std::string_view text) {
+  constexpr std::string_view whitespace = " \t\r\n";
+  const auto start = text.find_first_not_of(whitespace);
+  if (start == text.npos) return {};
+  return text.substr(start, text.find_last_not_of(whitespace) - start + 1);
+}
+
+std::string_view UnwrapModelJsonFence(std::string_view text) {
+  text = TrimModelText(text);
+  const auto newline = text.find('\n');
+  const auto opener = TrimModelText(text.substr(0, newline));
+  if (newline == text.npos || (opener != "```json" && opener != "```JSON" && opener != "```")) return text;
+  text = TrimModelText(text.substr(newline + 1));
+  if (text.ends_with("```")) text = TrimModelText(text.substr(0, text.size() - 3));
+  return text;
+}
+
+std::string_view ExtractModelJsonObject(std::string_view text) {
+  const auto unwrapped = UnwrapModelJsonFence(text);
+  if (unwrapped.starts_with('{')) return unwrapped;
+  for (std::string_view fence : {"```json", "```JSON", "```"}) {
+    auto pos = text.find(fence);
+    while (pos != text.npos) {
+      const auto nl = text.find('\n', pos + fence.size());
+      if (nl == text.npos) break;
+      const auto close = text.find("```", nl + 1);
+      if (close != text.npos) {
+        const auto inner = TrimModelText(text.substr(nl + 1, close - (nl + 1)));
+        if (inner.starts_with('{')) return inner;
+      }
+      pos = text.find(fence, nl + 1);
+    }
+  }
+  const auto start = text.find('{');
+  if (start == text.npos) return {};
+  bool in_string = false;
+  bool escape = false;
+  int depth = 0;
+  for (std::size_t i = start; i < text.size(); ++i) {
+    const char ch = text[i];
+    if (escape) { escape = false; continue; }
+    if (in_string) {
+      if (ch == '\\') escape = true;
+      else if (ch == '"') in_string = false;
+      continue;
+    }
+    if (ch == '"') in_string = true;
+    else if (ch == '{') ++depth;
+    else if (ch == '}') {
+      if (--depth == 0) return text.substr(start, i - start + 1);
+    }
+  }
+  return {};
+}
+
 } // namespace
+
+AgentResult<JsonValue> ParseStructuredModelJson(std::string_view text, std::string error_message) {
+  auto parsed = ParseJson(UnwrapModelJsonFence(text));
+  if (!parsed.Succeeded()) {
+    if (const auto extracted = ExtractModelJsonObject(text); !extracted.empty()) {
+      parsed = ParseJson(extracted);
+    }
+  }
+  if (parsed.Succeeded()) return parsed;
+  auto error = Error(ErrorCode::ProtocolError, std::move(error_message));
+  error.provider_code = std::string(InvalidStructuredOutput);
+  return AgentResult<JsonValue>::Failure(std::move(error));
+}
 
 ModelMediaKey ModelMediaIdentity(const ArtifactRef& ref) { return {ref.id, ref.version}; }
 
@@ -246,6 +314,21 @@ bool HasEventStream(const std::vector<HttpHeader>& headers) {
   });
 }
 
+std::optional<Duration> ParseRetryAfter(const std::vector<HttpHeader>& headers) {
+  for (const auto& header : headers) {
+    if (Lowercase(header.name) != "retry-after") continue;
+    std::string_view value(header.value);
+    while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
+    while (!value.empty() && (value.back() == ' ' || value.back() == '\t')) value.remove_suffix(1);
+    std::uint64_t seconds = 0;
+    const auto parsed = std::from_chars(value.data(), value.data() + value.size(), seconds);
+    if (parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && seconds > 0) {
+      return Duration{std::clamp<std::uint64_t>(seconds, 1, 15) * 1000};
+    }
+  }
+  return std::nullopt;
+}
+
 } // namespace
 
 AgentResult<std::string> ModelUrl(std::string_view base_url, bool authenticated, std::string_view path) {
@@ -319,20 +402,20 @@ Async<std::optional<AgentError>> ReadHttpContextError(const ModelBodyReader& rea
 
 } // namespace
 
-AgentResult<HttpRequest> MakeModelPost(std::string url, Duration timeout, std::optional<TimePoint> deadline) {
-  HttpRequest call{.url = std::move(url), .method = HttpMethod::Post,
+AgentResult<ModelHttpRequest> MakeModelPost(std::string url, Duration timeout, std::optional<TimePoint> deadline) {
+  ModelHttpRequest call{.url = std::move(url), .method = HttpMethod::Post,
       .headers = {{"Content-Type", "application/json"}, {"Accept", "text/event-stream"}}, .timeout = timeout};
   if (deadline) {
     const auto now = std::chrono::time_point_cast<Duration>(std::chrono::system_clock::now());
     if (*deadline <= now) {
-      return AgentResult<HttpRequest>::Failure(ModelTimeoutError(ModelTimeout::Total));
+      return AgentResult<ModelHttpRequest>::Failure(ModelTimeoutError(ModelTimeout::Total));
     }
     call.timeout = std::min(timeout, *deadline - now);
   }
-  return AgentResult<HttpRequest>::Success(std::move(call));
+  return AgentResult<ModelHttpRequest>::Success(std::move(call));
 }
 
-Async<std::unique_ptr<ModelTurnStream>> OpenModelStream(HttpRequest call, TaskScope tasks,
+Async<std::unique_ptr<ModelTurnStream>> OpenModelStream(ModelHttpRequest call, TaskScope tasks,
     const ModelHttpOpen& open, const std::function<Async<std::string>()>& credential,
     std::stop_token stop, std::unique_ptr<SseModelProtocol> protocol, ModelStreamTimeouts timeouts, ModelCredential method) {
   using Opened = AgentResult<std::unique_ptr<ModelTurnStream>>;
@@ -372,6 +455,7 @@ Async<std::unique_ptr<ModelTurnStream>> OpenModelStream(HttpRequest call, TaskSc
         opened.status == 401 || opened.status == 403 ? ErrorCode::PermissionDenied : ErrorCode::ProviderFailure;
     auto error = Error(code, "Model request returned HTTP " + std::to_string(opened.status));
     error.provider_code = std::to_string(opened.status);
+    if (opened.status == 429 || opened.status == 503) error.retry_after = ParseRetryAfter(opened.headers);
     co_return Opened::Failure(std::move(error));
   }
   if (!HasEventStream(opened.headers) || !opened.read) {
@@ -382,15 +466,23 @@ Async<std::unique_ptr<ModelTurnStream>> OpenModelStream(HttpRequest call, TaskSc
 
 ModelHttpOpen NativeModelTransport(std::shared_ptr<HttpClient> client) {
   if (!client) client = std::make_shared<HttpClient>();
-  return [client = std::move(client)](HttpRequest request)
+  return [client = std::move(client)](ModelHttpRequest request)
       -> Async<ModelHttpResponse> {
-    auto result = co_await client->SendStreamAsync(std::move(request));
+    HttpRequest http_request{
+        .url = std::move(request.url),
+        .method = request.method,
+        .headers = std::move(request.headers),
+        .body = HttpBody(std::move(request.body)),
+        .timeout = request.timeout};
+    auto result = co_await client->SendAsync(std::move(http_request));
     if (!result.Succeeded()) {
       const auto code = result.Error().code == HttpErrorCode::Timeout ? ErrorCode::DeadlineExceeded :
           result.Error().code == HttpErrorCode::Unsupported ? ErrorCode::Unsupported : ErrorCode::ProviderFailure;
-      co_return Fail<ModelHttpResponse>(code, "Model connection could not be opened");
+      auto error = Error(code, "Model connection could not be opened");
+      if (code == ErrorCode::ProviderFailure) error.provider_code = "connection_failed";
+      co_return AgentResult<ModelHttpResponse>::Failure(std::move(error));
     }
-    auto response = std::make_shared<HttpResponseStream>(std::move(result).Value());
+    auto response = std::make_shared<HttpResponse>(std::move(result).Value());
     auto headers = response->Headers();
     co_return AgentResult<ModelHttpResponse>::Success({
         .status = response->StatusCode(), .headers = {headers.begin(), headers.end()},

@@ -125,7 +125,8 @@ kit::Async<std::vector<DiscoveredModel>> DiscoverModels(ModelProfileInput endpoi
 
   const bool gemini = endpoint.provider == "gemini";
   const bool anthropic = endpoint.provider == "anthropic";
-  HttpRequest request{.url = url, .headers = {{"Accept", "application/json"}}, .timeout = std::chrono::seconds(20)};
+  HttpRequest request{.url = url, .headers = {{"Accept", "application/json"}}, .timeout = std::chrono::seconds(20),
+      .max_response_bytes = (8U << 20)};
   if (anthropic) request.headers.push_back({"anthropic-version", "2023-06-01"});
   if (!key.empty()) {
     if (gemini) request.headers.push_back({"x-goog-api-key", std::move(key)});
@@ -145,11 +146,15 @@ kit::Async<std::vector<DiscoveredModel>> DiscoverModels(ModelProfileInput endpoi
       if (!response.Succeeded()) {
         co_return CatalogResult::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "Could not load the model catalog."});
       }
-      if (const int status = response.Value().status_code; status < 200 || status >= 300) {
+      if (const int status = response.Value().StatusCode(); status < 200 || status >= 300) {
         co_return CatalogResult::Failure({.code = kit::ErrorCode::ProviderFailure,
             .message = "The model endpoint returned HTTP " + std::to_string(status) + "."});
       }
-      const auto& body = response.Value().body;
+      auto read = co_await response.Value().ReadBytesAsync();
+      if (!read.Succeeded()) {
+        co_return CatalogResult::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "Could not read the model catalog."});
+      }
+      const auto& body = read.Value();
       const auto* serialized = reinterpret_cast<const char*>(body.data());
       if (body.empty()) break;
       const auto payload = nlohmann::json::parse(serialized, serialized + body.size());

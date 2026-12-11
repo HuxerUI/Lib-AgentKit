@@ -223,7 +223,11 @@ public:
     else if (finish_.empty() || finish_ == "MALFORMED_FUNCTION_CALL" || finish_ == "UNEXPECTED_TOOL_CALL" ||
         finish_ == "TOO_MANY_TOOL_CALLS" || finish_ == "MISSING_THOUGHT_SIGNATURE") {
       return Fail<void>(ErrorCode::ProtocolError, "Gemini stream did not complete a valid candidate");
-    } else return Fail<void>(ErrorCode::ProviderFailure, "Gemini candidate ended without completing");
+    } else {
+      auto err = Error(ErrorCode::ProviderFailure, "Gemini candidate ended without completing");
+      err.provider_code = std::string(TransientStreamError);
+      return AgentResult<void>::Failure(std::move(err));
+    }
 
     if (usage_) {
       events.emplace_back(ModelUsage{{.input_tokens = prompt_tokens_,
@@ -234,8 +238,8 @@ public:
       return AgentResult<void>::Success();
     }
     if (structured_ && calls_.empty()) {
-      auto result = ParseJson(text_);
-      if (!result.Succeeded()) return Fail<void>(ErrorCode::ProtocolError, "Gemini structured output is invalid JSON");
+      auto result = ParseStructuredModelJson(text_, "Gemini structured output is invalid JSON");
+      if (!result.Succeeded()) return AgentResult<void>::Failure(result.Error());
       events.emplace_back(ModelStructuredOutput{std::move(result).Value()});
     }
     for (const auto& id : calls_) events.emplace_back(ModelToolFinished{id});

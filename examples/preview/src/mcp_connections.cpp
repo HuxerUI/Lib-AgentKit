@@ -156,13 +156,14 @@ struct McpConnections::Connection {
       if (!token || !*token) co_return Failure<Json>(kit::ErrorCode::PermissionDenied, "The MCP bearer token is unavailable");
       headers.push_back({"Authorization", "Bearer " + std::string(token)});
     }
-    HttpRequest request{.url = server.url, .method = HttpMethod::Post, .headers = std::move(headers),
-        .body = Bytes(bytes.begin(), bytes.end()), .timeout = method == "tools/call" ? 60s : 8s};
+    const auto timeout = method == "tools/call" ? 60s : 8s;
 #ifdef _WIN32
     if (!server.oauth_client_id.empty() || !server.token_reference.empty()) {
+      McpHttpRequest win_request{.url = server.url, .method = HttpMethod::Post, .headers = std::move(headers),
+          .body = Bytes(bytes.begin(), bytes.end()), .timeout = timeout};
       const auto token = oauth_token;
-      if (!token.empty()) request.headers.push_back({"Authorization", "Bearer " + token});
-      auto received = co_await RunWorker(McpHttpExchange, std::move(request), id, stop);
+      if (!token.empty()) win_request.headers.push_back({"Authorization", "Bearer " + token});
+      auto received = co_await RunWorker(McpHttpExchange, std::move(win_request), id, stop);
       if (stopped()) co_return cancelled();
       if (!received.Succeeded()) co_return Result::Failure(received.Error());
       auto reply = std::move(received).Value();
@@ -190,7 +191,9 @@ struct McpConnections::Connection {
       co_return Result::Success(Json::parse(reply.body));
     }
 #endif
-    auto opened = co_await http->SendStreamAsync(std::move(request));
+    HttpRequest request{.url = server.url, .method = HttpMethod::Post, .headers = std::move(headers),
+        .body = HttpBody(Bytes(bytes.begin(), bytes.end())), .timeout = timeout};
+    auto opened = co_await http->SendAsync(std::move(request));
     if (stopped()) co_return cancelled();
     if (!opened.Succeeded()) co_return Failure<Json>(kit::ErrorCode::ProviderFailure, "Could not contact the MCP server");
     auto stream = std::move(opened).Value();

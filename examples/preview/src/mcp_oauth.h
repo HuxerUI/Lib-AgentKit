@@ -6,6 +6,14 @@
 
 namespace agentkit_preview {
 
+struct McpHttpRequest {
+  std::string url;
+  huxerui::HttpMethod method = huxerui::HttpMethod::Get;
+  std::vector<huxerui::HttpHeader> headers{};
+  huxerui::Bytes body{};
+  std::optional<std::chrono::milliseconds> timeout{};
+};
+
 struct McpHttpResponse {
   unsigned status = 0;
   std::string content_type;
@@ -16,7 +24,7 @@ struct McpHttpResponse {
 
 // Uses WinHTTP without redirects, cookies or automatic credential negotiation.
 huxerui::agentkit::AgentResult<McpHttpResponse> McpHttpExchange(
-    huxerui::HttpRequest request, std::string rpc_id, std::stop_token stop);
+    McpHttpRequest request, std::string rpc_id, std::stop_token stop);
 
 bool OpenMcpBrowser(const std::string& url);
 

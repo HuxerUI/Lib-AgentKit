@@ -1361,7 +1361,7 @@ void CheckMcpSubscriptionEvent(const WireJson& event, std::string_view method, s
 
 class McpHttpEvents {
 public:
-  explicit McpHttpEvents(HttpResponseStream stream) : stream_(std::move(stream)) {}
+  explicit McpHttpEvents(HttpResponse stream) : stream_(std::move(stream)) {}
 
   Task<WireJson> Read() {
     std::string data;
@@ -1387,7 +1387,7 @@ public:
   }
 
 private:
-  HttpResponseStream stream_;
+  HttpResponse stream_;
   std::string pending_;
 };
 
@@ -1409,7 +1409,7 @@ struct McpHttpPeer {
     return request;
   }
 
-  static bool IsEventStream(const HttpResponseStream& stream) {
+  static bool IsEventStream(const HttpResponse& stream) {
     return std::ranges::any_of(stream.Headers(), [](const HttpHeader& header) {
       auto name = header.name;
       for (char& ch : name) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
@@ -1421,7 +1421,7 @@ struct McpHttpPeer {
     using Result = AgentResult<JsonValue>;
     auto message = ToWireJson(request.message);
     if (request.tool) message["params"]["_meta"]["progressToken"] = message.at("id");
-    auto opened = co_await http.SendStreamAsync(Post(message));
+    auto opened = co_await http.SendAsync(Post(message));
     if (request.stop.stop_requested()) co_return Result::Failure({.code = ErrorCode::AlreadyClosed, .message = "MCP request cancelled"});
     if (!opened.Succeeded()) co_return Result::Failure({.code = ErrorCode::ProviderFailure, .message = opened.Error().message});
     auto response = std::move(opened).Value();
@@ -1446,7 +1446,7 @@ struct McpHttpPeer {
   }
 
   Task<McpHttpEvents> Subscribe(std::string id) {
-    auto opened = co_await http.SendStreamAsync(Post(McpSubscriptionRequest(id, "AgentKit HTTP Test")));
+    auto opened = co_await http.SendAsync(Post(McpSubscriptionRequest(id, "AgentKit HTTP Test")));
     if (!opened.Succeeded()) throw std::runtime_error(opened.Error().message);
     auto response = std::move(opened).Value();
     Check(response.StatusCode() == 200 && IsEventStream(response), "MCP subscription did not open an event stream");
@@ -1459,7 +1459,7 @@ struct McpHttpPeer {
 
   Task<void> ReleaseFirstReport() {
     auto result = co_await http.SendAsync({.url = endpoint + "/test/release-first", .timeout = 8s});
-    Check(result.Succeeded() && result.Value().status_code == 200, "MCP fixture did not release the first report");
+    Check(result.Succeeded() && result.Value().StatusCode() == 200, "MCP fixture did not release the first report");
   }
 };
 

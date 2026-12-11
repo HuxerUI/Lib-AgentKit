@@ -264,7 +264,9 @@ public:
       }
       return AgentResult<bool>::Success(false);
     } catch (const std::exception&) {
-      return Fail<bool>(ErrorCode::ProtocolError, "Malformed Interactions event");
+      auto err = Error(ErrorCode::ProtocolError, "Malformed Interactions event");
+      err.provider_code = std::string(TransientMalformedEvent);
+      return AgentResult<bool>::Failure(std::move(err));
     }
   }
 
@@ -411,8 +413,8 @@ private:
       events.emplace_back(ModelToolFinished{String(step.layout, "id")});
     }
     if (structured_ && !awaiting_tools) {
-      auto value = ParseJson(text_);
-      if (!value.Succeeded()) return Fail<bool>(ErrorCode::ProtocolError, "Interactions structured output is invalid JSON");
+      auto value = ParseStructuredModelJson(text_, "Interactions structured output is invalid JSON");
+      if (!value.Succeeded()) return AgentResult<bool>::Failure(value.Error());
       events.emplace_back(ModelStructuredOutput{std::move(value).Value()});
     }
     const auto end = input_count_ + (!text_.empty() ? 1 : 0) + calls_.size();

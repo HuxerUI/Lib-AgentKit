@@ -275,7 +275,7 @@ private:
 
 } // namespace
 
-kit::AgentResult<McpHttpResponse> McpHttpExchange(HttpRequest input, std::string rpc_id, std::stop_token stop) {
+kit::AgentResult<McpHttpResponse> McpHttpExchange(McpHttpRequest input, std::string rpc_id, std::stop_token stop) {
   using Result = kit::AgentResult<McpHttpResponse>;
   const auto failed = [] { return Fail<McpHttpResponse>(kit::ErrorCode::ProviderFailure, "MCP HTTP request failed"); };
   try {

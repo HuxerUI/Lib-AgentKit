@@ -169,7 +169,8 @@ Async<void> PrepareModelMedia(RuntimeState& state, const SessionData& session, c
 }
 
 Async<Round> ReadRound(RuntimeState& state, SessionData& session, RunExecution& run,
-                       const ModelRegistration& model, ModelTurnRequest request, Revision authorized_at, bool publish = true) {
+                       const ModelRegistration& model, ModelTurnRequest request, Revision authorized_at, bool publish = true,
+                       bool* published_output = nullptr) {
   const auto reset_model = std::unique_ptr<bool, void(*)(bool*)>(&run.view.model_active, [](bool* value) { *value = false; });
   if (authorized_at != state.access_revision) co_return Fail<Round>(ErrorCode::Conflict, "Model input access changed before submission");
   if (run.stop.stop_requested()) co_return Fail<Round>(ErrorCode::AlreadyClosed, "Run closed");
@@ -190,6 +191,7 @@ Async<Round> ReadRound(RuntimeState& state, SessionData& session, RunExecution& 
     auto applied = ApplyModelEvent(session, run, round, std::move(*event.Value()), publish);
     if (!applied.Succeeded()) { error = applied.Error(); break; }
     if (publishes_text) {
+      if (published_output) *published_output = true;
       auto committed = co_await RuntimeState::WhenSaved(state.Persist(session));
       if (!committed.Succeeded()) { error = committed.Error(); break; }
     }
@@ -243,6 +245,56 @@ bool CanRetryJsonToolResponse(RuntimeState& state, const RunExecution& run, cons
       run.stop.stop_requested() || (run.deadline && state.Now() >= *run.deadline)) return false;
   const auto budget = state.RunBudget(run);
   return !AtTokenBudget(run, budget) && run.view.usage.model_turns < budget.model_turns.value_or(32);
+}
+
+bool IsTransientModelError(const AgentError& error) {
+  if (error.code == ErrorCode::RateLimited) return true;
+  const auto code = error.provider_code ? std::string_view(*error.provider_code) : std::string_view{};
+  if (error.code == ErrorCode::DeadlineExceeded) {
+    return code == "first_response_timeout" || code == "stream_idle_timeout";
+  }
+  if (error.code == ErrorCode::ProviderFailure) {
+    return code == "stream_interrupted" || code == "connection_failed" || code == TransientStreamError ||
+        code == "500" || code == "502" || code == "503" || code == "504" ||
+        code == "520" || code == "522" || code == "524" || code == "529";
+  }
+  if (error.code == ErrorCode::ProtocolError) {
+    return code == "stream_interrupted" || code == TransientMalformedEvent;
+  }
+  return false;
+}
+
+bool IsUnofferedJsonToolError(const AgentError& error) {
+  return error.code == ErrorCode::ProtocolError && error.message == "Model requested an unoffered JSON tool";
+}
+
+constexpr std::string_view unoffered_json_tool_retry_instruction =
+    "\n\nYour previous response requested a tool name that is not in the available functions list. "
+    "Either choose one exact tool name from the available functions list, or return {\"answer\":\"your response\"} "
+    "if no listed tool is needed.";
+
+bool HasTurnBudgetForRetry(RuntimeState& state, const RunExecution& run) {
+  if (run.stop.stop_requested()) return false;
+  if (run.deadline && state.Now() + Duration{2000} >= *run.deadline) return false;
+  const auto budget = state.RunBudget(run);
+  return !AtTokenBudget(run, budget) && run.view.usage.model_turns < budget.model_turns.value_or(32);
+}
+
+bool CanRetryTransientModelError(RuntimeState& state, const RunExecution& run, const AgentError& error,
+                                 unsigned retries, bool published_output) {
+  return !published_output && retries < 2 && IsTransientModelError(error) && HasTurnBudgetForRetry(state, run);
+}
+
+Task<void> WaitTransientBackoff(RuntimeState& state, const RunExecution& run, const AgentError& error, unsigned attempt) {
+  Duration delay = error.retry_after.value_or(attempt == 0 ? Duration{800} : Duration{2000});
+  if (run.deadline) {
+    const auto remaining = *run.deadline - state.Now();
+    if (remaining <= Duration{1000}) co_return;
+    delay = std::min(delay, remaining - Duration{1000});
+  }
+  for (Duration waited = Duration::zero(); waited < delay && !run.stop.stop_requested(); waited += Duration{100}) {
+    co_await Delay(std::min(Duration{100}, delay - waited));
+  }
 }
 
 AgentError ContextWindowError(std::string message) {
@@ -423,9 +475,21 @@ Async<void> CompactModelRequest(RuntimeState& state, SessionData& session, RunEx
     }
     const auto end = history.messages[count - 1].second;
     summarize.items.insert(summarize.items.begin(), run.items.begin(), run.items.begin() + end);
-    ++run.view.usage.model_turns;
-    auto response = co_await ReadRound(state, session, run, model, std::move(summarize), authorized_at, false);
-    if (!response.Succeeded()) co_return Result::Failure(response.Error());
+    AgentResult<Round> response = Fail<Round>(ErrorCode::InvalidState, "Context compaction did not run");
+    for (unsigned attempt = 0;; ++attempt) {
+      ++run.view.usage.model_turns;
+      auto request_copy = summarize;
+      request_copy.turn = {MakeId()};
+      response = co_await ReadRound(state, session, run, model, std::move(request_copy), authorized_at, false);
+      if (response.Succeeded()) break;
+      if (authorized_at != state.access_revision || !CanRetryTransientModelError(state, run, response.Error(), attempt, false)) {
+        co_return Result::Failure(response.Error());
+      }
+      co_await WaitTransientBackoff(state, run, response.Error(), attempt);
+      if (run.stop.stop_requested()) co_return Fail<void>(ErrorCode::AlreadyClosed, "Run closed");
+      if (authorized_at != state.access_revision)
+        co_return Fail<void>(ErrorCode::Conflict, "Model input access changed during context compaction");
+    }
     if (authorized_at != state.access_revision)
       co_return Fail<void>(ErrorCode::Conflict, "Model input access changed during context compaction");
     auto summary = std::move(response).Value();
@@ -859,6 +923,10 @@ Async<ModelReply> RuntimeState::RunHostModel(RunId id, ModelInput input) {
 
   const auto before = run.view.usage;
   bool retrying_json_response = false;
+  bool retrying_unoffered_tool = false;
+  unsigned transient_retries = 0;
+  unsigned structured_retries = 0;
+  std::string structured_correction;
   for (;;) {
     if (!run.pending_calls.empty()) {
       auto dispatched = co_await DriveToolTurn(id);
@@ -905,6 +973,8 @@ Async<ModelReply> RuntimeState::RunHostModel(RunId id, ModelInput input) {
       }
     }
     if (retrying_json_response && !request.tools.empty()) request.instructions += json_tool_retry_instruction;
+    if (retrying_unoffered_tool && !request.tools.empty()) request.instructions += unoffered_json_tool_retry_instruction;
+    if (!structured_correction.empty() && input.output_schema) request.instructions += structured_correction;
     auto compacted = co_await CompactModelRequest(*this, session, run, model, request, inherited_items, input.instruction, authorized_at);
     if (run.stop.stop_requested()) co_return Fail<ModelReply>(ErrorCode::AlreadyClosed, "Run closed");
     if (!compacted.Succeeded()) co_return Result::Failure(compacted.Error());
@@ -922,10 +992,30 @@ Async<ModelReply> RuntimeState::RunHostModel(RunId id, ModelInput input) {
     auto committed = co_await WhenSaved(Persist(session));
     if (!committed.Succeeded()) co_return Result::Failure(committed.Error());
     if (run.stop.stop_requested()) co_return Fail<ModelReply>(ErrorCode::AlreadyClosed, "Run closed");
-    auto response = co_await ReadRound(*this, session, run, model, std::move(request), authorized_at);
+    bool published_output = false;
+    auto response = co_await ReadRound(*this, session, run, model, std::move(request), authorized_at, true, &published_output);
     if (!response.Succeeded()) {
       if (CanRetryJsonToolResponse(*this, run, response.Error(), retrying_json_response)) {
         retrying_json_response = true;
+        continue;
+      }
+      if (!retrying_unoffered_tool && !published_output && IsUnofferedJsonToolError(response.Error()) &&
+          HasTurnBudgetForRetry(*this, run)) {
+        retrying_unoffered_tool = true;
+        continue;
+      }
+      if (input.output_schema && !published_output && structured_retries < 2 &&
+          response.Error().code == ErrorCode::ProtocolError &&
+          response.Error().provider_code == InvalidStructuredOutput &&
+          HasTurnBudgetForRetry(*this, run)) {
+        structured_correction = "\n\nYour previous response was not valid JSON. Return ONLY a single valid JSON object "
+            "matching the required JSON Schema, with no markdown fences or extra prose.";
+        ++structured_retries;
+        continue;
+      }
+      if (CanRetryTransientModelError(*this, run, response.Error(), transient_retries, published_output)) {
+        co_await WaitTransientBackoff(*this, run, response.Error(), transient_retries++);
+        if (run.stop.stop_requested()) co_return Fail<ModelReply>(ErrorCode::AlreadyClosed, "Run closed");
         continue;
       }
       SealMessage(session, run, MessageState::Interrupted);
@@ -933,6 +1023,8 @@ Async<ModelReply> RuntimeState::RunHostModel(RunId id, ModelInput input) {
       co_return Result::Failure(response.Error());
     }
     retrying_json_response = false;
+    retrying_unoffered_tool = false;
+    transient_retries = 0;
     auto round = std::move(response).Value();
     if ((run.delegate || !run.delegations.empty()) && OverTokenBudget(run, RunBudget(run)))
       co_return Fail<ModelReply>(ErrorCode::BudgetExceeded, "Run exceeded its token budget");
@@ -955,9 +1047,18 @@ Async<ModelReply> RuntimeState::RunHostModel(RunId id, ModelInput input) {
       continue;
     }
     if (input.output_schema) {
-      if (!round.structured) co_return Fail<ModelReply>(ErrorCode::ProtocolError, "Provider did not return structured output");
-      auto valid = ValidateJson(*round.structured, *input.output_schema);
-      if (!valid.Succeeded()) co_return Result::Failure(valid.Error());
+      std::optional<AgentError> schema_error;
+      if (!round.structured) schema_error = Error(ErrorCode::ProtocolError, "Provider did not return structured output");
+      else if (auto valid = ValidateJson(*round.structured, *input.output_schema); !valid.Succeeded()) schema_error = valid.Error();
+      if (schema_error) {
+        if (!published_output && structured_retries < 2 && HasTurnBudgetForRetry(*this, run)) {
+          structured_correction = "\n\nYour previous JSON output failed schema validation (" + schema_error->message +
+              "). Fix all schema violations and return ONLY a single valid JSON object matching the exact JSON Schema.";
+          ++structured_retries;
+          continue;
+        }
+        co_return Result::Failure(std::move(*schema_error));
+      }
     }
     auto completed_step = std::exchange(run.host_model_step, {});
     if (completed_step) {
@@ -1093,6 +1194,10 @@ Task<void> RuntimeState::DriveModelConversation(RunId id) {
   const auto& agent = agents.at(run.view.agent.id);
   const auto& model = *ResolveModel(run.view.model);
   bool retrying_json_response = false;
+  bool retrying_unoffered_tool = false;
+  unsigned transient_retries = 0;
+  unsigned structured_retries = 0;
+  std::string structured_correction;
   while (!run.stop.stop_requested()) {
     if ((run.deadline && Now() >= *run.deadline)) { Stop(run, RunEndReason::Deadline); co_return; }
     if (!run.pending_calls.empty()) {
@@ -1151,6 +1256,8 @@ Task<void> RuntimeState::DriveModelConversation(RunId id) {
       request.tools = available;
     }
     if (retrying_json_response && !request.tools.empty()) request.instructions += json_tool_retry_instruction;
+    if (retrying_unoffered_tool && !request.tools.empty()) request.instructions += unoffered_json_tool_retry_instruction;
+    if (!structured_correction.empty() && request.output_schema) request.instructions += structured_correction;
     auto compacted = co_await CompactModelRequest(*this, session, run, model, request, inherited_items, run.input.text, authorized_at);
     if (run.stop.stop_requested()) co_return;
     if (!compacted.Succeeded()) { FailRun(*this, run, compacted.Error()); co_return; }
@@ -1171,17 +1278,40 @@ Task<void> RuntimeState::DriveModelConversation(RunId id) {
     auto committed = co_await WhenSaved(Persist(session));
     if (run.stop.stop_requested()) co_return;
     if (!committed.Succeeded()) { FailRun(*this, run, committed.Error()); co_return; }
-    auto response = co_await ReadRound(*this, session, run, model, std::move(request), authorized_at);
+    const bool expects_structured = request.output_schema.has_value();
+    bool published_output = false;
+    auto response = co_await ReadRound(*this, session, run, model, std::move(request), authorized_at, true, &published_output);
     if (run.stop.stop_requested()) co_return;
     if (!response.Succeeded()) {
       if (CanRetryJsonToolResponse(*this, run, response.Error(), retrying_json_response)) {
         retrying_json_response = true;
         continue;
       }
+      if (!retrying_unoffered_tool && !published_output && IsUnofferedJsonToolError(response.Error()) &&
+          HasTurnBudgetForRetry(*this, run)) {
+        retrying_unoffered_tool = true;
+        continue;
+      }
+      if (expects_structured && !published_output && structured_retries < 2 &&
+          response.Error().code == ErrorCode::ProtocolError &&
+          response.Error().provider_code == InvalidStructuredOutput &&
+          HasTurnBudgetForRetry(*this, run)) {
+        structured_correction = "\n\nYour previous response was not valid JSON. Return ONLY a single valid JSON object "
+            "matching the required JSON Schema, with no markdown fences or extra prose.";
+        ++structured_retries;
+        continue;
+      }
+      if (CanRetryTransientModelError(*this, run, response.Error(), transient_retries, published_output)) {
+        co_await WaitTransientBackoff(*this, run, response.Error(), transient_retries++);
+        if (run.stop.stop_requested()) co_return;
+        continue;
+      }
       FailRun(*this, run, response.Error());
       co_return;
     }
     retrying_json_response = false;
+    retrying_unoffered_tool = false;
+    transient_retries = 0;
     auto round = std::move(response).Value();
     if ((run.delegate || !run.delegations.empty()) && OverTokenBudget(run, RunBudget(run))) {
       FailRun(*this, run, Error(ErrorCode::BudgetExceeded, "Run exceeded its token budget"));
@@ -1218,7 +1348,17 @@ Task<void> RuntimeState::DriveModelConversation(RunId id) {
         }
       }
       auto valid = ValidateRunResult(run, completion);
-      if (!valid.Succeeded()) { FailRun(*this, run, valid.Error()); co_return; }
+      if (!valid.Succeeded()) {
+        if (expects_structured && !published_output && structured_retries < 2 && HasTurnBudgetForRetry(*this, run)) {
+          if (!completion.summary.empty() && !run.items.empty()) run.items.pop_back();
+          structured_correction = "\n\nYour previous JSON output failed schema validation (" + valid.Error().message +
+              "). Fix all schema violations and return ONLY a single valid JSON object matching the exact JSON Schema.";
+          ++structured_retries;
+          continue;
+        }
+        FailRun(*this, run, valid.Error());
+        co_return;
+      }
       Finish(run, RunState::Succeeded, RunEndReason::Completed, {}, std::move(completion));
       co_return;
     }

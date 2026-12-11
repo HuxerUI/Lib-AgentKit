@@ -9,6 +9,11 @@
 namespace huxerui::agentkit::detail {
 
 inline constexpr std::string_view InvalidJsonToolResponse = "invalid_json_tool_response";
+inline constexpr std::string_view InvalidStructuredOutput = "invalid_structured_output";
+inline constexpr std::string_view TransientStreamError = "stream_error";
+inline constexpr std::string_view TransientMalformedEvent = "malformed_stream_event";
+
+AgentResult<JsonValue> ParseStructuredModelJson(std::string_view text, std::string error_message);
 
 class PositionedModelProvider : public ModelProvider {
 public:
@@ -20,13 +25,21 @@ public:
 bool RebaseModelContinuation(const ModelProvider& provider, ModelContinuation& continuation,
     std::size_t removed, std::size_t inserted);
 
+struct ModelHttpRequest {
+  std::string url;
+  HttpMethod method = HttpMethod::Post;
+  std::vector<HttpHeader> headers{};
+  Bytes body{};
+  std::optional<std::chrono::milliseconds> timeout{};
+};
+
 struct ModelHttpResponse {
   int status;
   std::vector<HttpHeader> headers;
   ModelBodyReader read;
 };
 
-using ModelHttpOpen = std::function<Async<ModelHttpResponse>(HttpRequest)>;
+using ModelHttpOpen = std::function<Async<ModelHttpResponse>(ModelHttpRequest)>;
 
 const nlohmann::json* Member(const nlohmann::json& object, std::string_view name);
 
@@ -67,13 +80,13 @@ private:
 
 AgentResult<std::string> ModelUrl(std::string_view base, bool authenticated, std::string_view path);
 
-AgentResult<HttpRequest> MakeModelPost(std::string url, Duration timeout, std::optional<TimePoint> deadline);
+AgentResult<ModelHttpRequest> MakeModelPost(std::string url, Duration timeout, std::optional<TimePoint> deadline);
 bool ValidModelTimeouts(Duration total, ModelStreamTimeouts timeouts);
 
 std::optional<AgentError> ModelContextError(const nlohmann::json& payload);
 
 enum class ModelCredential { Bearer, ApiKey, GoogleApiKey };
-Async<std::unique_ptr<ModelTurnStream>> OpenModelStream(HttpRequest call, TaskScope tasks,
+Async<std::unique_ptr<ModelTurnStream>> OpenModelStream(ModelHttpRequest call, TaskScope tasks,
     const ModelHttpOpen& open, const std::function<Async<std::string>()>& credential,
     std::stop_token stop, std::unique_ptr<SseModelProtocol> protocol, ModelStreamTimeouts timeouts,
     ModelCredential method = ModelCredential::Bearer);

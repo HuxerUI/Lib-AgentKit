@@ -66,7 +66,7 @@ void ErrorIs(const kit::AgentResult<T>& value, kit::ErrorCode expected,
 }
 
 struct Script {
-  std::function<std::string(const HttpRequest&, const Json&)> reply;
+  std::function<std::string(const kit::detail::ModelHttpRequest&, const Json&)> reply;
   int status = 200;
   int requests = 0;
   std::size_t fragment_bytes = 7;
@@ -77,7 +77,7 @@ struct Script {
   bool read_cancelled = false;
 
   kit::detail::ModelHttpOpen Open() {
-    return [this](HttpRequest request) -> kit::Async<kit::detail::ModelHttpResponse> {
+    return [this](kit::detail::ModelHttpRequest request) -> kit::Async<kit::detail::ModelHttpResponse> {
       ++requests;
       if (open_delay > kit::Duration::zero()) co_await Delay(open_delay);
       const auto* begin = reinterpret_cast<const char*>(request.body.data());
@@ -143,7 +143,7 @@ Task<std::vector<kit::ModelEvent>> Collect(kit::ModelTurnStream& stream) {
 Task<void> ToolProtocol(TaskScope tasks) {
   Script server;
   const std::string utf8 = "Ready \xe6\xb5\x8b\xe8\xaf\x95";
-  server.reply = [&](const HttpRequest& request, const Json& body) {
+  server.reply = [&](const kit::detail::ModelHttpRequest& request, const Json& body) {
     Check(request.url == "https://provider.example/v1/chat/completions" && request.method == HttpMethod::Post,
           "HTTP request used configured path and POST");
     Check(std::ranges::find(request.headers, HttpHeader{"Authorization", "Bearer fixture-credential"}) != request.headers.end(),
@@ -216,7 +216,7 @@ Task<void> ToolProtocol(TaskScope tasks) {
 
 Task<void> JsonToolCalls(TaskScope tasks) {
   Script server;
-  server.reply = [&](const HttpRequest&, const Json& body) {
+  server.reply = [&](const kit::detail::ModelHttpRequest&, const Json& body) {
     Check(!body.contains("tools") && body["response_format"]["type"] == "json_object",
         "JSON mode must not rely on native tool calling");
     const auto& messages = body.at("messages");
@@ -300,7 +300,7 @@ Task<void> JsonToolCalls(TaskScope tasks) {
 
 Task<void> RetryJsonToolResponse(TaskScope tasks, bool hosted, unsigned model_turns, bool recovers) {
   Script server;
-  server.reply = [&](const HttpRequest&, const Json& body) {
+  server.reply = [&](const kit::detail::ModelHttpRequest&, const Json& body) {
     const auto& messages = body.at("messages");
     const auto instructions = messages.front().at("content").get<std::string>();
     const bool reminder = instructions.find("The previous response could not be parsed") != std::string::npos;
@@ -369,7 +369,7 @@ Task<void> RetryJsonToolResponse(TaskScope tasks, bool hosted, unsigned model_tu
 
 Task<void> PrivateState(TaskScope tasks) {
   Script server;
-  server.reply = [&](const HttpRequest&, const Json& body) {
+  server.reply = [&](const kit::detail::ModelHttpRequest&, const Json& body) {
     if (server.requests == 1) {
       return Frame(Choice({{"reasoning_content", "test opaque value"}})) +
           Frame(Choice({{"tool_calls", Json::array({ToolFragment(0, "{}", "deep-call", "inspect")})}})) +
@@ -402,7 +402,7 @@ Task<void> StructuredOutput(TaskScope tasks, kit::ChatOutputFormat output_format
   const Json schema{{"type", "object"}, {"properties", {{"title", {{"type", "string"}}}}},
       {"required", Json::array({"title"})}, {"additionalProperties", false}};
   Script server;
-  server.reply = [&](const HttpRequest&, const Json& body) {
+  server.reply = [&](const kit::detail::ModelHttpRequest&, const Json& body) {
     const auto& format = body["response_format"];
     if (output_format == kit::ChatOutputFormat::JsonObject) {
       Check(format["type"] == "json_object" &&
@@ -879,7 +879,7 @@ Task<void> ResponsesReasoningSummary(TaskScope tasks) {
       {"summary", Json::array({{{"type", "summary_text"}, {"text", "Check the visible evidence first."}}})},
       {"encrypted_content", "private-continuation"}};
   Script server;
-  server.reply = [&](const HttpRequest&, const Json& body) {
+  server.reply = [&](const kit::detail::ModelHttpRequest&, const Json& body) {
     Check(body["reasoning"]["summary"] == "auto", "OpenAI Responses requests the model's public summary");
     return ResponseItem("added", 0, reasoning) + ResponseItem("added", 1, ResponseMessage("")) +
         ResponseText("Done", 1) + ResponseCompleted(Json::array({reasoning, ResponseMessage("Done")}));
@@ -907,7 +907,7 @@ Task<void> ResponsesToolProtocol(TaskScope tasks) {
   const Json second{{"type", "function_call"}, {"id", "fc_2"}, {"call_id", "call_b"},
       {"name", "agentkit_tool_1"}, {"arguments", "{}"}, {"status", "completed"}};
   Script server;
-  server.reply = [&](const HttpRequest& request, const Json& body) {
+  server.reply = [&](const kit::detail::ModelHttpRequest& request, const Json& body) {
     Check(request.url == "https://provider.example/v1/responses" && request.method == HttpMethod::Post &&
         body["stream"] == true && body["store"] == false && !body.contains("previous_response_id"),
         "Responses uses the configured stateless endpoint");
@@ -1002,7 +1002,7 @@ Task<void> CompatibleResponsesProtocol(TaskScope tasks, kit::ResponsesDialect di
   };
   Script server;
   server.fragment_bytes = 23;
-  server.reply = [&](const HttpRequest& request, const Json& body) {
+  server.reply = [&](const kit::detail::ModelHttpRequest& request, const Json& body) {
     Check(request.url == "https://provider.example/v1/responses" && body["stream"] == true &&
         !body.contains("include") && !body.contains("parallel_tool_calls") &&
         body["tools"][0]["name"] == "inspect" && !body["tools"][0].contains("strict") &&
@@ -1229,7 +1229,7 @@ Task<void> MessagesToolProtocol(TaskScope tasks, kit::MessagesDialect dialect) {
   const Json first{{"type", "tool_use"}, {"id", "toolu_a"}, {"name", "agentkit_tool_2"}, {"input", Json::object()}};
   const Json second{{"type", "tool_use"}, {"id", "toolu_b"}, {"name", "agentkit_tool_1"}, {"input", Json::object()}};
   Script server;
-  server.reply = [&](const HttpRequest& call, const Json& body) {
+  server.reply = [&](const kit::detail::ModelHttpRequest& call, const Json& body) {
     const auto header = [&](std::string_view name, std::string_view value) {
       return std::ranges::any_of(call.headers, [&](const auto& header) { return header.name == name && header.value == value; });
     };
@@ -1440,7 +1440,7 @@ Task<void> InteractionsToolProtocol(TaskScope tasks, bool stateful) {
   const Json first{{"type", "function_call"}, {"id", "int-call-a"}, {"name", "agentkit_tool_2"}, {"arguments", {{"value", 42}}}};
   const Json second{{"type", "function_call"}, {"id", "int-call-b"}, {"name", "agentkit_tool_1"}, {"arguments", Json::object()}};
   Script server;
-  server.reply = [&](const HttpRequest& call, const Json& body) {
+  server.reply = [&](const kit::detail::ModelHttpRequest& call, const Json& body) {
     const auto key = std::ranges::find_if(call.headers, [](const auto& entry) { return entry.name == "x-goog-api-key"; });
     Check(call.url == "https://provider.example/v1/interactions" && key != call.headers.end() &&
         key->value == "fixture-interactions-key" && body["model"] == "fixture-interactions" && body["stream"] == true,
@@ -1612,7 +1612,7 @@ Task<void> GeminiToolProtocol(TaskScope tasks) {
   const Json second{{"functionCall", {{"name", "agentkit_tool_1"}, {"args", Json::object()}}}};
   const Json trailer{{"text", ""}, {"thoughtSignature", "signed-empty-part"}};
   Script server;
-  server.reply = [&](const HttpRequest& call, const Json& body) {
+  server.reply = [&](const kit::detail::ModelHttpRequest& call, const Json& body) {
     const auto alias = server.requests == 1 ? "agentkit_tool_2" : "agentkit_tool_3";
     const auto key = std::ranges::find_if(call.headers, [](const auto& header) { return header.name == "x-goog-api-key"; });
     Check(call.url == "https://provider.example/v1beta/models/fixture.8-model:streamGenerateContent?alt=sse" &&
@@ -1902,7 +1902,7 @@ void ConfiguredContext() {
               co_return kit::AgentResult<std::string>::Success(key);
             };
             const auto native = kit::detail::NativeModelTransport({});
-            auto observe = [native, &summaries](HttpRequest request) -> kit::Async<kit::detail::ModelHttpResponse> {
+            auto observe = [native, &summaries](kit::detail::ModelHttpRequest request) -> kit::Async<kit::detail::ModelHttpResponse> {
               const auto* bytes = reinterpret_cast<const char*>(request.body.data());
               if (IsSummaryRequest(Json::parse(bytes, bytes + request.body.size()))) ++summaries;
               co_return co_await native(std::move(request));
@@ -2153,7 +2153,7 @@ Task<void> ResponsesSqliteRecovery(TaskScope tasks) {
   for (bool resume : {false, true}) {
     Script server;
     auto replay = std::make_shared<LiveResponseReplay>();
-    server.reply = [&](const HttpRequest&, const Json& body) {
+    server.reply = [&](const kit::detail::ModelHttpRequest&, const Json& body) {
       ++replay->requests;
       Check(!body.value("store", true) && !body.contains("previous_response_id"), "Responses recovery was not stateless");
       if (!resume) {
@@ -2226,7 +2226,7 @@ void ConfiguredProvider(std::optional<LiveResponseRecovery> recovery = {}, bool 
               if (require_encrypted_replay) {
                 Check(name == "openai", "Encrypted replay requires the OpenAI Responses dialect");
                 const auto native = kit::detail::NativeModelTransport({});
-                auto check_replay = [native, replay](HttpRequest call)
+                auto check_replay = [native, replay](kit::detail::ModelHttpRequest call)
                     -> kit::Async<kit::detail::ModelHttpResponse> {
                   ++replay->requests;
                   const auto* begin = reinterpret_cast<const char*>(call.body.data());

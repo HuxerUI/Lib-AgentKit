@@ -50,7 +50,7 @@ ImageAsset ValidateImage(Bytes bytes) {
 
 Task<ImageAsset> LoadImage(std::shared_ptr<HttpClient> client, std::string destination) {
   if (!IsImageUrl(destination)) co_return ImageAsset{};
-  auto opened = co_await client->SendStreamAsync({.url = std::move(destination), .timeout = std::chrono::seconds(15)});
+  auto opened = co_await client->SendAsync({.url = std::move(destination), .timeout = std::chrono::seconds(15)});
   if (!opened.Succeeded()) co_return ImageAsset{};
   auto response = std::move(opened).Value();
   if (response.StatusCode() != 200 || !IsImageUrl(response.Url())) co_return ImageAsset{};

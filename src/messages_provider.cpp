@@ -218,7 +218,9 @@ public:
         const auto& failure = event.at("error");
         if (auto context = ModelContextError(failure)) return AgentResult<bool>::Failure(std::move(*context));
         const auto code = String(failure, "type") == "rate_limit_error" ? ErrorCode::RateLimited : ErrorCode::ProviderFailure;
-        return Fail<bool>(code, "Messages provider reported a stream error");
+        auto err = Error(code, "Messages provider reported a stream error");
+        if (code == ErrorCode::ProviderFailure) err.provider_code = std::string(TransientStreamError);
+        return AgentResult<bool>::Failure(std::move(err));
       }
       if (type == "message_start") {
         const auto& message = event.at("message");
@@ -246,7 +248,9 @@ public:
       }
       return AgentResult<bool>::Success(false);
     } catch (const std::exception&) {
-      return Fail<bool>(ErrorCode::ProtocolError, "Malformed Messages stream event");
+      auto err = Error(ErrorCode::ProtocolError, "Malformed Messages stream event");
+      err.provider_code = std::string(TransientMalformedEvent);
+      return AgentResult<bool>::Failure(std::move(err));
     }
   }
 
@@ -371,8 +375,8 @@ private:
       events.emplace_back(ModelToolFinished{String(block.wire, "id")});
     }
     if (structured_ && reason == ModelFinishReason::Completed) {
-      auto value = ParseJson(text_);
-      if (!value.Succeeded()) return Fail<bool>(ErrorCode::ProtocolError, "Messages structured result is invalid JSON");
+      auto value = ParseStructuredModelJson(text_, "Messages structured result is invalid JSON");
+      if (!value.Succeeded()) return AgentResult<bool>::Failure(value.Error());
       events.emplace_back(ModelStructuredOutput{std::move(value).Value()});
     }
     const auto end = input_count_ + (!text_.empty() ? 1 : 0) + ids_.size();
