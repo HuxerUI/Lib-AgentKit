@@ -34,6 +34,8 @@ extern const huxerui::agentkit::ToolId GeneratePresentation;
 extern const huxerui::agentkit::ToolId ExportPresentation;
 inline constexpr std::string_view PresentationArtifactType = "presentation/pptx";
 inline constexpr std::string_view ExportStagedPresentation = "export-powerpoint";
+inline constexpr std::string_view RestylePresentation = "ganwork.presentation.restyle";
+inline constexpr std::string_view RevisePresentationSlide = "ganwork.presentation.revise_slide";
 inline constexpr std::string_view PresentationScreenshotLabel = "Implementation screenshot";
 inline constexpr std::string_view PresentationScreenshotSelection = "Implementation screenshot\nVerified workspace implementation";
 #ifdef __EMSCRIPTEN__

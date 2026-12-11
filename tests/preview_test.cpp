@@ -1505,8 +1505,29 @@ void VerifyDirectPresentation(const File& root) {
       Wait(ui, [&] { return counter.Find(UiSelector::Text("2 / 2")).Exists() || ShowsText(ui, "2 / 2"); },
           "The inline presentation did not change pages");
     }
-    TapControl(ui, ReviewCard("Review artifact v1"), "The staged PPTX could not be opened", "agent-chat-history", 96.0F);
-    Wait(ui, [&] { return ui.Find(UiSelector::Key("presentation-slide")).Exists(); }, "The staged PPTX could not be previewed");
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("presentation-theme-badge")).Exists() && ShowsText(ui, "Cobalt"); },
+        "The inline presentation did not show its theme badge");
+    // Test instant theme switch (RestylePresentation -> v2)
+    TapControl(ui, UiSelector::Key("presentation-inline-theme"), "Inline theme picker", "agent-chat-history", 96.0F);
+    const auto midnight_opt = ui.Find(UiSelector::Text("Midnight"));
+    Wait(ui, [&] { return midnight_opt.Exists() && midnight_opt.One().in_viewport; }, "Midnight theme option did not open");
+    midnight_opt.Tap();
+    const auto card_v2 = ui.Find(ReviewCard("Review artifact v2"));
+    Wait(ui, [&] { return card_v2.Exists() && !ui.Find(UiSelector::Key("agent-chat-stop")).Exists() && ShowsText(ui, "Midnight"); },
+        "Switching theme did not restyle presentation to v2");
+    // Test inline single-slide revision (RevisePresentationSlide -> v3)
+    TapControl(ui, UiSelector::Key("presentation-inline-revise"), "Open inline slide revision drawer", "agent-chat-history", 96.0F);
+    TapControl(ui, UiSelector::Key("presentation-inline-revise-input"), "Focus inline revision input", "agent-chat-history", 96.0F);
+    const auto revise_input = ui.Find(UiSelector::Key("presentation-inline-revise-input"));
+    revise_input.ReplaceText("Key Q4 metrics");
+    TapControl(ui, UiSelector::Key("presentation-inline-revise-submit"), "Submit inline slide revision", "agent-chat-history", 96.0F);
+    const auto card_v3 = ui.Find(ReviewCard("Review artifact v3"));
+    Wait(ui, [&] { return card_v3.Exists() && !ui.Find(UiSelector::Key("agent-chat-stop")).Exists(); },
+        "Revising slide did not publish presentation v3");
+    TapControl(ui, ReviewCard("Review artifact v3"), "The staged PPTX could not be opened", "agent-chat-history", 96.0F);
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("presentation-slide")).Exists() &&
+        ui.Find(UiSelector::Key("presentation-review-strip")).Exists(); },
+        "The staged PPTX could not be previewed with its slide strip");
     TapFormButton(ui, "Back to conversation");
 
     TapControl(ui, UiSelector::Key("new-conversation"), "Could not return to the new conversation composer");

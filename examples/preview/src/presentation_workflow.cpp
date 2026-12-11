@@ -1,6 +1,7 @@
 #include "presentation_workflow.h"
 
 #include "presentation_tools.h"
+#include "preview_json.h"
 #include "workflow_sessions.h"
 #include "workspace_evidence.h"
 #include "release_workflow.h"
@@ -74,6 +75,116 @@ bool HasOutlineReviewRequest(std::string_view input) {
   return false;
 }
 
+kit::JsonSchema SingleSlideSchema() {
+  const auto string_value = [](std::int64_t min_len, std::int64_t max_len) {
+    return JsonValue{JsonValue::Object{{"type", JsonValue{std::string("string")}},
+        {"minLength", JsonValue{min_len}}, {"maxLength", JsonValue{max_len}}}};
+  };
+  JsonValue::Array layouts;
+  for (const auto name : {"cover", "list", "cards", "comparison", "image", "chart", "relationship",
+                          "flow", "editorial", "metrics", "section", "timeline", "table", "quote", "code"}) {
+    layouts.push_back(JsonValue{std::string(name)});
+  }
+  JsonValue::Array chart_kinds;
+  for (const auto k : {"none", "bar", "horizontal_bar", "line", "pie"}) chart_kinds.push_back(JsonValue{std::string(k)});
+  JsonValue chart_point{JsonValue::Object{
+      {"type", JsonValue{std::string("object")}}, {"additionalProperties", JsonValue{false}},
+      {"required", JsonValue{JsonValue::Array{JsonValue{std::string("label")}, JsonValue{std::string("value")}}}},
+      {"properties", JsonValue{JsonValue::Object{
+          {"label", string_value(1, 96)},
+          {"value", JsonValue{JsonValue::Object{{"type", JsonValue{std::string("number")}}}}}}}}}};
+  JsonValue chart_obj{JsonValue::Object{
+      {"type", JsonValue{std::string("object")}}, {"additionalProperties", JsonValue{false}},
+      {"required", JsonValue{JsonValue::Array{
+          JsonValue{std::string("kind")}, JsonValue{std::string("unit")},
+          JsonValue{std::string("source")}, JsonValue{std::string("points")}}}},
+      {"properties", JsonValue{JsonValue::Object{
+          {"kind", JsonValue{JsonValue::Object{{"type", JsonValue{std::string("string")}}, {"enum", JsonValue{std::move(chart_kinds)}}}}},
+          {"unit", string_value(0, 120)},
+          {"source", string_value(0, 200)},
+          {"points", JsonValue{JsonValue::Object{{"type", JsonValue{std::string("array")}}, {"items", std::move(chart_point)}}}}}}}}};
+  JsonValue table_obj{JsonValue::Object{
+      {"type", JsonValue{std::string("array")}},
+      {"items", JsonValue{JsonValue::Object{{"type", JsonValue{std::string("array")}}, {"items", string_value(1, 200)}}}}}};
+  return {JsonValue{JsonValue::Object{
+      {"type", JsonValue{std::string("object")}}, {"additionalProperties", JsonValue{false}},
+      {"required", JsonValue{JsonValue::Array{
+          JsonValue{std::string("title")}, JsonValue{std::string("bullets")},
+          JsonValue{std::string("layout")}, JsonValue{std::string("media")},
+          JsonValue{std::string("table")}, JsonValue{std::string("chart")}}}},
+      {"properties", JsonValue{JsonValue::Object{
+          {"title", string_value(1, 200)},
+          {"bullets", JsonValue{JsonValue::Object{
+              {"type", JsonValue{std::string("array")}},
+              {"maxItems", JsonValue{std::int64_t{6}}},
+              {"items", string_value(1, 1000)}}}},
+          {"layout", JsonValue{JsonValue::Object{{"type", JsonValue{std::string("string")}},
+              {"enum", JsonValue{std::move(layouts)}}}}},
+          {"media", string_value(0, 2000)},
+          {"table", std::move(table_obj)},
+          {"chart", std::move(chart_obj)}}}}}}};
+}
+
+kit::AgentResult<SlideOutline> ReadSingleSlide(const JsonValue& value) {
+  JsonValue wrapped{JsonValue::Object{
+      {"title", JsonValue{std::string("Slide")}},
+      {"slides", JsonValue{JsonValue::Array{value}}}}};
+  auto parsed = ReadPresentationOutline(wrapped);
+  if (!parsed.Succeeded()) return kit::AgentResult<SlideOutline>::Failure(parsed.Error());
+  return kit::AgentResult<SlideOutline>::Success(std::move(parsed.Value().slides.front()));
+}
+
+JsonValue WithBaseArtifact(JsonValue outline_json, const kit::ArtifactRef& base) {
+  auto& fields = std::get<JsonValue::Object>(outline_json.value);
+  fields.insert_or_assign("base_id", JsonValue{base.id.value});
+  fields.insert_or_assign("base_version", JsonValue{static_cast<std::int64_t>(base.version)});
+  return outline_json;
+}
+
+std::string VisualStyleGuidance(bool image_generation) {
+  std::string text =
+      "Design a bespoke visual palette tailored specifically to the topic, audience, and emotional tone -- do NOT reuse a generic template. "
+      "Output a palette object with: "
+      "name (a short evocative style name in the user's language, e.g. 'Deep Aurora', 'Warm Terracotta', 'Neo-Tokyo Cyan', 'Swiss Monochrome'), "
+      "background (#RRGGBB slide canvas -- freely choose dark or light mode to match the topic), "
+      "surface (#RRGGBB card/panel fill subtly contrasted from background), "
+      "ink (#RRGGBB high-contrast primary text color against background), "
+      "accent (#RRGGBB vivid primary highlight for key metrics, bars, timeline nodes, and table headers), "
+      "accent_alt (#RRGGBB harmonious secondary accent for dual-tone contrast), "
+      "cover_bg (#RRGGBB dramatic hero background for cover and section divider slides), "
+      "cover_style (choose a cover geometry from: bold, split, editorial, band, frame, minimal), and "
+      "font_style (choose typography: sans for modern executive/SaaS, serif for editorial/brand/humanities/luxury, mono for engineering/AI/developer talks). "
+      "Be genuinely creative across different topics (e.g. obsidian + electric neon for AI/tech, cream + vermilion + serif for culture/brand, "
+      "deep forest + gold for finance/sustainability, crisp ice-white + cobalt for enterprise SaaS, warm clay + plum for lifestyle). "
+      "Choose a layout for each slide from 15 full-scenario layouts: "
+      "cover (hero opening, 0-2 bullets), section (full-bleed chapter divider, 0-2 bullets), "
+      "metrics (2-4 KPI highlight cards formatted as 'BigValue | Concise Label'), "
+      "table (native structured matrix for pricing, competitor comparisons, schedules, or specs -- put 2-5 columns and 2-7 rows in table with row 0 as headers, plus 0-2 takeaway bullets), "
+      "chart (real quantitative visualization -- set chart.kind to bar, horizontal_bar, line, or pie, with chart.unit, chart.source, and 2-8 exact data points from the request/sources, OR set media to a supplied dataset ID; never invent fake numbers), "
+      "timeline (2-5 chronological milestones formatted as 'Phase/Date | Milestone detail'), "
+      "cards (2-4 parallel pillars formatted as 'Card Title | Concise explanation'), "
+      "comparison (2 side-by-side contrasts formatted as 'Option/Side | Key points'), "
+      "flow (2-4 ordered process steps formatted as 'Step | Action' or concise step text), "
+      "relationship (4-node feedback loop, keep nodes short), "
+      "quote (keynote pull-quote or vision statement: bullets[0] is the quote, bullets[1] is the attribution), "
+      "code (technical/architecture split: put concise multi-line code, CLI, or ASCII architecture diagram in media, and 2-4 'Heading | Explanation' bullets on the right), "
+      "editorial (high-impact narrative/closing slide with 'Heading | Detail' points), "
+      "list (structured points with optional 'Lead-in | Explanation'). "
+      "For non-table slides set table to []. For non-chart slides set chart to {\"kind\":\"none\",\"unit\":\"\",\"source\":\"\",\"points\":[]}. "
+      "Use 'Heading | Concise body' formatting inside cards, metrics, timeline, comparison, code, and editorial bullets for crisp visual hierarchy. "
+      "Vary visual rhythm across consecutive slides and avoid repeating the same layout back-to-back. "
+      "Make every title a standalone message. Set media to \"\" unless using layout image, code, or an external chart dataset.\n";
+  if (image_generation) {
+    text += "Use layout image when a visual metaphor or scene communicates the point better than a diagram. "
+        "Give each image slide a distinct media prompt describing composition, subject and palette in English that matches your custom palette. "
+        "The image service will generate the illustration. Do not use URLs or tell the user to supply images. "
+        "Keep illustrated slide titles under 18 Chinese characters or 7 English words, with short supporting lines up to 22 Chinese characters or 10 English words.\n";
+  } else {
+    text += "Image generation is not configured. Use the other 14 native layouts.\n";
+  }
+  return text;
+}
+
 } // namespace
 
 std::string PresentationTopic(std::string_view input) {
@@ -106,6 +217,135 @@ kit::Async<kit::RunCompletion> RunPresentation(
         ExportPresentation, PresentationExportArguments(action.artifact, *file_name)});
     if (!exported.Succeeded()) co_return Completion::Failure(exported.Error());
     co_return Completion::Success({.summary = "Presentation exported"});
+  }
+  if (input.artifact_action && input.artifact_action->action == RestylePresentation) {
+    const auto& action = *input.artifact_action;
+    const auto* fields = std::get_if<JsonValue::Object>(&action.payload.value);
+    const auto found = fields ? fields->find("theme") : JsonValue::Object::const_iterator{};
+    const auto* theme_name = fields && found != fields->end() ? std::get_if<std::string>(&found->second.value) : nullptr;
+    const auto target_theme = theme_name ? ParsePresentationTheme(*theme_name) : std::nullopt;
+    if (!target_theme)
+      co_return Completion::Failure({.code = kit::ErrorCode::InvalidArgument, .message = "Choose a valid presentation theme"});
+    if (checkpoint && (checkpoint->stage != "restyle" || checkpoint->schema_version != 1))
+      co_return Completion::Failure({.code = kit::ErrorCode::Unsupported, .message = "Unknown restyle checkpoint"});
+    auto preview = co_await context.Artifacts().PreviewAsync(action.artifact);
+    if (!preview.Succeeded()) co_return Completion::Failure(preview.Error());
+    if (!preview.Value().structured)
+      co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "The staged presentation has no slide outline"});
+    auto deck = ReadPresentationOutline(*preview.Value().structured);
+    if (!deck.Succeeded()) co_return Completion::Failure(deck.Error());
+    deck.Value().theme = *target_theme;
+    deck.Value().custom_palette.reset();
+    auto request = WithBaseArtifact(WritePresentationOutline(deck.Value()), action.artifact);
+    if (!checkpoint) {
+      auto saved = co_await context.SaveCheckpointAsync({.stage = "restyle", .schema_version = 1});
+      if (!saved.Succeeded()) co_return Completion::Failure(saved.Error());
+    }
+    auto generated = co_await Invoke(context, "restyle-generate", {GeneratePresentation, std::move(request)});
+    if (!generated.Succeeded()) co_return Completion::Failure(generated.Error());
+    if (generated.Value().published_artifacts.size() != 1)
+      co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "Restyle did not return one staged PPTX"});
+    co_return Completion::Success({.summary = "Presentation restyled", .artifacts = generated.Value().published_artifacts});
+  }
+  if (input.artifact_action && input.artifact_action->action == RevisePresentationSlide) {
+    const auto& action = *input.artifact_action;
+    const auto* fields = std::get_if<JsonValue::Object>(&action.payload.value);
+    const auto slide_it = fields ? fields->find("slide") : JsonValue::Object::const_iterator{};
+    const auto text_it = fields ? fields->find("text") : JsonValue::Object::const_iterator{};
+    const auto* slide_num = fields && slide_it != fields->end() ? std::get_if<std::int64_t>(&slide_it->second.value) : nullptr;
+    const auto* feedback = fields && text_it != fields->end() ? std::get_if<std::string>(&text_it->second.value) : nullptr;
+    if (!slide_num || *slide_num < 0 || !feedback || feedback->find_first_not_of(" \t\r\n") == std::string::npos)
+      co_return Completion::Failure({.code = kit::ErrorCode::InvalidArgument, .message = "Provide a slide number and revision instructions"});
+    if (checkpoint && (checkpoint->stage != "revise" || checkpoint->schema_version != 1))
+      co_return Completion::Failure({.code = kit::ErrorCode::Unsupported, .message = "Unknown revision checkpoint"});
+    JsonValue request;
+    if (checkpoint && std::holds_alternative<JsonValue::Object>(checkpoint->state.value)) {
+      request = checkpoint->state;
+    } else {
+      auto preview = co_await context.Artifacts().PreviewAsync(action.artifact);
+      if (!preview.Succeeded()) co_return Completion::Failure(preview.Error());
+      if (!preview.Value().structured)
+        co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "The staged presentation has no slide outline"});
+      auto deck_result = ReadPresentationOutline(*preview.Value().structured);
+      if (!deck_result.Succeeded()) co_return Completion::Failure(deck_result.Error());
+      auto deck = std::move(deck_result).Value();
+      const auto current_json = EncodeJson(WritePresentationOutline(deck)).dump();
+      const auto topic_hint = deck.title + "\n" + *feedback;
+      if (*slide_num > 0) {
+        const auto index = static_cast<std::size_t>(*slide_num - 1);
+        if (index >= deck.slides.size())
+          co_return Completion::Failure({.code = kit::ErrorCode::InvalidArgument, .message = "Slide index is out of range"});
+        const auto previous = deck.slides[index];
+        std::string instruction = "Revise ONLY slide " + std::to_string(*slide_num) + " of this presentation based on the user's feedback.\n"
+            "User feedback: " + *feedback + "\n"
+            "Current deck JSON:\n" + current_json + "\n"
+            "Write in the same language as the deck or user feedback. Keep consistency with the rest of the deck. "
+            "Choose a layout for this slide from: cover, section, metrics, table, chart, timeline, cards, comparison, flow, relationship, quote, code, editorial, list, image. "
+            "For table, put 2-5 columns and 2-7 rows in table (row 0 = headers); otherwise set table to []. "
+            "For chart, populate chart with kind (bar/horizontal_bar/line/pie) and exact data points from the request/deck; otherwise set chart to {\"kind\":\"none\",\"unit\":\"\",\"source\":\"\",\"points\":[]}. "
+            "For code, put concise code or ASCII architecture in media. "
+            "If the slide keeps its existing embedded illustration, set media to \"embedded\". Set media to \"\" otherwise.\n";
+        if (!image_generation) instruction += "Image generation is not configured; do not pick layout image unless preserving an existing embedded illustration.\n";
+        instruction += DescribePresentationData(deck.supplied_data, topic_hint);
+        instruction += "Return a single slide JSON object with title, bullets (0 to 6 concise items), layout, media, table, and chart.";
+        auto response = co_await context.CompleteAsync({.instruction = std::move(instruction), .output_schema = SingleSlideSchema()});
+        if (!response.Succeeded()) co_return Completion::Failure(response.Error());
+        if (!response.Value().structured)
+          co_return Completion::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "The model returned no revised slide"});
+        auto revised = ReadSingleSlide(*response.Value().structured);
+        if (!revised.Succeeded()) co_return Completion::Failure(revised.Error());
+        if (revised.Value().layout == SlideLayout::Image) {
+          const bool had_embedded = previous.media && previous.media->starts_with("embedded");
+          if (had_embedded && (!revised.Value().media || revised.Value().media->empty() || revised.Value().media->starts_with("embedded"))) {
+            revised.Value().media = previous.media;
+          } else if (!image_generation || !revised.Value().media || revised.Value().media->empty()) {
+            co_return Completion::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "The model chose an image without a configured image service and prompt"});
+          }
+        }
+        if (revised.Value().layout == SlideLayout::Chart && !ChartFor(deck, revised.Value()))
+          co_return Completion::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "The model chose a chart without an available dataset"});
+        deck.slides[index] = std::move(revised).Value();
+      } else {
+        std::string instruction = "Revise this presentation according to the user's feedback.\n"
+            "User feedback: " + *feedback + "\n"
+            "Current deck JSON:\n" + current_json + "\n"
+            "Write in the user's language. Preserve slides that do not need changes, and keep \"embedded\" as media for unchanged illustrated slides. "
+            "If the user asks for a new visual style or color scheme, invent a fresh custom palette; otherwise keep the existing palette.\n" +
+            VisualStyleGuidance(image_generation) + DescribePresentationData(deck.supplied_data, topic_hint) +
+            "Return a JSON object with title, palette, and slides (1 to 30 slides, up to 6 concise bullets per slide).";
+        auto response = co_await context.CompleteAsync({
+            .instruction = std::move(instruction),
+            .output_schema = PresentationOutlineSchema(SlideLayoutField::Visual)});
+        if (!response.Succeeded()) co_return Completion::Failure(response.Error());
+        if (!response.Value().structured)
+          co_return Completion::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "The model returned no revised presentation outline"});
+        auto revised = ReadPresentationOutline(*response.Value().structured);
+        if (!revised.Succeeded()) co_return Completion::Failure(revised.Error());
+        if (!revised.Value().supplied_data) revised.Value().supplied_data = deck.supplied_data;
+        for (std::size_t i = 0; i < revised.Value().slides.size(); ++i) {
+          auto& slide = revised.Value().slides[i];
+          if (slide.layout == SlideLayout::Image) {
+            const bool had_embedded = i < deck.slides.size() && deck.slides[i].media && deck.slides[i].media->starts_with("embedded");
+            if (had_embedded && (!slide.media || slide.media->empty() || slide.media->starts_with("embedded"))) {
+              slide.media = deck.slides[i].media;
+            } else if (!image_generation || !slide.media || slide.media->empty()) {
+              co_return Completion::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "The model chose an image without a configured image service and prompt"});
+            }
+          }
+          if (slide.layout == SlideLayout::Chart && !ChartFor(revised.Value(), slide))
+            co_return Completion::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "The model chose a chart without an available dataset"});
+        }
+        deck = std::move(revised).Value();
+      }
+      request = WithBaseArtifact(WritePresentationOutline(deck), action.artifact);
+      auto saved = co_await context.SaveCheckpointAsync({.stage = "revise", .schema_version = 1, .state = request});
+      if (!saved.Succeeded()) co_return Completion::Failure(saved.Error());
+    }
+    auto generated = co_await Invoke(context, "revise-generate", {GeneratePresentation, std::move(request)});
+    if (!generated.Succeeded()) co_return Completion::Failure(generated.Error());
+    if (generated.Value().published_artifacts.size() != 1)
+      co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "Revision did not return one staged PPTX"});
+    co_return Completion::Success({.summary = "Presentation updated", .artifacts = generated.Value().published_artifacts});
   }
   const auto stage = checkpoint ? std::string_view(checkpoint->stage) : std::string_view{};
   if (checkpoint && (checkpoint->schema_version != 1 ||
@@ -158,27 +398,11 @@ kit::Async<kit::RunCompletion> RunPresentation(
     } else {
       instruction += "Honor any audience, style, language, length and source requirements in the request. "
           "Infer unspecified choices from the topic and supplied sources. For a general presentation, aim for 6 to 8 slides. "
-          "Write in the user's language. Give each slide one takeaway and build toward a concrete next step. "
-          "Choose a layout for each slide: editorial for a text-only argument or action, chart for a relevant numerical comparison, "
-          "flow for 2 to 4 ordered steps, relationship for a 4-node feedback loop. Cover, cards, comparison and list are also available. "
-          "Vary the composition according to the material. Make every title a standalone message. "
-          "Keep flow and relationship nodes to 12 Chinese characters or 5 words, without numbered prefixes. "
-          "Use at most 3 short takeaways beside a chart. For chart, media is a dataset ID from the supplied evidence. "
-          "Use no unsupported numbers or citations. Set media to an empty string for text and diagrams.\n";
-      if (image_generation) {
-        instruction += "Use layout image when a visual metaphor or scene communicates the point better than a diagram. "
-            "Give each image slide a distinct media prompt describing composition, subject and palette in English. "
-            "The image service will generate the illustration. Do not use URLs or tell the user to supply images. "
-            "Unify the artwork and keep opening and closing titles under 18 Chinese characters or 7 English words. "
-            "Use short supporting lines on these pages, up to 22 Chinese characters or 10 English words per line. "
-            "If showcasing open-source culture, use an illustrated opening, a middle illustration and a distinct closing image, "
-            "a sourced GitHub comparison, a feedback loop, an actionable native flow and a text-only slide when the topic allows.\n";
-      } else {
-        instruction += "Image generation is not configured. Use the other available layouts.\n";
-      }
-      instruction += DescribePresentationData(data);
+          "Write in the user's language. Give each slide one takeaway and build toward a concrete next step. " +
+          VisualStyleGuidance(image_generation) + DescribePresentationData(data, topic);
     }
-    instruction += "Return a JSON object with title and slides. Use 1 to 30 slides and up to 6 concise bullets per slide.";
+    instruction += "Return a JSON object with title" + std::string(needs_brief ? "" : ", palette") +
+        " and slides. Use 1 to 30 slides and up to 6 concise bullets per slide.";
     if (screenshot) instruction += " Put the verification conclusions on the last slide, next to the implementation screenshot.";
     if (slide_count) instruction += " Required slide count: " + std::to_string(*slide_count) + ".";
     if (skill) {

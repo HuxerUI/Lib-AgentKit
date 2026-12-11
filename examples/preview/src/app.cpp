@@ -251,25 +251,70 @@ public:
           }
           break;
         }
-        if (latest.find("Choose a layout for each slide:") != std::string::npos) {
+        const bool wants_visual = fields && fields->contains("palette");
+        if (wants_visual) {
+          outline.custom_palette = agentkit_preview::BuildCustomPalette(
+              "Cobalt", 0xF5F8FC, 0xEAF1FB, 0x0F172A, 0x2563EB, 0x0EA5E9, 0x0F2557, agentkit_preview::CoverStyle::Split);
           for (auto& slide : outline.slides) {
             slide.layout = agentkit_preview::SlideLayout::List;
             slide.media = "";
           }
         }
-        events = {kit::ModelStructuredOutput{agentkit_preview::WritePresentationOutline(outline)}};
+        auto output_json = agentkit_preview::WritePresentationOutline(outline);
+        if (wants_visual) {
+          for (auto& s : std::get<kit::JsonValue::Array>(std::get<kit::JsonValue::Object>(output_json.value).at("slides").value)) {
+            auto& obj = std::get<kit::JsonValue::Object>(s.value);
+            obj.try_emplace("table", kit::JsonValue{kit::JsonValue::Array{}});
+            obj.try_emplace("chart", kit::JsonValue{kit::JsonValue::Object{
+                {"kind", kit::JsonValue{std::string("none")}}, {"unit", kit::JsonValue{std::string{}}},
+                {"source", kit::JsonValue{std::string{}}}, {"points", kit::JsonValue{kit::JsonValue::Array{}}}}});
+          }
+        }
+        events = {kit::ModelStructuredOutput{std::move(output_json)}};
+      } else if (fields && fields->contains("bullets") && fields->contains("layout") && !fields->contains("slides")) {
+        std::string feedback = "Updated slide";
+        constexpr std::string_view marker = "User feedback: ";
+        if (const auto begin = latest.find(marker); begin != std::string::npos) {
+          const auto start = begin + marker.size();
+          const auto end = latest.find('\n', start);
+          feedback = latest.substr(start, end == std::string::npos ? std::string::npos : end - start);
+        }
+        events = {kit::ModelStructuredOutput{kit::JsonValue{kit::JsonValue::Object{
+            {"title", kit::JsonValue{feedback}},
+            {"bullets", kit::JsonValue{kit::JsonValue::Array{
+                kit::JsonValue{std::string("98% | Satisfaction")},
+                kit::JsonValue{std::string("3.2x | Faster delivery")}}}},
+            {"layout", kit::JsonValue{std::string("metrics")}},
+            {"media", kit::JsonValue{std::string{}}},
+            {"table", kit::JsonValue{kit::JsonValue::Array{}}},
+            {"chart", kit::JsonValue{kit::JsonValue::Object{
+                {"kind", kit::JsonValue{std::string("none")}}, {"unit", kit::JsonValue{std::string{}}},
+                {"source", kit::JsonValue{std::string{}}}, {"points", kit::JsonValue{kit::JsonValue::Array{}}}}}}}}}};
       } else {
         using agentkit_preview::SlideLayout;
         agentkit_preview::PresentationOutline outline{std::move(topic), {{"Overview", {"Describe the purpose and audience"}},
             {"Next steps", {"Summarize decisions and owners"}}}};
-        if (latest.find("Choose a layout for each slide:") != std::string::npos) {
+        const bool wants_visual = fields && fields->contains("palette");
+        if (wants_visual) {
+          outline.custom_palette = agentkit_preview::BuildCustomPalette(
+              "Cobalt", 0xF5F8FC, 0xEAF1FB, 0x0F172A, 0x2563EB, 0x0EA5E9, 0x0F2557, agentkit_preview::CoverStyle::Split);
           outline.slides.front().layout = SlideLayout::Cover;
           outline.slides.back().layout = SlideLayout::Flow;
           for (auto& slide : outline.slides) slide.media = "";
           outline.slides.back().bullets.insert(outline.slides.back().bullets.begin(), "Identify the next decision");
         }
+        auto output_json = agentkit_preview::WritePresentationOutline(outline);
+        if (wants_visual) {
+          for (auto& s : std::get<kit::JsonValue::Array>(std::get<kit::JsonValue::Object>(output_json.value).at("slides").value)) {
+            auto& obj = std::get<kit::JsonValue::Object>(s.value);
+            obj.try_emplace("table", kit::JsonValue{kit::JsonValue::Array{}});
+            obj.try_emplace("chart", kit::JsonValue{kit::JsonValue::Object{
+                {"kind", kit::JsonValue{std::string("none")}}, {"unit", kit::JsonValue{std::string{}}},
+                {"source", kit::JsonValue{std::string{}}}, {"points", kit::JsonValue{kit::JsonValue::Array{}}}}});
+          }
+        }
         events = {kit::ModelTextDelta{"A sample outline is ready to review."},
-                  kit::ModelStructuredOutput{agentkit_preview::WritePresentationOutline(outline)}};
+                  kit::ModelStructuredOutput{std::move(output_json)}};
       }
     } else if (latest == agentkit_preview::GeneralAnswerInstruction) {
       events = {kit::ModelTextDelta{"Received: "}, kit::ModelTextDelta{std::move(previous)}};
@@ -1628,7 +1673,8 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
           .delegates = std::move(delegates),
           .collaboration_targets = std::move(general_targets),
           .capabilities = {kit::Capability::ReadGoal, kit::Capability::ManageGoal, kit::Capability::CompleteGoal,
-              kit::Capability::ReadProject, kit::Capability::ManageTask, kit::Capability::DiscoverSession, kit::Capability::ReadSession,
+              kit::Capability::ReadProject, kit::Capability::ReadArtifact, kit::Capability::ManageTask,
+              kit::Capability::DiscoverSession, kit::Capability::ReadSession,
               kit::Capability::CreateSession, kit::Capability::SendMessage, kit::Capability::WaitForResult, kit::Capability::DelegateRun},
           .requires_model = {.text_stream = true, .structured_output = true}},
       .run = [release_available, export_directory, workspaces, settings, workspace_tests, runtime_ref, experts](
@@ -1687,7 +1733,7 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
           .model = std::move(selected), .tools = {agentkit_preview::GeneratePresentation, agentkit_preview::ExportPresentation},
           .content_types = std::move(presentation_content),
           .capabilities = {kit::Capability::ReadGoal, kit::Capability::ReadProject, kit::Capability::ReadContext,
-              kit::Capability::ManageTask, kit::Capability::Reply},
+              kit::Capability::ReadArtifact, kit::Capability::ManageTask, kit::Capability::Reply},
           .requires_model = {.text_stream = true, .structured_output = true}},
       "create a slide presentation", [export_directory, image_available](kit::RunContext context, kit::RunInput input,
                                                           std::optional<kit::RunCheckpoint> checkpoint) {

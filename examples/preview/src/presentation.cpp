@@ -24,13 +24,21 @@ constexpr std::string_view package_rel_ns = "http://schemas.openxmlformats.org/p
 constexpr std::string_view content_type_ns = "http://schemas.openxmlformats.org/package/2006/content-types";
 constexpr std::string_view deck_type = "application/vnd.openxmlformats-officedocument.presentationml.";
 constexpr std::string_view chart_ns = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+constexpr std::string_view table_ns = "http://schemas.openxmlformats.org/drawingml/2006/table";
 constexpr std::string_view sheet_ns = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
 constexpr std::array layout_names{
     std::pair{SlideLayout::Cover, "cover"}, std::pair{SlideLayout::List, "list"},
     std::pair{SlideLayout::Cards, "cards"}, std::pair{SlideLayout::Flow, "flow"},
     std::pair{SlideLayout::Comparison, "comparison"}, std::pair{SlideLayout::Image, "image"},
     std::pair{SlideLayout::Chart, "chart"}, std::pair{SlideLayout::Relationship, "relationship"},
-    std::pair{SlideLayout::Editorial, "editorial"}};
+    std::pair{SlideLayout::Editorial, "editorial"}, std::pair{SlideLayout::Metrics, "metrics"},
+    std::pair{SlideLayout::Section, "section"}, std::pair{SlideLayout::Timeline, "timeline"},
+    std::pair{SlideLayout::Table, "table"}, std::pair{SlideLayout::Quote, "quote"},
+    std::pair{SlideLayout::Code, "code"}};
+constexpr std::array theme_names{
+    std::pair{PresentationTheme::Midnight, "midnight"}, std::pair{PresentationTheme::Cobalt, "cobalt"},
+    std::pair{PresentationTheme::Editorial, "editorial"}, std::pair{PresentationTheme::Emerald, "emerald"},
+    std::pair{PresentationTheme::Sunset, "sunset"}, std::pair{PresentationTheme::Slate, "slate"}};
 
 struct InvalidOutline final : std::runtime_error {
   using std::runtime_error::runtime_error;
@@ -88,7 +96,26 @@ void Validate(const PresentationOutline& outline) {
     ValidateText(slide.title, 360, "Slide title");
     if (slide.bullets.size() > 6) throw InvalidOutline("Use up to six bullets per slide");
     for (const auto& bullet : slide.bullets) ValidateText(bullet, 720, "Slide bullet");
-    if (slide.media && !slide.media->empty()) ValidateText(*slide.media, 1600, "Slide media");
+    if (slide.media && !slide.media->empty()) ValidateText(*slide.media, 2400, "Slide media");
+    if (slide.table) {
+      if (slide.table->headers.size() < 2 || slide.table->headers.size() > 5)
+        throw InvalidOutline("A slide table must have 2 to 5 columns");
+      if (slide.table->rows.empty() || slide.table->rows.size() > 6)
+        throw InvalidOutline("A slide table must have 1 to 6 data rows");
+      for (const auto& h : slide.table->headers) ValidateText(h, 120, "Table header");
+      for (const auto& row : slide.table->rows) {
+        if (row.size() != slide.table->headers.size()) throw InvalidOutline("Table row column count mismatch");
+        for (const auto& cell : row) ValidateText(cell, 200, "Table cell");
+      }
+    }
+    if (slide.chart) {
+      if (slide.chart->points.size() < 2 || slide.chart->points.size() > 8)
+        throw InvalidOutline("An inline chart must have 2 to 8 data points");
+      for (const auto& [label, val] : slide.chart->points) {
+        ValidateText(label, 96, "Chart label");
+        if (!std::isfinite(val)) throw InvalidOutline("Chart value must be finite");
+      }
+    }
   }
 }
 
@@ -157,14 +184,18 @@ std::string Geometry(int x, int y, int width, int height, std::string_view prese
 }
 
 std::string Paragraph(std::string_view text, int font_size, std::string_view color, bool bold, bool bullet,
-    bool centered = false, bool link = false) {
-  const auto style = bullet
-      ? "<a:pPr marL=\"282000\" indent=\"-236000\"><a:spcAft><a:spcPts val=\"1100\"/></a:spcAft>"
-        "<a:buChar char=\"&#8226;\"/></a:pPr>"
-      : centered ? "<a:pPr algn=\"ctr\" eaLnBrk=\"1\" hangingPunct=\"1\"><a:buNone/></a:pPr>" :
-          "<a:pPr eaLnBrk=\"1\" hangingPunct=\"1\"><a:buNone/></a:pPr>";
-  return "<a:p>" + std::string(style) + "<a:r><a:rPr lang=\"en-US\" sz=\"" + std::to_string(font_size) +
-      "\" b=\"" + (bold ? "1" : "0") + "\">" + Solid(color) + "<a:latin typeface=\"Aptos\"/>"
+    bool centered = false, bool link = false, std::string_view typeface = "Aptos", int space_before = 0) {
+  std::string style;
+  if (bullet) {
+    style = "<a:pPr marL=\"282000\" indent=\"-236000\"><a:spcAft><a:spcPts val=\"1100\"/></a:spcAft>"
+            "<a:buChar char=\"&#8226;\"/></a:pPr>";
+  } else {
+    style = std::string("<a:pPr") + (centered ? " algn=\"ctr\"" : "") + " eaLnBrk=\"1\" hangingPunct=\"1\">";
+    if (space_before > 0) style += "<a:spcBef><a:spcPts val=\"" + std::to_string(space_before) + "\"/></a:spcBef>";
+    style += "<a:buNone/></a:pPr>";
+  }
+  return "<a:p>" + style + "<a:r><a:rPr lang=\"en-US\" sz=\"" + std::to_string(font_size) +
+      "\" b=\"" + (bold ? "1" : "0") + "\">" + Solid(color) + "<a:latin typeface=\"" + std::string(typeface) + "\"/>"
       + (link ? "<a:hlinkClick r:id=\"rIdSource\"/>" : "") + "</a:rPr><a:t>" + Escape(text) + "</a:t></a:r></a:p>";
 }
 
@@ -279,22 +310,29 @@ std::string Slide(const PresentationOutline& outline, std::size_t page, const hu
       (layout == SlideLayout::Flow ? FlowAnimation(slide.bullets.size()) : std::string{}) + "</p:sld>";
 }
 
-std::string Theme() {
-  const std::array colors{
-      std::pair{"dk1", "192830"}, std::pair{"lt1", "FFFFFF"}, std::pair{"dk2", "2A3841"}, std::pair{"lt2", "F5F7F6"},
-      std::pair{"accent1", "166F62"}, std::pair{"accent2", "5081A0"}, std::pair{"accent3", "B37943"},
-      std::pair{"accent4", "7465A1"}, std::pair{"accent5", "427A7B"}, std::pair{"accent6", "AA606A"},
-      std::pair{"hlink", "176E8C"}, std::pair{"folHlink", "7465A1"}};
+std::string Hex(unsigned color) {
+  char buffer[7];
+  std::snprintf(buffer, sizeof(buffer), "%06X", color);
+  return buffer;
+}
+
+std::string Theme(const PresentationPalette& p) {
+  const std::array<std::pair<const char*, std::string>, 12> colors{{
+      {"dk1", Hex(p.dark ? p.dark_bg : p.ink)}, {"lt1", Hex(p.dark ? p.ink : p.background)},
+      {"dk2", Hex(p.muted)}, {"lt2", Hex(p.surface)},
+      {"accent1", Hex(p.accent)}, {"accent2", Hex(p.accent_alt)},
+      {"accent3", "B37943"}, {"accent4", "7465A1"},
+      {"accent5", Hex(p.cover_accent)}, {"accent6", "AA606A"},
+      {"hlink", Hex(p.link)}, {"folHlink", "7465A1"}}};
   std::string palette = "<a:clrScheme name=\"AgentKit\">";
   for (auto [tag, color] : colors) {
     palette += "<a:" + std::string(tag) + "><a:srgbClr val=\"" + color + "\"/></a:" + tag + ">";
   }
   palette += "</a:clrScheme>";
-  std::string fonts = "<a:fontScheme name=\"Aptos\">";
-  for (auto name : {"majorFont", "minorFont"}) {
-    fonts += "<a:" + std::string(name) + "><a:latin typeface=\"Aptos\"/><a:ea typeface=\"\"/>"
-             "<a:cs typeface=\"\"/></a:" + name + ">";
-  }
+  const auto [major_font, minor_font] = DeckFontFamilies(p.font_style);
+  std::string fonts = "<a:fontScheme name=\"AgentKit\">";
+  fonts += "<a:majorFont><a:latin typeface=\"" + std::string(major_font) + "\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:majorFont>";
+  fonts += "<a:minorFont><a:latin typeface=\"" + std::string(minor_font) + "\"/><a:ea typeface=\"\"/><a:cs typeface=\"\"/></a:minorFont>";
   fonts += "</a:fontScheme>";
   const std::string fill = "<a:solidFill><a:schemeClr val=\"phClr\"/></a:solidFill>";
   const std::string line = "<a:ln w=\"12700\">" + fill + "<a:prstDash val=\"solid\"/></a:ln>";
@@ -313,12 +351,6 @@ void AddPart(archive& writer, std::string_view path, std::string content) {
 }
 
 constexpr int emu_per_unit = PresentationWidth / 1280;
-
-std::string Hex(unsigned color) {
-  char buffer[7];
-  std::snprintf(buffer, sizeof(buffer), "%06X", color);
-  return buffer;
-}
 
 std::string Illustration(const SlideRect& rect, const huxerui::ImageAsset& image) {
   const auto image_ratio = static_cast<double>(image.PixelWidth()) / image.PixelHeight();
@@ -342,12 +374,63 @@ std::string ChartFrame(const SlideRect& rect) {
       " r:id=\"rIdChart\"/></a:graphicData></a:graphic></p:graphicFrame>";
 }
 
-std::string SceneSlide(const PresentationOutline& outline, std::size_t page, const huxerui::ImageAsset* image) {
+std::string TableFrame(const SlideRect& rect, const SlideTable& table, const PresentationPalette& palette,
+                       std::string_view font) {
+  const std::size_t cols = table.headers.size();
+  const int total_w = rect.width * emu_per_unit;
+  const int total_h = rect.height * emu_per_unit;
+  const int row_count = static_cast<int>(table.rows.size()) + 1;
+  const int header_h = std::min(total_h / std::max(2, row_count), 54 * emu_per_unit);
+  const int body_h = std::max(36 * emu_per_unit, (total_h - header_h) / std::max(1, static_cast<int>(table.rows.size())));
+  const auto header_lum = 0.2126 * ((palette.accent >> 16) & 255) + 0.7152 * ((palette.accent >> 8) & 255) + 0.0722 * (palette.accent & 255);
+  const std::string header_ink = header_lum < 150.0 ? "FFFFFF" : "0F172A";
+  const std::string border_ln = "<a:ln w=\"9525\" cap=\"flat\" cmpd=\"sng\" algn=\"ctr\">" + Solid(Hex(palette.line)) + "</a:ln>";
+  const std::string cell_borders = "<a:lnL w=\"0\"><a:noFill/></a:lnL><a:lnR w=\"0\"><a:noFill/></a:lnR>"
+      "<a:lnT w=\"0\"><a:noFill/></a:lnT><a:lnB w=\"9525\">" + Solid(Hex(palette.line)) + "</a:lnB>";
+  std::string grid = "<a:tblGrid>";
+  const int first_w = cols >= 3 ? static_cast<int>(total_w * 0.27) : total_w / static_cast<int>(cols);
+  const int other_w = cols > 1 ? (total_w - first_w) / static_cast<int>(cols - 1) : total_w;
+  for (std::size_t c = 0; c < cols; ++c) {
+    grid += "<a:gridCol w=\"" + std::to_string(c == 0 ? first_w : other_w) + "\"/>";
+  }
+  grid += "</a:tblGrid>";
+  const auto cell_xml = [&](std::string_view text, const std::string& bg, const std::string& fg, bool bold, int size_pt) {
+    return "<a:tc><a:txBody><a:bodyPr anchor=\"ctr\"/><a:lstStyle/>" +
+        Paragraph(text, size_pt * 100, fg, bold, false, false, false, font) +
+        "</a:txBody><a:tcPr marL=\"137160\" marR=\"137160\" marT=\"68580\" marB=\"68580\" anchor=\"ctr\">" +
+        cell_borders + Solid(bg) + "</a:tcPr></a:tc>";
+  };
+  std::string rows_xml = "<a:tr h=\"" + std::to_string(header_h) + "\">";
+  for (const auto& h : table.headers) rows_xml += cell_xml(h, Hex(palette.accent), header_ink, true, 15);
+  rows_xml += "</a:tr>";
+  for (std::size_t r = 0; r < table.rows.size(); ++r) {
+    const std::string bg = Hex((r % 2 == 0) ? palette.background : palette.surface);
+    rows_xml += "<a:tr h=\"" + std::to_string(body_h) + "\">";
+    for (std::size_t c = 0; c < cols; ++c) {
+      rows_xml += cell_xml(table.rows[r][c], bg, Hex(c == 0 ? palette.ink : palette.muted), c == 0, 14);
+    }
+    rows_xml += "</a:tr>";
+  }
+  return "<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id=\"8\" name=\"Editable data table\"/>"
+      "<p:cNvGraphicFramePr><a:graphicFrameLocks noGrp=\"1\"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr>"
+      "<p:xfrm><a:off x=\"" + std::to_string(rect.x * emu_per_unit) + "\" y=\"" + std::to_string(rect.y * emu_per_unit) +
+      "\"/><a:ext cx=\"" + std::to_string(total_w) + "\" cy=\"" + std::to_string(total_h) + "\"/></p:xfrm>"
+      "<a:graphic><a:graphicData uri=\"" + std::string(table_ns) + "\"><a:tbl><a:tblPr firstRow=\"1\" bandRow=\"1\"/>" +
+      grid + rows_xml + "</a:tbl></a:graphicData></a:graphic></p:graphicFrame>";
+}
+
+std::string SceneSlide(const PresentationOutline& outline, std::size_t page,
+    const huxerui::ImageAsset* image, const huxerui::ImageAsset* screenshot) {
   const auto& slide = outline.slides[page];
-  const auto scene = ComposeSlide(outline, page);
+  const auto layout = ResolveSlideLayout(outline, page, screenshot != nullptr);
+  const auto scene = ComposeSlide(outline, page, screenshot != nullptr);
+  const auto palette = ResolveDeckPalette(outline, false);
+  const auto* active_chart = ChartFor(outline, slide);
+  const bool chart_has_url = active_chart && !active_chart->url.empty();
   std::string body;
   if (image && scene.image) body += Illustration(*scene.image, *image);
   if (scene.chart) body += ChartFrame(*scene.chart);
+  if (scene.table_area && scene.table) body += TableFrame(*scene.table_area, *scene.table, palette, scene.body_font);
   constexpr std::array presets{"rect", "rect", "ellipse", "rightArrow", "leftArrow", "upArrow", "downArrow"};
   int next_id = 50;
   for (const auto& element : scene.elements) {
@@ -357,17 +440,32 @@ std::string SceneSlide(const PresentationOutline& outline, std::size_t page, con
     const auto id = element.excerpt ? (*element.excerpt == 0 ? 4 : 9 + static_cast<int>(*element.excerpt)) : next_id++;
     const auto name = element.excerpt ? "GanWork text " + std::to_string(*element.excerpt) :
         text ? "Annotation" : element.shape >= SlideShape::RightArrow ? "Flow connector" : "Decoration";
-    const bool source = scene.chart && text && !element.excerpt;
+    const bool source = chart_has_url && scene.chart && text && !element.excerpt && rect.x < 900;
+    const std::string_view preset = (element.shape == SlideShape::Rectangle && element.corner_radius > 0)
+        ? std::string_view("roundRect") : std::string_view(presets[static_cast<std::size_t>(element.shape)]);
+    std::string text_xml;
+    if (text) {
+      const std::string_view face = !element.font_family.empty() ? std::string_view(element.font_family)
+          : (element.excerpt && *element.excerpt == 0) ? std::string_view(scene.heading_font)
+          : std::string_view(scene.body_font);
+      text_xml = Paragraph(element.text, element.size * 75, color, element.bold, false, element.centered, source, face);
+      if (!element.subtext.empty()) {
+        const auto sub_col = Hex(element.sub_color ? element.sub_color : element.color);
+        const int sub_sz = (element.sub_size > 0 ? element.sub_size : element.size) * 75;
+        text_xml += Paragraph(element.subtext, sub_sz, sub_col, false, false, element.centered, false, scene.body_font, 400);
+      }
+    }
     body += Shape(id, name.c_str(), rect.x * emu_per_unit, rect.y * emu_per_unit, rect.width * emu_per_unit,
-        rect.height * emu_per_unit, text ? Paragraph(element.text, element.size * 75, color, element.bold, false,
-            element.centered, source) : std::string{}, text ? std::string_view{} : color,
-        presets[static_cast<std::size_t>(element.shape)]);
+        rect.height * emu_per_unit, std::move(text_xml), text ? std::string_view{} : color, preset,
+        text && element.vertically_centered);
   }
+  if (screenshot && scene.screenshot) body += Screenshot(*screenshot);
   return "<p:sld" + PresentationNamespaces() + "><p:cSld name=\"" + Escape(slide.title) + "\"><p:bg><p:bgPr>" +
       Solid(Hex(scene.background)) + "<a:effectLst/></p:bgPr></p:bg>" + SpTreePrefix() + body +
       "</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr>"
       "<p:transition spd=\"fast\"><p:fade/></p:transition>" +
-      (slide.layout == SlideLayout::Flow ? FlowAnimation(slide.bullets.size()) : std::string{}) + "</p:sld>";
+      ((layout == SlideLayout::Flow || layout == SlideLayout::Timeline) ? FlowAnimation(slide.bullets.size()) : std::string{}) +
+      "</p:sld>";
 }
 
 std::string Number(double value) {
@@ -376,7 +474,8 @@ std::string Number(double value) {
   return {buffer, end};
 }
 
-void AddChart(archive& writer, const huxerui::File& destination, std::string index, const PresentationChart& chart) {
+void AddChart(archive& writer, const huxerui::File& destination, std::string index,
+    const PresentationChart& chart, const PresentationPalette& palette) {
   const auto scratch = destination.Parent()->Child("chart-" + kit::NewCommandId().value + ".xlsx");
   struct RemoveFile {
     const huxerui::File& file;
@@ -424,29 +523,61 @@ void AddChart(archive& writer, const huxerui::File& destination, std::string ind
   const auto [minimum, maximum, step] = ChartAxis(chart);
   const auto value_axis = "<c:scaling><c:orientation val=\"minMax\"/><c:max val=\"" + Number(maximum) +
       "\"/><c:min val=\"" + Number(minimum) + "\"/></c:scaling><c:delete val=\"0\"/>";
-  const auto axis_style = "<c:spPr><a:ln w=\"7620\">" + Solid("CCBFAF") + "</a:ln></c:spPr>";
+  const auto axis_style = "<c:spPr><a:ln w=\"7620\">" + Solid(Hex(palette.line)) + "</a:ln></c:spPr>";
+  const std::string ser_data = "<c:tx><c:strRef><c:f>Data!$B$1</c:f><c:strCache>"
+      "<c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>" + Escape(chart.unit) + "</c:v></c:pt></c:strCache></c:strRef></c:tx>"
+      "<c:cat><c:strRef><c:f>Data!$A$2:$A$" + last + "</c:f><c:strCache>" + categories + "</c:strCache></c:strRef></c:cat>"
+      "<c:val><c:numRef><c:f>Data!$B$2:$B$" + last + "</c:f><c:numCache>" + values + "</c:numCache></c:numRef></c:val>";
+  std::string plot;
+  std::string legend;
+  if (chart.kind == SlideChartKind::Pie) {
+    const std::array<unsigned, 8> slices{
+        palette.accent, palette.accent_alt, palette.cover_accent, 0xF59E0B, 0x10B981, 0x8B5CF6, 0xEC4899, 0x64748B};
+    std::string dpts;
+    for (std::size_t i = 0; i < chart.points.size(); ++i) {
+      dpts += "<c:dPt><c:idx val=\"" + std::to_string(i) + "\"/><c:spPr>" + Solid(Hex(slices[i % slices.size()])) + "</c:spPr></c:dPt>";
+    }
+    plot = "<c:doughnutChart><c:varyColors val=\"1\"/><c:ser><c:idx val=\"0\"/><c:order val=\"0\"/>" + dpts + ser_data +
+        "</c:ser><c:dLbls><c:showLegendKey val=\"0\"/><c:showVal val=\"0\"/><c:showCatName val=\"1\"/>"
+        "<c:showSerName val=\"0\"/><c:showPercent val=\"1\"/><c:showBubbleSize val=\"0\"/></c:dLbls>"
+        "<c:firstSliceAng val=\"0\"/><c:holeSize val=\"52\"/></c:doughnutChart>";
+    legend = "<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/></c:legend>";
+  } else if (chart.kind == SlideChartKind::Line) {
+    plot = "<c:lineChart><c:grouping val=\"standard\"/><c:varyColors val=\"0\"/><c:ser><c:idx val=\"0\"/><c:order val=\"0\"/>"
+        "<c:spPr><a:ln w=\"28575\">" + Solid(Hex(palette.accent)) + "</a:ln></c:spPr>"
+        "<c:marker><c:symbol val=\"circle\"/><c:size val=\"7\"/><c:spPr>" + Solid(Hex(palette.accent)) + "</c:spPr></c:marker>" +
+        ser_data + "</c:ser><c:dLbls><c:dLblPos val=\"t\"/><c:showLegendKey val=\"0\"/><c:showVal val=\"1\"/>"
+        "<c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/><c:showBubbleSize val=\"0\"/></c:dLbls>"
+        "<c:smooth val=\"0\"/><c:axId val=\"10\"/><c:axId val=\"20\"/></c:lineChart>"
+        "<c:catAx><c:axId val=\"10\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/>"
+        "<c:axPos val=\"b\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"low\"/>" +
+        axis_style + "<c:crossAx val=\"20\"/><c:crosses val=\"autoZero\"/></c:catAx>"
+        "<c:valAx><c:axId val=\"20\"/>" + value_axis + "<c:axPos val=\"l\"/><c:majorGridlines>" + axis_style +
+        "</c:majorGridlines><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>" +
+        axis_style + "<c:crossAx val=\"10\"/><c:crosses val=\"autoZero\"/><c:crossBetween val=\"between\"/>"
+        "<c:majorUnit val=\"" + Number(step) + "\"/></c:valAx>";
+  } else {
+    const bool horiz = chart.kind == SlideChartKind::HorizontalBar;
+    plot = std::string("<c:barChart><c:barDir val=\"") + (horiz ? "bar" : "col") +
+        "\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/><c:ser><c:idx val=\"0\"/><c:order val=\"0\"/>"
+        "<c:spPr>" + Solid(Hex(palette.accent)) + "</c:spPr>" + ser_data + "</c:ser>"
+        "<c:dLbls><c:dLblPos val=\"outEnd\"/><c:showLegendKey val=\"0\"/><c:showVal val=\"1\"/>"
+        "<c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/><c:showBubbleSize val=\"0\"/>"
+        "</c:dLbls><c:gapWidth val=\"140\"/><c:axId val=\"10\"/><c:axId val=\"20\"/></c:barChart>"
+        "<c:catAx><c:axId val=\"10\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/>"
+        "<c:axPos val=\"" + (horiz ? "l" : "b") + "\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"low\"/>" +
+        axis_style + "<c:crossAx val=\"20\"/><c:crosses val=\"autoZero\"/></c:catAx>"
+        "<c:valAx><c:axId val=\"20\"/>" + value_axis + "<c:axPos val=\"" + (horiz ? "b" : "l") + "\"/><c:majorGridlines>" + axis_style +
+        "</c:majorGridlines><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>" +
+        axis_style + "<c:crossAx val=\"10\"/><c:crosses val=\"autoZero\"/><c:crossBetween val=\"between\"/>"
+        "<c:majorUnit val=\"" + Number(step) + "\"/></c:valAx>";
+  }
   AddPart(writer, "ppt/charts/" + part, "<c:chartSpace" + Namespace("c", chart_ns) + Namespace("a", drawing_ns) +
       Namespace("r", office_rel_ns) + "><c:chart><c:autoTitleDeleted val=\"1\"/><c:plotArea><c:layout><c:manualLayout>"
       "<c:layoutTarget val=\"inner\"/><c:xMode val=\"edge\"/><c:yMode val=\"edge\"/>"
       "<c:wMode val=\"factor\"/><c:hMode val=\"factor\"/><c:x val=\"0.088\"/><c:y val=\"0.037\"/>"
-      "<c:w val=\"0.879\"/><c:h val=\"0.849\"/></c:manualLayout></c:layout>"
-      "<c:barChart><c:barDir val=\"col\"/><c:grouping val=\"clustered\"/><c:varyColors val=\"0\"/>"
-      "<c:ser><c:idx val=\"0\"/><c:order val=\"0\"/><c:tx><c:strRef><c:f>Data!$B$1</c:f><c:strCache>"
-      "<c:ptCount val=\"1\"/><c:pt idx=\"0\"><c:v>" + Escape(chart.unit) + "</c:v></c:pt></c:strCache></c:strRef></c:tx>"
-      "<c:spPr>" + Solid("B54230") + "</c:spPr><c:cat><c:strRef><c:f>Data!$A$2:$A$" + last +
-      "</c:f><c:strCache>" + categories + "</c:strCache></c:strRef></c:cat><c:val><c:numRef><c:f>Data!$B$2:$B$" +
-      last + "</c:f><c:numCache>" + values + "</c:numCache></c:numRef></c:val></c:ser>"
-      "<c:dLbls><c:dLblPos val=\"outEnd\"/><c:showLegendKey val=\"0\"/><c:showVal val=\"1\"/>"
-      "<c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/><c:showBubbleSize val=\"0\"/>"
-      "</c:dLbls><c:gapWidth val=\"140\"/><c:axId val=\"10\"/><c:axId val=\"20\"/></c:barChart>"
-      "<c:catAx><c:axId val=\"10\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/>"
-      "<c:axPos val=\"b\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"low\"/>" +
-      axis_style + "<c:crossAx val=\"20\"/><c:crosses val=\"autoZero\"/></c:catAx>"
-      "<c:valAx><c:axId val=\"20\"/>" + value_axis + "<c:axPos val=\"l\"/><c:majorGridlines>" + axis_style +
-      "</c:majorGridlines><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>" +
-      axis_style + "<c:crossAx val=\"10\"/><c:crosses val=\"autoZero\"/><c:crossBetween val=\"between\"/>"
-      "<c:majorUnit val=\"" + Number(step) + "\"/>"
-      "</c:valAx></c:plotArea><c:plotVisOnly val=\"1\"/></c:chart><c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr>"
+      "<c:w val=\"0.879\"/><c:h val=\"0.849\"/></c:manualLayout></c:layout>" + plot +
+      "</c:plotArea>" + legend + "<c:plotVisOnly val=\"1\"/></c:chart><c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr>"
       "<c:externalData r:id=\"rId1\"><c:autoUpdate val=\"0\"/></c:externalData></c:chartSpace>");
 }
 
@@ -460,9 +591,10 @@ void AddPresentation(archive& writer, const PresentationOutline& outline,
   if (!illustrations.empty()) types += "<Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>";
   if (std::ranges::any_of(outline.slides, [](const auto& slide) { return slide.layout == SlideLayout::Chart; }))
     types += "<Default Extension=\"xlsx\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet\"/>";
-  const auto visual = std::ranges::any_of(outline.slides, [](const auto& slide) {
-    return slide.layout && UsesSlideScene(*slide.layout, slide);
-  });
+  const auto visual = outline.custom_palette.has_value() || outline.theme.has_value() ||
+      std::ranges::any_of(outline.slides, [](const auto& slide) {
+        return slide.layout && UsesSlideScene(*slide.layout, slide);
+      });
   if (visual) {
     auto packed = outline;
     for (std::size_t i = 0; i < packed.slides.size(); ++i) {
@@ -499,7 +631,8 @@ void AddPresentation(archive& writer, const PresentationOutline& outline,
   AddPart(writer, "ppt/slideLayouts/slideLayout1.xml", "<p:sldLayout" + PresentationNamespaces() +
       " type=\"blank\" preserve=\"1\"><p:cSld name=\"Blank\">" + SpTreePrefix() +
       "</p:spTree></p:cSld><p:clrMapOvr><a:masterClrMapping/></p:clrMapOvr></p:sldLayout>");
-  AddPart(writer, "ppt/theme/theme1.xml", Theme());
+  const auto deck_palette = ResolveDeckPalette(outline, true);
+  AddPart(writer, "ppt/theme/theme1.xml", Theme(deck_palette));
 
   auto links = Relationships({{"rId1", "slideMaster", "slideMasters/slideMaster1.xml"},
                               {"rId2", "presProps", "presProps.xml"}});
@@ -525,16 +658,16 @@ void AddPresentation(archive& writer, const PresentationOutline& outline,
     }
     if (layout == SlideLayout::Chart) {
       const auto& chart = *ChartFor(outline, slide);
-      AddChart(writer, destination, number, chart);
+      AddChart(writer, destination, number, chart, ResolveDeckPalette(outline, false));
       const auto part = "charts/chart" + number + ".xml";
       slide_links.push_back({"rIdChart", "chart", "../" + part});
-      slide_links.push_back({"rIdSource", "hyperlink", chart.url, true});
+      if (!chart.url.empty()) slide_links.push_back({"rIdSource", "hyperlink", chart.url, true});
       types += Override("ppt/" + part, "application/vnd.openxmlformats-officedocument.drawingml.chart+xml");
     }
     if (image) slide_links.push_back({"rId2", "image", "../media/implementation.png"});
     const auto* visual_image = illustration == illustrations.end() ? nullptr : &illustration->second;
-    AddPart(writer, "ppt/slides/" + stem, UsesSlideScene(layout, slide)
-        ? SceneSlide(outline, i, visual_image) : Slide(outline, i, image));
+    AddPart(writer, "ppt/slides/" + stem, UsesDeckScene(outline, layout, slide)
+        ? SceneSlide(outline, i, visual_image, image) : Slide(outline, i, image));
     AddPart(writer, "ppt/slides/_rels/" + stem + ".rels", Relationships(slide_links));
   }
   AddPart(writer, "ppt/_rels/presentation.xml.rels", std::move(links) + "</Relationships>");
@@ -562,19 +695,76 @@ kit::JsonSchema PresentationOutlineSchema(SlideLayoutField layout, bool include_
     for (const auto& [_, name] : layout_names) names.push_back(JsonValue{std::string(name)});
     fields.emplace("layout", JsonValue{JsonValue::Object{{"type", JsonValue{std::string("string")}}, {"enum", JsonValue{std::move(names)}}}});
     fields.emplace("media", StringSchema());
+    fields.emplace("table", array(array(StringSchema())));
+    JsonValue::Array chart_kinds;
+    for (const auto k : {"none", "bar", "horizontal_bar", "line", "pie"}) chart_kinds.push_back(JsonValue{std::string(k)});
+    auto chart_point = object(
+        {{"label", StringSchema()}, {"value", JsonValue{JsonValue::Object{{"type", JsonValue{std::string("number")}}}}}},
+        {JsonValue{std::string("label")}, JsonValue{std::string("value")}});
+    auto chart_obj = object(
+        {{"kind", JsonValue{JsonValue::Object{{"type", JsonValue{std::string("string")}}, {"enum", JsonValue{std::move(chart_kinds)}}}}},
+         {"unit", StringSchema()}, {"source", StringSchema()}, {"points", array(std::move(chart_point))}},
+        {JsonValue{std::string("kind")}, JsonValue{std::string("unit")}, JsonValue{std::string("source")}, JsonValue{std::string("points")}});
+    fields.emplace("chart", std::move(chart_obj));
     if (layout == SlideLayoutField::Visual) {
       required.push_back(JsonValue{std::string("layout")});
       required.push_back(JsonValue{std::string("media")});
+      required.push_back(JsonValue{std::string("table")});
+      required.push_back(JsonValue{std::string("chart")});
     }
   }
   auto slide = object(std::move(fields), std::move(required));
   JsonValue::Object deck{{"title", StringSchema()}, {"slides", array(std::move(slide))}};
+  JsonValue::Array deck_required{JsonValue{std::string("title")}, JsonValue{std::string("slides")}};
+  if (layout != SlideLayoutField::Omit) {
+    JsonValue::Array cover_styles;
+    for (const auto name : {"bold", "split", "editorial", "band", "frame", "minimal"}) {
+      cover_styles.push_back(JsonValue{std::string(name)});
+    }
+    JsonValue::Array font_styles;
+    for (const auto name : {"sans", "serif", "mono"}) {
+      font_styles.push_back(JsonValue{std::string(name)});
+    }
+    JsonValue::Object palette_fields{
+        {"name", StringSchema()},
+        {"background", StringSchema()},
+        {"surface", StringSchema()},
+        {"ink", StringSchema()},
+        {"accent", StringSchema()},
+        {"accent_alt", StringSchema()},
+        {"cover_bg", StringSchema()},
+        {"cover_style", JsonValue{JsonValue::Object{
+            {"type", JsonValue{std::string("string")}}, {"enum", JsonValue{std::move(cover_styles)}}}}},
+        {"font_style", JsonValue{JsonValue::Object{
+            {"type", JsonValue{std::string("string")}}, {"enum", JsonValue{std::move(font_styles)}}}}},
+    };
+    JsonValue::Array palette_required{
+        JsonValue{std::string("name")}, JsonValue{std::string("background")}, JsonValue{std::string("surface")},
+        JsonValue{std::string("ink")}, JsonValue{std::string("accent")}, JsonValue{std::string("accent_alt")},
+        JsonValue{std::string("cover_bg")}, JsonValue{std::string("cover_style")},
+    };
+    if (layout == SlideLayoutField::Visual) palette_required.push_back(JsonValue{std::string("font_style")});
+    deck.emplace("palette", object(std::move(palette_fields), std::move(palette_required)));
+    if (layout == SlideLayoutField::Visual) {
+      deck_required.push_back(JsonValue{std::string("palette")});
+    } else {
+      JsonValue::Array themes;
+      for (const auto& [_, name] : theme_names) themes.push_back(JsonValue{std::string(name)});
+      deck.emplace("theme", JsonValue{JsonValue::Object{
+          {"type", JsonValue{std::string("string")}}, {"enum", JsonValue{std::move(themes)}}}});
+    }
+  }
   if (include_evidence) deck.emplace("evidence", StringSchema());
-  return {object(std::move(deck), {JsonValue{std::string("title")}, JsonValue{std::string("slides")}})};
+  return {object(std::move(deck), std::move(deck_required))};
 }
 
 kit::AgentResult<PresentationOutline> ReadPresentationOutline(const JsonValue& value) {
   try {
+    const auto as_number = [](const JsonValue& v) -> double {
+      if (const auto* d = std::get_if<double>(&v.value)) return *d;
+      if (const auto* i = std::get_if<std::int64_t>(&v.value)) return static_cast<double>(*i);
+      throw InvalidOutline("Expected chart number");
+    };
     PresentationOutline outline{.title = AsString(Field(value, "title"))};
     for (const auto& page : AsArray(Field(value, "slides"))) {
       SlideOutline slide{.title = AsString(Field(page, "title"))};
@@ -587,9 +777,64 @@ kit::AgentResult<PresentationOutline> ReadPresentationOutline(const JsonValue& v
         slide.layout = kind->first;
       }
       if (const auto media = fields.find("media"); media != fields.end()) slide.media = AsString(media->second);
+      if (const auto tbl = fields.find("table"); tbl != fields.end()) {
+        const auto& grid = AsArray(tbl->second);
+        if (grid.size() >= 2) {
+          SlideTable parsed;
+          for (const auto& h : AsArray(grid.front())) parsed.headers.push_back(AsString(h));
+          for (std::size_t r = 1; r < grid.size(); ++r) {
+            std::vector<std::string> row;
+            for (const auto& c : AsArray(grid[r])) row.push_back(AsString(c));
+            parsed.rows.push_back(std::move(row));
+          }
+          slide.table = std::move(parsed);
+        }
+      }
+      if (const auto ch = fields.find("chart"); ch != fields.end()) {
+        const auto& kind_str = AsString(Field(ch->second, "kind"));
+        const auto& pts = AsArray(Field(ch->second, "points"));
+        if (kind_str != "none" && !pts.empty()) {
+          const auto kind = ParseSlideChartKind(kind_str);
+          if (!kind) throw InvalidOutline("Unknown chart kind");
+          PresentationChart parsed;
+          parsed.kind = *kind;
+          parsed.unit = AsString(Field(ch->second, "unit"));
+          parsed.source = AsString(Field(ch->second, "source"));
+          for (const auto& pt : pts) {
+            parsed.points.emplace_back(AsString(Field(pt, "label")), as_number(Field(pt, "value")));
+          }
+          slide.chart = std::move(parsed);
+        }
+      }
       outline.slides.push_back(std::move(slide));
     }
     const auto& fields = std::get<JsonValue::Object>(value.value);
+    if (const auto theme = fields.find("theme"); theme != fields.end()) {
+      const auto parsed = ParsePresentationTheme(AsString(theme->second));
+      if (!parsed) throw InvalidOutline("Unknown presentation theme");
+      outline.theme = *parsed;
+    }
+    if (const auto pal = fields.find("palette"); pal != fields.end()) {
+      const auto hex = [&](const char* key) {
+        const auto parsed = ParseHexColor(AsString(Field(pal->second, key)));
+        if (!parsed) throw InvalidOutline(std::string("Invalid hex color in palette.") + key);
+        return *parsed;
+      };
+      auto pal_name = AsString(Field(pal->second, "name"));
+      if (pal_name.size() > 60) pal_name.resize(60);
+      const auto style = ParseCoverStyle(AsString(Field(pal->second, "cover_style")));
+      if (!style) throw InvalidOutline("Unknown cover_style in palette");
+      DeckFontStyle font_style = DeckFontStyle::Sans;
+      const auto& pal_obj = std::get<JsonValue::Object>(pal->second.value);
+      if (const auto fs = pal_obj.find("font_style"); fs != pal_obj.end()) {
+        const auto parsed_fs = ParseDeckFontStyle(AsString(fs->second));
+        if (!parsed_fs) throw InvalidOutline("Unknown font_style in palette");
+        font_style = *parsed_fs;
+      }
+      outline.custom_palette = BuildCustomPalette(
+          std::move(pal_name), hex("background"), hex("surface"), hex("ink"),
+          hex("accent"), hex("accent_alt"), hex("cover_bg"), *style, font_style);
+    }
     if (const auto evidence = fields.find("evidence"); evidence != fields.end()) {
       outline.supplied_data = ReadSuppliedChart(AsString(evidence->second));
       if (!outline.supplied_data) throw InvalidOutline("Invalid presentation evidence");
@@ -611,9 +856,48 @@ JsonValue WritePresentationOutline(const PresentationOutline& outline) {
         &decltype(layout_names)::value_type::first); slide.layout && layout != layout_names.end())
       fields.emplace("layout", JsonValue{std::string(layout->second)});
     if (slide.media) fields.emplace("media", JsonValue{*slide.media});
+    if (slide.table && !slide.table->headers.empty()) {
+      JsonValue::Array grid;
+      JsonValue::Array hrow;
+      for (const auto& h : slide.table->headers) hrow.push_back(JsonValue{h});
+      grid.push_back(JsonValue{std::move(hrow)});
+      for (const auto& r : slide.table->rows) {
+        JsonValue::Array row;
+        for (const auto& c : r) row.push_back(JsonValue{c});
+        grid.push_back(JsonValue{std::move(row)});
+      }
+      fields.emplace("table", JsonValue{std::move(grid)});
+    }
+    if (slide.chart && !slide.chart->points.empty()) {
+      JsonValue::Array pts;
+      for (const auto& [label, val] : slide.chart->points) {
+        pts.push_back(JsonValue{JsonValue::Object{{"label", JsonValue{label}}, {"value", JsonValue{val}}}});
+      }
+      fields.emplace("chart", JsonValue{JsonValue::Object{
+          {"kind", JsonValue{std::string(SlideChartKindName(slide.chart->kind))}},
+          {"unit", JsonValue{slide.chart->unit}},
+          {"source", JsonValue{slide.chart->source}},
+          {"points", JsonValue{std::move(pts)}},
+      }});
+    }
     slides.push_back(JsonValue{std::move(fields)});
   }
   JsonValue::Object deck{{"title", JsonValue{outline.title}}, {"slides", JsonValue{std::move(slides)}}};
+  if (outline.theme) deck.emplace("theme", JsonValue{std::string(PresentationThemeName(*outline.theme))});
+  if (outline.custom_palette) {
+    const auto& p = *outline.custom_palette;
+    deck.emplace("palette", JsonValue{JsonValue::Object{
+        {"name", JsonValue{p.name.empty() ? std::string("Custom") : p.name}},
+        {"background", JsonValue{FormatHexColor(p.background)}},
+        {"surface", JsonValue{FormatHexColor(p.surface)}},
+        {"ink", JsonValue{FormatHexColor(p.ink)}},
+        {"accent", JsonValue{FormatHexColor(p.accent)}},
+        {"accent_alt", JsonValue{FormatHexColor(p.accent_alt)}},
+        {"cover_bg", JsonValue{FormatHexColor(p.dark_bg)}},
+        {"cover_style", JsonValue{std::string(CoverStyleName(p.cover_style))}},
+        {"font_style", JsonValue{std::string(DeckFontStyleName(p.font_style))}},
+    }});
+  }
   if (outline.supplied_data) {
     const auto& chart = *outline.supplied_data;
     std::string evidence = "Source: " + chart.url + "\n| Category | " + chart.unit + " |\n| --- | --- |\n";
@@ -637,12 +921,26 @@ SlideLayout ResolveSlideLayout(const PresentationOutline& outline, std::size_t p
     return count <= 2 && short_labels ? SlideLayout::Cover : SlideLayout::List;
   case SlideLayout::Cards:
   case SlideLayout::Flow:
+  case SlideLayout::Metrics:
     return count >= 2 && count <= 4 && short_labels ? *slide.layout : SlideLayout::List;
+  case SlideLayout::Timeline:
+    return count >= 2 && count <= 5 && short_labels ? SlideLayout::Timeline : SlideLayout::List;
+  case SlideLayout::Section:
+    return count <= 2 && short_labels ? SlideLayout::Section : SlideLayout::List;
   case SlideLayout::Comparison:
     return count == 2 && short_labels ? SlideLayout::Comparison : SlideLayout::List;
+  case SlideLayout::Table:
+    return slide.table && !slide.table->headers.empty() && !slide.table->rows.empty()
+        ? SlideLayout::Table : SlideLayout::List;
+  case SlideLayout::Quote:
+    return count >= 1 && count <= 3 ? SlideLayout::Quote : SlideLayout::Editorial;
+  case SlideLayout::Code:
+    return count >= 1 && count <= 4 ? SlideLayout::Code : SlideLayout::List;
+  case SlideLayout::Relationship:
+    return count == 4 ? SlideLayout::Relationship
+        : (count >= 2 && count <= 4 && short_labels ? SlideLayout::Cards : SlideLayout::List);
   case SlideLayout::Image:
   case SlideLayout::Chart:
-  case SlideLayout::Relationship:
   case SlideLayout::Editorial:
     return *slide.layout;
   case SlideLayout::List:
@@ -733,6 +1031,14 @@ kit::AgentResult<void> ReworkPptxText(const huxerui::File& source, const std::op
     auto& output = edited[path];
     std::set<std::string_view> applied;
     const bool named = xml.find("name=\"GanWork text 0\"") != xml.npos;
+    std::map<std::string, std::pair<std::string, std::string>> split_replacements;
+    for (const auto& [prev, next] : replacements) {
+      const auto psep = prev.find(" | ");
+      const auto nsep = next.find(" | ");
+      if (psep != std::string::npos && nsep != std::string::npos) {
+        split_replacements.emplace(prev, std::pair{next.substr(0, nsep), next.substr(nsep + 3)});
+      }
+    }
     std::size_t copied = 0, paragraphs = 0;
     for (auto open = xml.find("<a:t>"); open != xml.npos; open = xml.find("<a:t>", copied)) {
       const auto content = open + 5;
@@ -742,15 +1048,36 @@ kit::AgentResult<void> ReworkPptxText(const huxerui::File& source, const std::op
       const auto text = xml.substr(content, end - content);
       const auto found = replacements.find(std::string(text));
       const auto shape = xml.rfind("<p:sp>", open);
+      const auto shape_end = shape == xml.npos ? xml.npos : xml.find("</p:sp>", open);
       const auto name = shape == xml.npos ? xml.npos : xml.find("name=\"GanWork text ", shape);
       const auto point = named ? name != xml.npos && name < open && xml[name + std::string_view("name=\"GanWork text ").size()] != '0' : ++paragraphs > 2;
       if (point && found != replacements.end()) {
         output += found->second;
         applied.insert(found->first);
+        copied = end;
+      } else if (point && !split_replacements.empty() && shape_end != xml.npos) {
+        const auto second_open = xml.find("<a:t>", end + 6);
+        if (second_open != xml.npos && second_open < shape_end) {
+          const auto second_content = second_open + 5;
+          const auto second_end = xml.find("</a:t>", second_content);
+          if (second_end != xml.npos && second_end < shape_end) {
+            const auto joined = std::string(text) + " | " + std::string(xml.substr(second_content, second_end - second_content));
+            if (const auto sp = split_replacements.find(joined); sp != split_replacements.end()) {
+              output += sp->second.first;
+              output += xml.substr(end, second_content - end);
+              output += sp->second.second;
+              applied.insert(replacements.find(joined)->first);
+              copied = second_end;
+              continue;
+            }
+          }
+        }
+        output += text;
+        copied = end;
       } else {
         output += text;
+        copied = end;
       }
-      copied = end;
     }
     output += xml.substr(copied);
     if (applied.size() != replacements.size())

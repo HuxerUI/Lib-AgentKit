@@ -377,7 +377,10 @@ kit::Async<kit::RunCompletion> RunGeneral(kit::RunContext run, kit::RunInput inp
     std::optional<kit::RunCheckpoint> checkpoint, bool release_available, std::string export_directory,
     std::shared_ptr<CodeWorkspaces> workspaces, std::shared_ptr<RunSettings> settings, bool tests_configured,
     std::weak_ptr<kit::AgentRuntime> runtime, std::span<const ExpertProfile> experts) {
-  if (input.artifact_action && input.artifact_action->action == ExportStagedPresentation)
+  if (input.artifact_action &&
+      (input.artifact_action->action == ExportStagedPresentation ||
+       input.artifact_action->action == RestylePresentation ||
+       input.artifact_action->action == RevisePresentationSlide))
     co_return co_await RunPresentation(std::move(run), std::move(input), std::move(checkpoint), std::move(export_directory));
   if (input.goal) {
     auto definition = co_await run.Goals().ReadDefinitionAsync(*input.goal);

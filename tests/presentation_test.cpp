@@ -172,6 +172,168 @@ void VerifyEditableVisuals(const huxerui::File& folder) {
       "the reworked presentation kept obsolete text in the slide or packaged plan");
 }
 
+void VerifyThemesAndNewLayouts(const huxerui::File& folder) {
+  using namespace agentkit_preview;
+  // Verify open-source dataset is NOT injected for unrelated topics
+  const auto generic_data = DescribePresentationData(std::nullopt, "Q3 product launch roadmap");
+  Check(generic_data.find("github-octoverse-2025") == std::string::npos,
+      "open-source dataset was injected for an unrelated topic");
+  const auto oss_data = DescribePresentationData(std::nullopt, "GitHub open-source ecosystem trends");
+  Check(oss_data.find("github-octoverse-2025") != std::string::npos,
+      "open-source dataset was not offered when explicitly requested");
+
+  // Verify all 6 themes and all 12 layouts stay within canvas bounds
+  const PresentationTheme themes[] = {
+      PresentationTheme::Midnight, PresentationTheme::Cobalt, PresentationTheme::Editorial,
+      PresentationTheme::Emerald, PresentationTheme::Sunset, PresentationTheme::Slate,
+  };
+  for (const auto theme : themes) {
+    PresentationOutline deck{
+        "Quarterly strategy",
+        {{"Opening headline", {"Focus on execution", "Clear ownership"}, SlideLayout::Cover},
+         {"Part 1: Growth", {"Expanding enterprise adoption"}, SlideLayout::Section},
+         {"Key quarterly results", {"98% | Uptime", "3.2x | Faster release", "$4.8M | Net ARR"}, SlideLayout::Metrics},
+         {"2026 delivery roadmap", {"Q1 | Architecture", "Q2 | Beta launch", "Q3 | Enterprise GA", "Q4 | Global scale"}, SlideLayout::Timeline},
+         {"Strategic pillars", {"Reliability", "Velocity", "Security", "Ecosystem"}, SlideLayout::Cards},
+         {"Before vs after", {"Manual QA", "Automated gates"}, SlideLayout::Comparison},
+         {"Delivery flow", {"Design", "Build", "Verify", "Ship"}, SlideLayout::Flow},
+         {"Feedback loop", {"Measure", "Analyze", "Improve", "Repeat"}, SlideLayout::Relationship},
+         {"Executive takeaway", {"Commit to quality gates", "Review weekly metrics"}, SlideLayout::Editorial},
+         {"Action items", {"Finalize owners", "Lock milestones", "Share report"}, SlideLayout::List}},
+        std::nullopt,
+        theme,
+    };
+    const auto round_trip = ReadPresentationOutline(WritePresentationOutline(deck));
+    Check(round_trip.Succeeded() && round_trip.Value().theme == theme && round_trip.Value().slides == deck.slides,
+        "themed outline did not round-trip cleanly");
+    for (std::size_t page = 0; page < deck.slides.size(); ++page) {
+      const auto scene = ComposeSlide(deck, page);
+      std::size_t bullet_count = 0;
+      for (const auto& element : scene.elements) {
+        const auto& box = element.bounds;
+        Check(box.x >= 0 && box.y >= 0 && box.x + box.width <= 1280 && box.y + box.height <= 720,
+            "a themed slide element extended past the canvas bounds");
+        if (element.excerpt && *element.excerpt > 0) ++bullet_count;
+      }
+      Check(bullet_count == deck.slides[page].bullets.size(),
+          "themed slide preview dropped or duplicated a bullet excerpt");
+    }
+  }
+
+  // Verify PPTX packaging of theme palette, new layouts, plan.json round-trip, and rework
+  PresentationOutline midnight_deck{
+      "Launch keynote",
+      {{"Launch keynote", {"Built for teams"}, SlideLayout::Cover},
+       {"Chapter 1", {"Core performance"}, SlideLayout::Section},
+       {"Performance gains", {"99.9% | Reliability", "2.4x | Throughput", "-40% | Latency"}, SlideLayout::Metrics},
+       {"Rollout timeline", {"Q1 | Pilot", "Q2 | Beta", "Q3 | GA"}, SlideLayout::Timeline}},
+      std::nullopt,
+      PresentationTheme::Midnight,
+  };
+  const auto target = folder.Child("agentkit-themed-" + kit::NewCommandId().value + ".pptx");
+  struct DeleteFile {
+    const huxerui::File& file;
+    ~DeleteFile() { static_cast<void>(file.Delete()); }
+  } cleanup{target};
+  auto created = CreatePptx(midnight_deck, target);
+  if (!created.Succeeded()) throw std::runtime_error(created.Error().message);
+  auto opened = huxerui::archive::ArchiveReader::Open(target);
+  Check(opened.Succeeded(), "themed PPTX could not be opened");
+  auto& zip = opened.Value();
+  const auto theme_xml = Part(zip, "ppt/theme/theme1.xml");
+  Check(theme_xml.find("38BDF8") != std::string::npos, "Midnight theme accent was not written into theme1.xml");
+  const auto timeline_xml = Part(zip, "ppt/slides/slide4.xml");
+  Check(timeline_xml.find("<p:timing>") != std::string::npos, "Timeline slide did not include step animation");
+  auto plan = zip.ReadEntry("ppt/ganwork/plan.json");
+  Check(plan.Succeeded(), "themed deck plan.json was not packaged");
+  auto restored = ReadPackedPresentationPlan(plan.Value());
+  Check(restored.Succeeded() && restored.Value().theme == PresentationTheme::Midnight &&
+      restored.Value().slides == midnight_deck.slides,
+      "packaged plan.json lost theme or new layouts");
+  const auto reworked = folder.Child("agentkit-themed-reworked-" + kit::NewCommandId().value + ".pptx");
+  DeleteFile reworked_cleanup{reworked};
+  Check(ReworkPptxText(target, reworked, {{3, "99.9% | Reliability", "99.99% | Reliability"}}, {}).Succeeded(),
+      "rework failed on a themed Metrics slide");
+
+  // Verify freeform Agent-authored custom palette + WCAG contrast guardrail + PPTX round-trip
+  PresentationOutline bespoke{
+      "Cyber launch",
+      {{"Cyber launch", {"Custom Agent palette"}, SlideLayout::Cover},
+       {"Chapter 1", {"Bespoke identity"}, SlideLayout::Section},
+       {"Adoption", {"4.5x | Growth", "99.4% | Retention"}, SlideLayout::Metrics}},
+      std::nullopt,
+      std::nullopt,
+      BuildCustomPalette("Neon Ink", 0x120D26, 0x1D163B, 0x1A1330 /* low-contrast on purpose */,
+          0xEC4899, 0x22D3EE, 0x090617, CoverStyle::Split),
+  };
+  Check(bespoke.custom_palette->ink == 0xF8FAFC, "low-contrast custom ink was not auto-corrected for readability");
+  const auto bespoke_rt = ReadPresentationOutline(WritePresentationOutline(bespoke));
+  Check(bespoke_rt.Succeeded() && bespoke_rt.Value().custom_palette == bespoke.custom_palette,
+      "custom Agent palette did not round-trip cleanly");
+  const auto bespoke_file = folder.Child("agentkit-bespoke-" + kit::NewCommandId().value + ".pptx");
+  DeleteFile bespoke_cleanup{bespoke_file};
+  Check(CreatePptx(bespoke, bespoke_file).Succeeded(), "bespoke palette PPTX creation failed");
+  auto bespoke_zip = huxerui::archive::ArchiveReader::Open(bespoke_file);
+  Check(bespoke_zip.Succeeded(), "bespoke PPTX could not be opened");
+  Check(Part(bespoke_zip.Value(), "ppt/theme/theme1.xml").find("EC4899") != std::string::npos,
+      "custom Agent accent color was not written to theme1.xml");
+  auto bespoke_plan = bespoke_zip.Value().ReadEntry("ppt/ganwork/plan.json");
+  Check(bespoke_plan.Succeeded(), "bespoke plan.json was not packaged");
+  auto bespoke_restored = ReadPackedPresentationPlan(bespoke_plan.Value());
+  Check(bespoke_restored.Succeeded() && bespoke_restored.Value().custom_palette == bespoke.custom_palette,
+      "bespoke custom palette was lost in plan.json");
+
+  // Verify full-scenario deck: native table, 4 chart types (line/pie/horizontal_bar), quote, code, serif/mono fonts
+  PresentationOutline full_deck{
+      "Full-scenario showcase",
+      {{"Executive opening", {"Unified strategy across product and tech"}, SlideLayout::Cover},
+       {"Plan comparison", {"Pro unlocks SSO and dedicated SLA"}, SlideLayout::Table, "",
+           SlideTable{{"Tier", "Price", "Support"}, {{"Starter", "$29", "Email"}, {"Pro", "$99", "24/7 SLA"}}}},
+       {"Quarterly revenue trend", {"Steady quarter-over-quarter acceleration"}, SlideLayout::Chart, "",
+           std::nullopt, PresentationChart{"USD M", "Internal FY26", "", {{"Q1", 1.4}, {"Q2", 2.1}, {"Q3", 3.2}, {"Q4", 4.6}}, SlideChartKind::Line}},
+       {"Market segment share", {"Enterprise leads revenue mix"}, SlideLayout::Chart, "",
+           std::nullopt, PresentationChart{"Share %", "FY26 Mix", "", {{"Enterprise", 52}, {"Mid-market", 31}, {"SMB", 17}}, SlideChartKind::Pie}},
+       {"Regional benchmark", {"APAC shows fastest growth"}, SlideLayout::Chart, "",
+           std::nullopt, PresentationChart{"Growth %", "FY26 YoY", "", {{"APAC", 64}, {"EMEA", 41}, {"NA", 35}}, SlideChartKind::HorizontalBar}},
+       {"Leadership perspective", {"Design is not just what it looks like -- it is how it works.", "-- Product Team"}, SlideLayout::Quote},
+       {"Core pipeline architecture", {"Ingestion | Zero-copy stream parser", "Storage | Transactional WAL"}, SlideLayout::Code,
+           "Client -> Gateway -> Queue\n  |-> Worker Pool\n  |-> SQLite WAL"}},
+      std::nullopt,
+      std::nullopt,
+      BuildCustomPalette("Executive Serif", 0xFAF8F5, 0xF0ECE4, 0x1C1917, 0xB45309, 0x0F766E, 0x1C1917,
+          CoverStyle::Editorial, DeckFontStyle::Serif),
+  };
+  const auto full_rt = ReadPresentationOutline(WritePresentationOutline(full_deck));
+  Check(full_rt.Succeeded() && full_rt.Value().custom_palette == full_deck.custom_palette &&
+      full_rt.Value().slides == full_deck.slides, "full-scenario outline did not round-trip cleanly");
+  for (std::size_t page = 0; page < full_deck.slides.size(); ++page) {
+    const auto scene = ComposeSlide(full_deck, page);
+    for (const auto& element : scene.elements) {
+      const auto& box = element.bounds;
+      Check(box.x >= 0 && box.y >= 0 && box.x + box.width <= 1280 && box.y + box.height <= 720,
+          "full-scenario slide element exceeded canvas bounds");
+    }
+  }
+  const auto full_file = folder.Child("agentkit-fullscenario-" + kit::NewCommandId().value + ".pptx");
+  DeleteFile full_cleanup{full_file};
+  auto full_created = CreatePptx(full_deck, full_file);
+  if (!full_created.Succeeded()) throw std::runtime_error(full_created.Error().message);
+  auto full_zip = huxerui::archive::ArchiveReader::Open(full_file);
+  Check(full_zip.Succeeded(), "full-scenario PPTX could not be opened");
+  Check(Part(full_zip.Value(), "ppt/theme/theme1.xml").find("Georgia") != std::string::npos,
+      "Serif font Georgia was not written to theme1.xml");
+  Check(Part(full_zip.Value(), "ppt/slides/slide2.xml").find("<a:tbl>") != std::string::npos,
+      "Native PowerPoint table <a:tbl> was not written");
+  Check(Part(full_zip.Value(), "ppt/charts/chart3.xml").find("<c:lineChart>") != std::string::npos,
+      "Line chart XML was not written");
+  Check(Part(full_zip.Value(), "ppt/charts/chart4.xml").find("<c:doughnutChart>") != std::string::npos,
+      "Pie/doughnut chart XML was not written");
+  Check(Part(full_zip.Value(), "ppt/charts/chart5.xml").find("<c:barDir val=\"bar\"/>") != std::string::npos,
+      "Horizontal bar chart XML was not written");
+  Check(Part(full_zip.Value(), "ppt/slides/slide7.xml").find("Consolas") != std::string::npos,
+      "Code slide monospace font was not written");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -183,8 +345,9 @@ int main(int argc, char** argv) {
     Verify(file);
     VerifyEditableVisuals(*file.Parent());
     VerifyPreviewLayout();
+    VerifyThemesAndNewLayouts(*file.Parent());
     if (!keep) static_cast<void>(file.Delete());
-    std::cout << "PPTX outline, parts, and no-overwrite behavior passed\n";
+    std::cout << "PPTX outline, parts, themes, and no-overwrite behavior passed\n";
     return 0;
   } catch (const std::exception& error) {
     std::cerr << error.what() << '\n';

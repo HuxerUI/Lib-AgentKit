@@ -183,6 +183,8 @@ kit::AgentResult<StagedSlides> ReadStagedSlides(File file, const std::vector<kit
   if (plan) {
     result.outline.title = plan->title;
     result.outline.supplied_data = plan->supplied_data;
+    result.outline.theme = plan->theme;
+    result.outline.custom_palette = plan->custom_palette;
   }
   for (const auto page : pages) {
     const auto stem = "slide" + std::to_string(page) + ".xml";
@@ -193,22 +195,42 @@ kit::AgentResult<StagedSlides> ReadStagedSlides(File file, const std::vector<kit
     result.screenshots.push_back(HasSlideScreenshot(archive.Value(), stem, xml));
     const auto named = xml.find("name=\"GanWork text 0\"") != xml.npos;
     std::vector<std::string> paragraphs;
+    std::map<std::size_t, std::string> indexed_paragraphs;
     std::size_t offset = 0;
     for (auto begin = xml.find("<a:t>"); begin != xml.npos; begin = xml.find("<a:t>", offset)) {
       const auto end = xml.find("</a:t>", begin + 5);
       if (end == xml.npos)
         return Fail<StagedSlides>(kit::ErrorCode::Unsupported, "This slide has malformed text");
       offset = end + 6;
+      std::optional<std::size_t> slot;
       if (named) {
         const auto shape = xml.rfind("<p:sp>", begin);
-        if (shape == xml.npos) continue;
-        const auto name = xml.find("name=\"GanWork text ", shape);
+        const auto shape_close = xml.rfind("</p:sp>", begin);
+        if (shape == xml.npos || (shape_close != xml.npos && shape_close > shape)) continue;
+        constexpr std::string_view tag = "name=\"GanWork text ";
+        const auto name = xml.find(tag, shape);
         if (name == xml.npos || name > begin) continue;
+        std::size_t parsed_slot = 0;
+        const auto num_start = name + tag.size();
+        const auto res = std::from_chars(xml.data() + num_start, xml.data() + begin, parsed_slot);
+        if (res.ec != std::errc{} || parsed_slot > 7) continue;
+        slot = parsed_slot;
       }
       auto decoded = DecodeSlideText(xml.substr(begin + 5, end - begin - 5));
-      if (!decoded || paragraphs.size() >= 8)
+      if (!decoded)
         return Fail<StagedSlides>(kit::ErrorCode::Unsupported, "This slide does not use the Preview text layout");
-      paragraphs.push_back(std::move(*decoded));
+      if (slot) {
+        auto& bucket = indexed_paragraphs[*slot];
+        if (!bucket.empty()) bucket += " | ";
+        bucket += std::move(*decoded);
+      } else {
+        if (paragraphs.size() >= 8)
+          return Fail<StagedSlides>(kit::ErrorCode::Unsupported, "This slide does not use the Preview text layout");
+        paragraphs.push_back(std::move(*decoded));
+      }
+    }
+    if (named) {
+      for (auto& [_, text] : indexed_paragraphs) paragraphs.push_back(std::move(text));
     }
     const std::size_t title_index = named ? 0 : 1;
     if (paragraphs.size() <= title_index || (named && !plan))
@@ -913,11 +935,45 @@ kit::ToolResourceResolver PresentationResources(PresentationFiles files,
   };
 }
 
+kit::JsonSchema GenerateSchema() {
+  auto schema = PresentationOutlineSchema(SlideLayoutField::Optional, true);
+  auto& props = std::get<JsonValue::Object>(std::get<JsonValue::Object>(schema.document.value).at("properties").value);
+  props.emplace("base_id", JsonValue{JsonValue::Object{{"type", JsonValue{std::string("string")}}}});
+  props.emplace("base_version", JsonValue{JsonValue::Object{{"type", JsonValue{std::string("integer")}}}});
+  return schema;
+}
+
+struct BasePackageMedia {
+  std::optional<ImageAsset> screenshot;
+  std::map<std::size_t, ImageAsset> illustrations;
+};
+
+kit::AgentResult<BasePackageMedia> ReadBasePackageMedia(File file, std::size_t slide_count) {
+  auto package = archive::ArchiveReader::Open(file, {.max_entries = 256, .max_output_bytes = 12 * 1024 * 1024});
+  if (!package.Succeeded()) return Fail<BasePackageMedia>(kit::ErrorCode::InvalidState, "Could not open previous PPTX version");
+  BasePackageMedia media;
+  if (auto shot = package.Value().ReadEntry(screenshot_entry); shot.Succeeded()) {
+    try {
+      media.screenshot = ImageAsset::FromEncoded(std::move(shot).Value());
+    } catch (const std::exception&) {}
+  }
+  for (std::size_t i = 0; i < slide_count; ++i) {
+    const auto base = "ppt/media/slide-" + std::to_string(i + 1);
+    auto pic = package.Value().ReadEntry(base + ".jpg");
+    if (!pic.Succeeded()) pic = package.Value().ReadEntry(base + ".png");
+    if (!pic.Succeeded()) continue;
+    try {
+      media.illustrations.emplace(i, ImageAsset::FromEncoded(std::move(pic).Value()));
+    } catch (const std::exception&) {}
+  }
+  return kit::AgentResult<BasePackageMedia>::Success(std::move(media));
+}
+
 kit::AgentResult<void> RegisterPresentationTools(
     const std::shared_ptr<kit::AgentRuntime>& runtime, PresentationFiles files, PresentationImageProvider image_provider) {
   auto generation = runtime->RegisterTool({
       .id = GeneratePresentation, .version = 1, .description = "Stage a presentation from its generated or reviewed outline",
-      .input_schema = PresentationOutlineSchema(SlideLayoutField::Optional, true), .effect = kit::ToolEffect::StageArtifact,
+      .input_schema = GenerateSchema(), .effect = kit::ToolEffect::StageArtifact,
       .prepare = [](kit::ToolPrepareContext context, kit::ToolRequest request) -> kit::Async<kit::PreparedChange> {
         auto outline = ReadPresentationOutline(request.arguments);
         if (!outline.Succeeded()) co_return kit::AgentResult<kit::PreparedChange>::Failure(outline.Error());
@@ -934,7 +990,31 @@ kit::AgentResult<void> RegisterPresentationTools(
         const auto id = context.CallId().value;
         const auto owner = weak.lock();
         if (!owner) co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::RuntimeClosed, "Agent runtime closed");
+
+        std::optional<kit::ArtifactRef> base_ref;
+        std::map<std::size_t, ImageAsset> reused_illustrations;
         std::optional<ImageAsset> screenshot;
+        const auto& exec_fields = std::get<JsonValue::Object>(call.change.execution_data.value);
+        if (const auto bid = exec_fields.find("base_id"), bver = exec_fields.find("base_version");
+            bid != exec_fields.end() && bver != exec_fields.end()) {
+          const auto* id_str = std::get_if<std::string>(&bid->second.value);
+          const auto* ver_num = std::get_if<std::int64_t>(&bver->second.value);
+          if (!id_str || !ver_num || *ver_num <= 0)
+            co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::InvalidArgument, "Invalid base presentation version");
+          kit::ArtifactRef candidate{{*id_str}, static_cast<kit::Revision>(*ver_num)};
+          auto record = co_await owner->Artifacts().ReadAsync(candidate);
+          if (!record.Succeeded()) co_return Result::Failure(record.Error());
+          if (record.Value().metadata.type != PresentationArtifactType || !Handle(candidate))
+            co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::PermissionDenied, "Base presentation is unavailable");
+          base_ref = candidate;
+          const auto base_file = PptxFile(files, *Handle(candidate));
+          if (auto base_media = co_await ReadPackageAsync(ReadBasePackageMedia, base_file, outline.Value().slides.size());
+              base_media.Succeeded()) {
+            screenshot = std::move(base_media.Value().screenshot);
+            reused_illustrations = std::move(base_media.Value().illustrations);
+          }
+        }
+
         std::vector<std::pair<kit::SourceSlice, std::string>> imported_summaries;
         for (const auto& input : call.change.inputs) {
           if (const auto* ref = std::get_if<kit::SharedContextRef>(&input.source)) {
@@ -953,29 +1033,82 @@ kit::AgentResult<void> RegisterPresentationTools(
         }
         std::optional<PresentationImageModel> model;
         std::map<std::size_t, ImageAsset> illustrations;
+        std::string image_warning;
+        const auto fallback_image_slide = [](SlideOutline& slide, std::size_t page, std::size_t total) {
+          if (page == 0) slide.layout = SlideLayout::Cover;
+          else if (page + 1 == total && slide.bullets.size() <= 3) slide.layout = SlideLayout::Editorial;
+          else if (slide.bullets.size() >= 2 && slide.bullets.size() <= 4) slide.layout = SlideLayout::Cards;
+          else slide.layout = SlideLayout::List;
+          slide.media = "";
+        };
         for (std::size_t page = 0; page < outline.Value().slides.size(); ++page) {
-          const auto& slide = outline.Value().slides[page];
+          auto& slide = outline.Value().slides[page];
           const auto layout = ResolveSlideLayout(outline.Value(), page, screenshot && page + 1 == outline.Value().slides.size());
           if (layout != SlideLayout::Image) continue;
+          if (slide.media && slide.media->starts_with("embedded")) {
+            if (const auto found = reused_illustrations.find(page); found != reused_illustrations.end()) {
+              illustrations.emplace(page, found->second);
+              continue;
+            }
+          }
+          if (!image_warning.empty()) {
+            fallback_image_slide(slide, page, outline.Value().slides.size());
+            continue;
+          }
           if (!slide.media || slide.media->empty())
             co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::InvalidArgument, "An illustrated slide needs an image prompt");
           if (!model) {
-            if (!image_provider)
-              co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::InvalidState, "Configure a presentation image model in Settings");
+            if (!image_provider) {
+              image_warning = "Presentation image model is not configured";
+              fallback_image_slide(slide, page, outline.Value().slides.size());
+              continue;
+            }
             auto configured = co_await image_provider();
-            if (!configured.Succeeded()) co_return Result::Failure(configured.Error());
+            if (!configured.Succeeded()) {
+              image_warning = configured.Error().message;
+              fallback_image_slide(slide, page, outline.Value().slides.size());
+              continue;
+            }
             model = std::move(configured).Value();
           }
           static_cast<void>(context.ReportProgress("Generating illustration for slide " + std::to_string(page + 1)));
-          auto image = co_await GeneratePresentationImage(*model, *slide.media +
-              "\nPresentation art only. Editorial illustration, full bleed, no text, no logos or watermarks.",
+          auto image = co_await GeneratePresentationImage(*model, *slide.media + "\n" +
+              PresentationImageDirection(outline.Value()),
               page + 1 != outline.Value().slides.size() || page == 0, context.StopToken());
-          if (!image.Succeeded()) co_return Result::Failure(image.Error());
+          if (!image.Succeeded()) {
+            if (context.StopToken().stop_requested() || image.Error().code == kit::ErrorCode::AlreadyClosed)
+              co_return Result::Failure(image.Error());
+            image_warning = image.Error().message;
+            fallback_image_slide(slide, page, outline.Value().slides.size());
+            continue;
+          }
           illustrations.emplace(page, std::move(image).Value());
         }
-        auto destination = PptxFile(files, id);
+        std::string storage_handle = id;
+        kit::ArtifactId artifact_id{std::string(id_prefix) + id};
+        std::optional<kit::Revision> expected_latest;
+        if (base_ref) {
+          kit::Revision latest = base_ref->version;
+          while (latest < 1000) {
+            auto probe = co_await owner->Artifacts().ReadAsync({base_ref->id, latest + 1});
+            if (!probe.Succeeded()) break;
+            ++latest;
+          }
+          kit::ArtifactRef next_ref{base_ref->id, latest + 1};
+          const auto next_handle = Handle(next_ref);
+          if (!next_handle) co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::InvalidArgument, "Invalid next presentation handle");
+          storage_handle = *next_handle;
+          artifact_id = base_ref->id;
+          expected_latest = latest;
+        }
+        auto destination = PptxFile(files, storage_handle);
         if (!co_await files.staging.CreateDirectoriesAsync()) {
           co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::ProviderFailure, "Could not create presentation staging directory");
+        }
+        if (base_ref) {
+          if (auto existing = co_await destination.StatAsync(); existing.Succeeded()) {
+            static_cast<void>(co_await destination.DeleteAsync());
+          }
         }
         static_cast<void>(context.ReportProgress("Packaging PowerPoint slides"));
         const bool includes_screenshot = screenshot.has_value();
@@ -988,8 +1121,8 @@ kit::AgentResult<void> RegisterPresentationTools(
         if (!created.Succeeded()) co_return kit::AgentResult<kit::ToolExecutionResult>::Failure(created.Error());
         auto info = co_await destination.StatAsync();
         if (!info.Succeeded()) co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::ProviderFailure, "Staged PPTX metadata is unavailable");
-        kit::ArtifactDraft draft{.id = kit::ArtifactId{std::string(id_prefix) + id}, .type = "presentation/pptx",
-                                 .name = outline.Value().title + ".pptx", .storage_handle = id, .size_bytes = info.Value().size};
+        kit::ArtifactDraft draft{.id = artifact_id, .expected_latest = expected_latest, .type = "presentation/pptx",
+                                 .name = outline.Value().title + ".pptx", .storage_handle = storage_handle, .size_bytes = info.Value().size};
         for (std::size_t i = 0; i < outline.Value().slides.size(); ++i) {
           const kit::PartId slide{"slide-" + std::to_string(i + 1)};
           draft.parts.push_back({slide, outline.Value().slides[i].title});
@@ -1005,8 +1138,9 @@ kit::AgentResult<void> RegisterPresentationTools(
         }
         if (includes_screenshot)
           draft.parts.push_back({PresentationScreenshotPart(outline.Value().slides.size()), std::string(PresentationScreenshotLabel)});
-        auto preview = std::move(call.change.execution_data);
-        if (std::ranges::any_of(outline.Value().slides, [](const auto& slide) {
+        auto preview = WritePresentationOutline(outline.Value());
+        if (outline.Value().custom_palette.has_value() || outline.Value().theme.has_value() ||
+            std::ranges::any_of(outline.Value().slides, [](const auto& slide) {
               return slide.layout && UsesSlideScene(*slide.layout, slide);
             })) {
           auto read = co_await ReadPackageAsync(ReadStagedSlides, destination, std::vector<kit::PartId>{});
@@ -1017,8 +1151,10 @@ kit::AgentResult<void> RegisterPresentationTools(
           preview = WritePresentationOutline(read.Value().outline);
         }
         kit::ToolExecutionResult result{.outcome = kit::ToolOutcome::Succeeded, .model_value = std::move(preview)};
+        auto staged_note = "Staged " + draft.name;
+        if (!image_warning.empty()) staged_note += " (illustrations fell back to native layouts: " + image_warning + ")";
         result.blocks.push_back({kit::BlockId{kit::NewCommandId().value},
-            kit::TextBlock{"Staged " + draft.name, false}});
+            kit::TextBlock{std::move(staged_note), false}});
         result.new_artifacts.push_back(std::move(draft));
         co_return kit::AgentResult<kit::ToolExecutionResult>::Success(std::move(result));
       }});
@@ -1092,7 +1228,7 @@ kit::AgentResult<void> RegisterPresentationTools(
 #endif
       }});
   if (!export_tool.Succeeded()) return export_tool;
-  return runtime->RegisterArtifactAction({.artifact_type = "presentation/pptx", .action = std::string(ExportStagedPresentation),
+  auto export_action = runtime->RegisterArtifactAction({.artifact_type = "presentation/pptx", .action = std::string(ExportStagedPresentation),
       .payload_schema = {JsonValue{JsonValue::Object{{"type", JsonValue{std::string("string")}}}}},
       .prepare = [weak = std::weak_ptr<kit::AgentRuntime>(runtime)](kit::ArtifactActionContext context, JsonValue payload)
           -> kit::Async<kit::SendInput> {
@@ -1113,6 +1249,72 @@ kit::AgentResult<void> RegisterPresentationTools(
           co_return Fail<kit::SendInput>(kit::ErrorCode::Unsupported, "The current assistant cannot export this presentation");
         co_return Result::Success({.text = "Export PowerPoint version " + std::to_string(context.artifact.version) +
             " as " + *file_name});
+      }});
+  if (!export_action.Succeeded()) return export_action;
+
+  auto check_owner = [weak = std::weak_ptr<kit::AgentRuntime>(runtime)](kit::ArtifactActionContext context)
+      -> kit::Async<void> {
+    auto owner = weak.lock();
+    if (!owner) co_return Fail<void>(kit::ErrorCode::RuntimeClosed, "Agent runtime closed");
+    auto source = co_await owner->Artifacts().ReadAsync(context.artifact);
+    if (!source.Succeeded()) co_return kit::AgentResult<void>::Failure(source.Error());
+    if (source.Value().session != context.session)
+      co_return Fail<void>(kit::ErrorCode::PermissionDenied, "Open the conversation that owns this presentation");
+    auto opened = co_await owner->Sessions().OpenAsync(context.session);
+    if (!opened.Succeeded()) co_return kit::AgentResult<void>::Failure(opened.Error());
+    auto session = opened.Value()->Snapshot();
+    if (!session || (session->summary.agent.id != PptAgent && session->summary.agent.id != GeneralAgent))
+      co_return Fail<void>(kit::ErrorCode::Unsupported, "The current assistant cannot modify this presentation");
+    co_return kit::AgentResult<void>::Success();
+  };
+
+  JsonValue theme_prop{JsonValue::Object{
+      {"type", JsonValue{std::string("string")}},
+      {"enum", JsonValue{JsonValue::Array{
+          JsonValue{std::string("midnight")}, JsonValue{std::string("cobalt")},
+          JsonValue{std::string("editorial")}, JsonValue{std::string("emerald")},
+          JsonValue{std::string("sunset")}, JsonValue{std::string("slate")}}}}}};
+  kit::JsonSchema restyle_schema{JsonValue{JsonValue::Object{
+      {"type", JsonValue{std::string("object")}},
+      {"additionalProperties", JsonValue{false}},
+      {"required", JsonValue{JsonValue::Array{JsonValue{std::string("theme")}}}},
+      {"properties", JsonValue{JsonValue::Object{{"theme", std::move(theme_prop)}}}}}}};
+  auto restyle_action = runtime->RegisterArtifactAction({
+      .artifact_type = "presentation/pptx",
+      .action = std::string(RestylePresentation),
+      .payload_schema = std::move(restyle_schema),
+      .prepare = [check_owner](kit::ArtifactActionContext context, JsonValue payload) -> kit::Async<kit::SendInput> {
+        auto ok = co_await check_owner(context);
+        if (!ok.Succeeded()) co_return kit::AgentResult<kit::SendInput>::Failure(ok.Error());
+        const auto& theme = std::get<std::string>(std::get<JsonValue::Object>(payload.value).at("theme").value);
+        co_return kit::AgentResult<kit::SendInput>::Success({.text = "Restyle presentation to " + theme});
+      }});
+  if (!restyle_action.Succeeded()) return restyle_action;
+
+  JsonValue slide_prop{JsonValue::Object{{"type", JsonValue{std::string("integer")}}, {"minimum", JsonValue{std::int64_t{0}}}}};
+  JsonValue text_prop{JsonValue::Object{
+      {"type", JsonValue{std::string("string")}},
+      {"minLength", JsonValue{std::int64_t{1}}},
+      {"maxLength", JsonValue{std::int64_t{1600}}}}};
+  kit::JsonSchema revise_schema{JsonValue{JsonValue::Object{
+      {"type", JsonValue{std::string("object")}},
+      {"additionalProperties", JsonValue{false}},
+      {"required", JsonValue{JsonValue::Array{JsonValue{std::string("slide")}, JsonValue{std::string("text")}}}},
+      {"properties", JsonValue{JsonValue::Object{{"slide", std::move(slide_prop)}, {"text", std::move(text_prop)}}}}}}};
+  return runtime->RegisterArtifactAction({
+      .artifact_type = "presentation/pptx",
+      .action = std::string(RevisePresentationSlide),
+      .payload_schema = std::move(revise_schema),
+      .prepare = [check_owner](kit::ArtifactActionContext context, JsonValue payload) -> kit::Async<kit::SendInput> {
+        auto ok = co_await check_owner(context);
+        if (!ok.Succeeded()) co_return kit::AgentResult<kit::SendInput>::Failure(ok.Error());
+        const auto& fields = std::get<JsonValue::Object>(payload.value);
+        const auto page = std::get<std::int64_t>(fields.at("slide").value);
+        const auto& text = std::get<std::string>(fields.at("text").value);
+        if (text.find_first_not_of(" \t\r\n") == std::string::npos)
+          co_return Fail<kit::SendInput>(kit::ErrorCode::InvalidArgument, "Describe the slide change");
+        co_return kit::AgentResult<kit::SendInput>::Success({.text = page > 0
+            ? ("Revise slide " + std::to_string(page) + ": " + text) : ("Revise presentation: " + text)});
       }});
 }
 
