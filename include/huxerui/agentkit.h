@@ -7,6 +7,7 @@
 
 #include <huxerui/agentkit/runtime.h>
 #include <huxerui/agentkit/providers.h>
+#include <huxerui/agentkit/web.h>
 #include <huxerui/view.h>
 
 namespace huxerui::agentkit {

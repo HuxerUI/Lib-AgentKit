@@ -800,6 +800,9 @@ View ChatRunActivity(RunSnapshot run, bool waits_for_approval,
   } else {
     content.push_back(ChatActivityHeader(status, std::move(time), busy, run.state == RunState::Failed, std::move(disclosure)));
   }
+  if (!finished && !run.status_detail.empty()) {
+    content.push_back(Text(run.status_detail, TextRole::Label).Style(action).Key("chat-run-status-detail"));
+  }
   if (!run.context_labels.empty()) {
     std::string paths;
     for (const auto& label : run.context_labels) {

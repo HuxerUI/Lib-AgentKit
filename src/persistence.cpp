@@ -218,6 +218,7 @@ void to_json(nlohmann::json& wire, const RunSnapshot& run) {
   wire["model_active"] = run.model_active;
   if (run.context_usage) wire["context_usage"] = *run.context_usage;
   if (!run.context_labels.empty()) wire["context_labels"] = run.context_labels;
+  if (!run.status_detail.empty()) wire["status_detail"] = run.status_detail;
 }
 
 void from_json(const nlohmann::json& wire, RunSnapshot& run) {
@@ -245,6 +246,7 @@ void from_json(const nlohmann::json& wire, RunSnapshot& run) {
   run.model_active = wire.value("model_active", false);
   run.context_usage = wire.value("context_usage", std::optional<ModelContextUsage>{});
   run.context_labels = wire.value("context_labels", std::vector<std::string>{});
+  run.status_detail = wire.value("status_detail", std::string{});
 }
 
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(FormRequest, title, schema, presentation, expires_at)
@@ -1595,6 +1597,7 @@ AgentResult<void> RuntimeState::InstallSession(StoredSession image) {
     auto run_id = entry.view.id;
     const auto restoring = CanRestore(entry, sessions.at(id));
     entry.view.model_active = false;
+    entry.view.status_detail.clear();
     std::map<ToolCallId, ToolAttempt> attempts;
     for (auto& [call, plan] : entry.tool_plans) attempts.emplace(call, ToolAttempt{std::move(plan)});
     if (!entry.host_model_step && entry.host_skill_input)

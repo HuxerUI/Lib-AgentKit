@@ -1990,6 +1990,153 @@ Task<void> VerifyToolScheduler() {
 
 } // namespace
 
+Task<void> VerifyWebToolsAndLiveStatus() {
+  struct WebAndRetryModel final : public ModelProvider {
+    ModelCapabilities Capabilities() const override { return {.text_stream = true, .tool_calls = true}; }
+
+    Async<std::unique_ptr<ModelTurnStream>> StartTurnAsync(ModelTurnRequest request) override {
+      ++calls;
+      bool has_search_result = false;
+      bool has_fetch_result = false;
+      for (const auto& item : request.items) {
+        if (const auto* r = std::get_if<ModelToolResult>(&item)) {
+          if (r->provider_call_id == "call-search") {
+            Check(r->value.has_value() && !r->error, "custom crawler search tool must succeed");
+            has_search_result = true;
+          } else if (r->provider_call_id == "call-fetch") {
+            Check(r->value.has_value() && !r->error, "custom web fetch tool must succeed");
+            has_fetch_result = true;
+          }
+        }
+      }
+      if (calls == 1) {
+        AgentError limited{.code = ErrorCode::RateLimited, .message = "Slow down", .retry_after = Duration{150}};
+        co_return AgentResult<std::unique_ptr<ModelTurnStream>>::Failure(std::move(limited));
+      }
+      if (!has_search_result) {
+        std::vector<ModelEvent> events{
+            ModelToolStarted{"call-search", "web_search"},
+            ModelToolArguments{"call-search", R"({"query":"huxerui crawler","max_results":2})"},
+            ModelToolFinished{"call-search"},
+            ModelFinished{ModelFinishReason::ToolCalls, {}},
+        };
+        co_return AgentResult<std::unique_ptr<ModelTurnStream>>::Success(std::make_unique<ScriptStream>(std::move(events)));
+      }
+      if (!has_fetch_result) {
+        std::vector<ModelEvent> events{
+            ModelToolStarted{"call-fetch", "web_fetch"},
+            ModelToolArguments{"call-fetch", R"({"url":"https://docs.example.test/guide"})"},
+            ModelToolFinished{"call-fetch"},
+            ModelFinished{ModelFinishReason::ToolCalls, {}},
+        };
+        co_return AgentResult<std::unique_ptr<ModelTurnStream>>::Success(std::make_unique<ScriptStream>(std::move(events)));
+      }
+      std::vector<ModelEvent> events{
+          ModelTextDelta{"Verified web search and fetch."},
+          ModelFinished{ModelFinishReason::Completed, {}},
+      };
+      co_return AgentResult<std::unique_ptr<ModelTurnStream>>::Success(std::make_unique<ScriptStream>(std::move(events)));
+    }
+
+    int calls = 0;
+  };
+
+  auto model = std::make_shared<WebAndRetryModel>();
+  auto runtime = Take(AgentRuntime::Create({
+      .tasks = UseApplicationTaskScope(),
+      .principal = [] { return AgentResult<PrincipalId>::Success({"operator"}); },
+      .access = [](PolicyRequest) -> Async<PolicyDecision> {
+        co_return AgentResult<PolicyDecision>::Success({AccessDecision::Allow, {}});
+      },
+  }));
+  Take(runtime->RegisterModel({{{"web-retry-model"}, 1}, {"test", "web-retry", "script", {}}, model}));
+  Take(runtime->RegisterContentComponent({WebSourcesContent, WebSourcesContentSchema()}));
+
+  auto search_provider = std::make_shared<std::shared_ptr<WebSearchProvider>>(MakeCustomWebSearchProvider(
+      "custom-crawler", [](WebSearchRequest req) -> Async<WebSearchResponse> {
+        Check(req.query == "huxerui crawler" && req.max_results == 2, "search request parameters forwarded");
+        WebSearchResponse resp{.query = req.query, .provider = "custom-crawler"};
+        resp.results.push_back({
+            .title = "HuxerUI Guide",
+            .url = "https://docs.example.test/guide",
+            .snippet = "Cross-platform UI framework documentation",
+            .source_name = "docs.example.test",
+        });
+        co_return AgentResult<WebSearchResponse>::Success(std::move(resp));
+      }));
+  auto fetch_provider = MakeCustomWebFetchProvider(
+      "custom-scraper", [](WebFetchRequest req) -> Async<WebFetchResponse> {
+        Check(req.url == "https://docs.example.test/guide" && req.format == WebFetchFormat::Markdown,
+            "fetch request defaults to Markdown");
+        co_return AgentResult<WebFetchResponse>::Success({
+            .url = req.url,
+            .final_url = req.url,
+            .status_code = 200,
+            .content_type = "text/markdown",
+            .title = "HuxerUI Guide",
+            .content = "# HuxerUI Guide\n\nRendered from custom scraper.",
+            .truncated = false,
+        });
+      });
+
+  WebToolsOptions web_opts{
+      .search_provider = [search_provider] { return *search_provider; },
+      .fetch_provider = [fetch_provider] { return fetch_provider; },
+      .default_fetch_format = WebFetchFormat::Markdown,
+      .emit_source_blocks = true,
+  };
+  Take(runtime->RegisterTool(MakeWebSearchTool(web_opts)));
+  Take(runtime->RegisterTool(MakeWebFetchTool(web_opts)));
+  Take(runtime->RegisterAgent({.definition = {
+      .ref = {{"web-agent"}, 1},
+      .display_name = "Web agent",
+      .model = {"web-retry-model"},
+      .tools = {WebSearchTool, WebFetchTool},
+      .content_types = {WebSourcesContent},
+      .requires_model = {.text_stream = true, .tool_calls = true},
+  }}));
+  Take(co_await runtime->StartAsync());
+
+  auto created = Take(co_await runtime->Sessions().CreateAsync(
+      NewCommandId(), {.options = {.agent = {"web-agent"}, .retention = SessionRetention::Ephemeral},
+          .initial = SendInput{.text = "find docs"}}));
+  const auto session_id = std::get<SessionCreated>(created.outcome).session;
+  auto conv = Take(co_await runtime->Sessions().OpenAsync(session_id));
+
+  bool saw_retry_status = false;
+  std::optional<Subscription> sub = Take(co_await conv->ObserveAsync([&](AgentResult<std::shared_ptr<const SessionSnapshot>> snap) {
+    if (!snap.Succeeded() || !snap.Value()) return;
+    for (const auto& run : snap.Value()->runs) {
+      if (run.status_detail.find("Rate limited; retrying") != std::string::npos) {
+        saw_retry_status = true;
+      }
+    }
+  }));
+
+  for (int i = 0; i < 400; ++i) {
+    const auto snap = conv->Snapshot();
+    if (snap && !snap->runs.empty() && snap->runs.back().state == RunState::Succeeded) break;
+    co_await Delay(15ms);
+  }
+  const auto final_snap = conv->Snapshot();
+  Check(final_snap && !final_snap->runs.empty() && final_snap->runs.back().state == RunState::Succeeded,
+      "web + retry run did not succeed");
+  Check(saw_retry_status, "RunSnapshot::status_detail did not report rate-limit retry backoff");
+  Check(final_snap->runs.back().status_detail.empty(), "RunSnapshot::status_detail must clear after completion");
+
+  int web_source_blocks = 0;
+  for (const auto& msg : final_snap->messages) {
+    for (const auto& block : msg.blocks) {
+      if (const auto* custom = std::get_if<CustomBlock>(&block.body); custom && custom->type == WebSourcesContent) {
+        ++web_source_blocks;
+      }
+    }
+  }
+  Check(web_source_blocks == 2, "web_search and web_fetch must each emit a validated WebSourcesContent block");
+  sub.reset();
+  Take(co_await runtime->CloseAsync());
+}
+
 int main(int argc, char** argv) {
 #if defined(AGENTKIT_TEST_MCP_TRANSPORTS)
   const bool mcp_http = argc == 3 && std::string_view(argv[1]) == "--mcp-http";
@@ -2038,6 +2185,7 @@ int main(int argc, char** argv) {
             co_await VerifyMcpCatalog();
             co_await VerifyHostResourceContext();
             co_await VerifyModelAttachments();
+            co_await VerifyWebToolsAndLiveStatus();
           } catch (...) { error = std::current_exception(); }
           complete = true;
         });

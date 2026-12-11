@@ -950,6 +950,8 @@ struct RunSnapshot {
   std::optional<ModelContextUsage> context_usage;
   /// Display labels of context fragments supplied to model turns in this Run.
   std::vector<std::string> context_labels;
+  /// Live transient runtime status note (e.g. context compaction or retry backoff), cleared on completion.
+  std::string status_detail;
 };
 
 /// @brief Versioned interaction payload requesting user data.
