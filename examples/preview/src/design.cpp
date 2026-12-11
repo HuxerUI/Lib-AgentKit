@@ -1,9 +1,10 @@
 #include "design.h"
+#include "design_surface.h"
 #include "workflow_sessions.h"
 
+#include <app_resources.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
-#include <array>
 #include <charconv>
 #include <set>
 
@@ -15,10 +16,9 @@ using kit::JsonValue;
 using Json = nlohmann::json;
 
 constexpr auto type = DesignArtifactType;
-constexpr std::string_view prefix = "preview-design-";
+constexpr auto prefix = DesignArtifactPrefix;
+constexpr std::string_view publish_stage = "design.publish";
 constexpr std::string_view design_resource = "design-board/";
-constexpr std::array<std::string_view, 10> design_kinds{
-    "heading", "body", "caption", "card", "field", "button", "secondary_button", "link", "toggle", "checkbox"};
 
 template<class T>
 kit::AgentResult<T> Fail(kit::ErrorCode code, std::string message) {
@@ -174,120 +174,55 @@ kit::Async<kit::ToolResult> Invoke(kit::RunContext run, std::string_view stage, 
 
 kit::AgentResult<DesignBoard> VerifyGeneratedDesign(const std::optional<JsonValue>& document) {
   if (!document) return Fail<DesignBoard>(kit::ErrorCode::ProviderFailure, "The model returned no design document");
-  auto parsed = ParseDesign(*document);
-  if (!parsed.Succeeded()) return parsed;
-  const auto& nodes = parsed.Value().nodes;
-  const auto contains = [](const DesignNode& card, const DesignNode& node) {
-    return card.kind == "card" && node.x >= card.x && node.y >= card.y &&
-        node.x + node.width <= card.x + card.width && node.y + node.height <= card.y + card.height;
-  };
-  for (auto first = nodes.begin(); first != nodes.end(); ++first) {
-    for (auto second = std::next(first); second != nodes.end(); ++second) {
-      const bool intersect = first->x < second->x + second->width && second->x < first->x + first->width &&
-          first->y < second->y + second->height && second->y < first->y + first->height;
-      if (intersect && !contains(*first, *second) && !contains(*second, *first))
-        return Fail<DesignBoard>(kit::ErrorCode::InvalidArgument, "Overlapping elements: " + first->id + " and " + second->id);
+  auto board = ParseDesign(*document);
+  if (!board.Succeeded()) return board;
+  if (auto rejected = CheckDesignSurface(huxerui::UseApplicationTaskScope(), board.Value()))
+    return Fail<DesignBoard>(kit::ErrorCode::InvalidArgument, std::move(*rejected));
+  return board;
+}
+
+kit::AgentResult<DesignBoard> VerifyDesignFeedback(const std::optional<JsonValue>& document,
+    const JsonValue* previous, std::string_view target) {
+  auto board = VerifyGeneratedDesign(document);
+  if (!board.Succeeded() || !previous || target.empty()) return board;
+  const auto outside = [target](const JsonValue& design) {
+    auto data = Document(design);
+    auto& components = data.at("components");
+    std::set<std::string, std::less<>> scope{std::string(target)};
+    const auto include_children = [&](const auto& visit, const std::string& id) -> void {
+      const auto node = std::ranges::find_if(components, [&](const auto& item) { return item.at("id") == id; });
+      if (node == components.end()) return;
+      for (const auto& child : node->at("children")) {
+        const auto name = child.template get<std::string>();
+        if (scope.insert(name).second) visit(visit, name);
+      }
+    };
+    include_children(include_children, std::string(target));
+    auto unchanged = Json::object();
+    for (auto& node : components) {
+      const auto id = node.at("id").template get<std::string>();
+      if (scope.contains(id)) continue;
+      unchanged[id] = std::move(node);
     }
+    Json snapshot{{"title", data.at("title")}, {"brief", data.at("brief")}, {"components", std::move(unchanged)}};
+    if (data.contains("theme")) snapshot["theme"] = data.at("theme");
+    return snapshot;
+  };
+  // Keep the original placement of the selected component unless feedback removes it.
+  auto baseline = outside(*previous);
+  const auto result = outside(*document);
+  if (std::ranges::none_of(board.Value().nodes, [&](const auto& node) { return node.id == target; })) {
+    for (auto& node : baseline.at("components"))
+      std::erase_if(node.at("children").get_ref<Json::array_t&>(), [&](const Json& child) {
+        return child.get_ref<const std::string&>() == target;
+      });
   }
-  return parsed;
+  if (baseline != result)
+    return Fail<DesignBoard>(kit::ErrorCode::InvalidArgument, "Change only the selected component or region. Restore unrelated components and their layout.");
+  return board;
 }
 
 } // namespace
-
-kit::JsonSchema DesignSchema() {
-  static const auto schema = [] {
-    auto document = Json::parse(R"({
-    "type":"object",
-    "additionalProperties":false,
-    "required":["title","brief","width","height","nodes"],
-    "properties":{
-      "title":{"type":"string"},
-      "brief":{"type":"string"},
-      "width":{"type":"integer"},
-      "height":{"type":"integer"},
-      "nodes":{
-        "type":"array",
-        "items":{
-          "type":"object","additionalProperties":false,
-          "required":["id","kind","label","note","x","y","width","height"],
-          "properties":{
-            "id":{"type":"string"},
-            "kind":{"type":"string"},
-            "label":{"type":"string"},
-            "note":{"type":"string"},
-            "x":{"type":"integer"},
-            "y":{"type":"integer"},
-            "width":{"type":"integer"},
-            "height":{"type":"integer"}
-          }
-        }
-      }
-    }
-  })");
-    document["properties"]["nodes"]["items"]["properties"]["kind"]["enum"] = design_kinds;
-    return Value(document);
-  }();
-  return {schema};
-}
-
-kit::AgentResult<DesignBoard> ParseDesign(const JsonValue& value) {
-  try {
-    const auto doc = Document(value);
-    auto text = [](const Json& entry, const char* name, std::size_t limit, bool optional = false) {
-      auto value = entry.at(name).get<std::string>();
-      if (value.size() > limit || (!optional && value.find_first_not_of(" \t\r\n") == std::string::npos)) {
-        throw std::invalid_argument(std::string(name) + " is empty or too long");
-      }
-      return value;
-    };
-    auto number = [](const Json& entry, const char* name, int min, int max) {
-      const auto& value = entry.at(name);
-      if (!value.is_number_integer() || value.get<std::int64_t>() < min || value.get<std::int64_t>() > max) {
-        throw std::invalid_argument(std::string(name) + " is outside the artboard");
-      }
-      return value.get<int>();
-    };
-    DesignBoard design{text(doc, "title", 640), text(doc, "brief", 4800),
-        number(doc, "width", 320, 1600), number(doc, "height", 220, 1200)};
-    const auto& nodes = doc.at("nodes");
-    if (!nodes.is_array() || nodes.empty() || nodes.size() > 24) throw std::invalid_argument("Expected one to 24 nodes");
-    std::set<std::string> ids;
-    for (const auto& entry : nodes) {
-      DesignNode node{text(entry, "id", 64), text(entry, "kind", 16), text(entry, "label", 640), text(entry, "note", 1920, true),
-          number(entry, "x", 0, design.width - 1), number(entry, "y", 0, design.height - 1),
-          number(entry, "width", 1, design.width), number(entry, "height", 1, design.height)};
-      if (!SafeId(node.id) || !ids.insert(node.id).second || std::ranges::find(design_kinds, node.kind) == design_kinds.end() ||
-          node.x + node.width > design.width || node.y + node.height > design.height) {
-        throw std::invalid_argument("Each node needs a unique stable ID, supported component and valid bounds");
-      }
-      design.nodes.push_back(std::move(node));
-    }
-    return kit::AgentResult<DesignBoard>::Success(std::move(design));
-  } catch (const std::exception& error) {
-    return Fail<DesignBoard>(kit::ErrorCode::InvalidArgument, error.what());
-  }
-}
-
-JsonValue SampleDesign(std::string title) {
-  if (title.empty() || title.size() > 148) title = "Settings";
-  return Value(Json{{"title", std::move(title)}, {"brief", "Group preferences by purpose and make the current value visible."},
-      {"width", 720}, {"height", 420}, {"nodes", Json::array({
-          {{"id", "heading"}, {"kind", "heading"}, {"label", "Preferences"}, {"note", "Start with a clear name for the area."},
-           {"x", 36}, {"y", 28}, {"width", 648}, {"height", 58}},
-          {{"id", "appearance"}, {"kind", "card"}, {"label", "Appearance"}, {"note", "Related options share the same section."},
-           {"x", 36}, {"y", 100}, {"width", 648}, {"height", 183}},
-          {{"id", "theme"}, {"kind", "field"}, {"label", "Theme   \xc2\xb7   Use system setting"},
-           {"note", "Default to the system setting and expose available choices."},
-           {"x", 58}, {"y", 157}, {"width", 604}, {"height", 46}},
-          {{"id", "contrast"}, {"kind", "toggle"}, {"label", "Increase contrast"},
-           {"note", "The preference can be changed without leaving this screen."},
-           {"x", 58}, {"y", 218}, {"width", 604}, {"height", 42}},
-          {{"id", "save"}, {"kind", "button"}, {"label", "Save changes"}, {"note", "Keep the primary action near the bottom."},
-           {"x", 502}, {"y", 340}, {"width", 182}, {"height", 45}},
-          {{"id", "appearance-title"}, {"kind", "caption"}, {"label", "Appearance"}, {"note", ""},
-           {"x", 58}, {"y", 119}, {"width", 604}, {"height", 25}}
-      })}});
-}
 
 kit::ArtifactStore WithDesignArtifacts(kit::ArtifactStore fallback, huxerui::File directory) {
   auto preview = [fallback = std::move(fallback.preview), directory](
@@ -516,10 +451,49 @@ std::optional<kit::RevertRequest> DesignRevertRequest(const kit::SessionSnapshot
 
 kit::AgentResult<void> RegisterDesignTools(const std::shared_ptr<kit::AgentRuntime>& runtime, huxerui::File directory) {
   const auto owner = std::weak_ptr<kit::AgentRuntime>(runtime);
+  for (const bool redesign : {false, true}) {
+    auto action = runtime->RegisterArtifactAction({
+      .artifact_type = std::string(type), .action = std::string(redesign ? DesignRedesign : DesignFeedback),
+      .payload_schema = {Value(Json{{"type", "object"}, {"required", {"text", "part"}}, {"additionalProperties", false},
+          {"properties", {{"text", {{"type", "string"}, {"maxLength", 2000}}},
+              {"part", {{"type", "string"}, {"maxLength", 64}}}}}})},
+      .prepare = [owner, redesign](kit::ArtifactActionContext context, JsonValue payload) -> kit::Async<kit::SendInput> {
+        using Result = kit::AgentResult<kit::SendInput>;
+        const auto runtime = owner.lock();
+        if (!runtime) co_return Fail<kit::SendInput>(kit::ErrorCode::RuntimeClosed, "Design runtime unavailable");
+        auto record = co_await runtime->Artifacts().ReadAsync(context.artifact);
+        if (!record.Succeeded()) co_return Result::Failure(record.Error());
+        if (record.Value().session != context.session)
+          co_return Fail<kit::SendInput>(kit::ErrorCode::PermissionDenied, "Open the conversation that owns this design");
+        auto opened = co_await runtime->Sessions().OpenAsync(context.session);
+        if (!opened.Succeeded()) co_return Result::Failure(opened.Error());
+        const auto snapshot = opened.Value()->Snapshot();
+        if (!snapshot || snapshot->summary.agent.id != DesignAgent)
+          co_return Fail<kit::SendInput>(kit::ErrorCode::Unsupported, "The current assistant cannot revise this design");
+        if (!redesign && std::ranges::any_of(snapshot->artifacts, [&](const auto& ref) {
+              return ref.id == context.artifact.id && ref.version > context.artifact.version;
+            })) co_return Fail<kit::SendInput>(kit::ErrorCode::Conflict, "Open the latest version to revise this design");
+        auto text = std::get<std::string>(Property(payload, "text")->value);
+        const auto& part = std::get<std::string>(Property(payload, "part")->value);
+        kit::SourceSlice source{context.artifact};
+        if (!redesign && !part.empty()) {
+          const auto node = std::ranges::find(record.Value().parts, kit::PartId{part}, &kit::ArtifactPart::id);
+          if (node == record.Value().parts.end())
+            co_return Fail<kit::SendInput>(kit::ErrorCode::InvalidArgument, "The selected design component is unavailable");
+          source.parts.push_back(node->id);
+        }
+        if (!redesign && text.find_first_not_of(" \r\n\t") == std::string::npos)
+          co_return Fail<kit::SendInput>(kit::ErrorCode::InvalidArgument, "Enter feedback for the design");
+        if (text.empty()) text = huxerui::UseService<huxerui::Resources>()->GetString(::app::strings::ui_design_redesign);
+        co_return Result::Success({.text = std::move(text), .context = {std::move(source)}});
+      }});
+    if (!action.Succeeded()) return action;
+  }
   auto read = runtime->RegisterTool({
-      .id = ReadDesign, .version = 1, .description = "Read the latest approved design of the current conversation",
-      .input_schema = {Value(Json{{"type", "object"}, {"additionalProperties", false}})}, .effect = kit::ToolEffect::Read,
-      .prepare = [owner](kit::ToolPrepareContext context, kit::ToolRequest) -> kit::Async<kit::PreparedChange> {
+      .id = ReadDesign, .version = 1, .description = "Read a published design from the current conversation",
+      .input_schema = {Value(Json{{"type", "object"}, {"additionalProperties", false}, {"properties", {{"base", true}}}})},
+      .effect = kit::ToolEffect::Read,
+      .prepare = [owner](kit::ToolPrepareContext context, kit::ToolRequest request) -> kit::Async<kit::PreparedChange> {
         const auto runtime = owner.lock();
         if (!runtime || !context.actor.session) co_return Fail<kit::PreparedChange>(kit::ErrorCode::RuntimeClosed, "Design session unavailable");
         auto opened = co_await runtime->Sessions().OpenAsync(*context.actor.session);
@@ -528,15 +502,20 @@ kit::AgentResult<void> RegisterDesignTools(const std::shared_ptr<kit::AgentRunti
         if (!snapshot) co_return Fail<kit::PreparedChange>(kit::ErrorCode::PermissionDenied, "The design session is unavailable");
         auto found = std::ranges::find_if(snapshot->artifacts.rbegin(), snapshot->artifacts.rend(),
             [](const auto& artifact) { return artifact.id.value.starts_with(prefix); });
-        kit::PreparedChange plan{.preview = {.title = "Read approved design"}};
-        if (found != snapshot->artifacts.rend()) {
-          auto preview = co_await runtime->Artifacts().PreviewAsync(*found);
+        kit::PreparedChange plan{.preview = {.title = "Read design"}};
+        std::optional<kit::ArtifactRef> base;
+        try { base = Base(request.arguments); }
+        catch (const std::invalid_argument& error) {
+          co_return Fail<kit::PreparedChange>(kit::ErrorCode::InvalidArgument, error.what());
+        }
+        if (!base && found != snapshot->artifacts.rend()) base = *found;
+        if (base) {
+          auto preview = co_await ReadDesignVersion(runtime, *context.actor.session, *base);
           if (!preview.Succeeded()) co_return kit::AgentResult<kit::PreparedChange>::Failure(preview.Error());
-          if (!preview.Value().structured) co_return Fail<kit::PreparedChange>(kit::ErrorCode::InvalidState, "The design version has no document");
-          plan.inputs.push_back({*found});
+          plan.inputs.push_back({*base});
           plan.execution_data = JsonValue{JsonValue::Object{
               {"document", *preview.Value().structured},
-              {"base", Value(Json{{"id", found->id.value}, {"version", found->version}})}}};
+              {"base", DesignReference(*base)}}};
         }
         co_return kit::AgentResult<kit::PreparedChange>::Success(std::move(plan));
       },
@@ -546,9 +525,9 @@ kit::AgentResult<void> RegisterDesignTools(const std::shared_ptr<kit::AgentRunti
       }});
   if (!read.Succeeded()) return read;
   return runtime->RegisterTool({
-      .id = PublishDesign, .version = 1, .description = "Publish the confirmed design document in the current conversation",
+      .id = PublishDesign, .version = 1, .description = "Publish a design in the current conversation",
       .input_schema = {Value(Json{{"type", "object"}, {"required", {"document", "base"}}, {"additionalProperties", false},
-          {"properties", {{"document", Document(DesignSchema().document)}, {"base", true}}}})},
+          {"properties", {{"document", Document(DesignSurfaceSchema().document)}, {"base", true}}}})},
       .effect = kit::ToolEffect::StageArtifact,
       .prepare = [owner](kit::ToolPrepareContext context, kit::ToolRequest request) -> kit::Async<kit::PreparedChange> {
         auto verified = ParseDesign(*Property(request.arguments, "document"));
@@ -593,58 +572,99 @@ kit::AgentResult<void> RegisterDesignTools(const std::shared_ptr<kit::AgentRunti
 kit::Async<kit::RunCompletion> RunDesign(kit::RunContext run, kit::RunInput input,
     std::optional<kit::RunCheckpoint> checkpoint) {
   using Completion = kit::AgentResult<kit::RunCompletion>;
+  const auto action = input.artifact_action;
+  const bool redesign = action && action->action == DesignRedesign;
+  const auto feedback = action && action->action == DesignFeedback ? Property(action->payload, "part") : nullptr;
+  const auto target = feedback ? std::get<std::string>(feedback->value) : std::string{};
+  auto brief = input.input.text;
+  if (!checkpoint && input.goal && input.trigger == kit::RunTrigger::Goal) {
+    auto goal = co_await run.Goals().ReadDefinitionAsync(*input.goal);
+    if (!goal.Succeeded()) co_return Completion::Failure(goal.Error());
+    brief = std::move(goal.Value().objective);
+  }
+  const bool review = checkpoint ? checkpoint->stage == DesignReview :
+      !action && (input.task || input.work_request || brief.ends_with("\nReview the design first") ||
+                  brief.ends_with("\n\xe5\x85\x88\xe5\xae\xa1\xe9\x98\x85\xe8\xae\xbe\xe8\xae\xa1"));
   JsonValue prepared;
   if (checkpoint) {
-    if (checkpoint->schema_version != 1 || checkpoint->stage != DesignReview ||
+    if (checkpoint->schema_version != 1 || (checkpoint->stage != DesignReview && checkpoint->stage != publish_stage) ||
         !Property(checkpoint->state, "document") || !Property(checkpoint->state, "base")) {
       co_return Fail<kit::RunCompletion>(kit::ErrorCode::Unsupported, "Unknown design checkpoint");
     }
     prepared = std::move(checkpoint->state);
   } else {
-    auto baseline = co_await Invoke(run, "base", {ReadDesign, JsonValue{JsonValue::Object{}}});
+    auto baseline = co_await Invoke(run, "base", {ReadDesign,
+        action ? JsonValue{JsonValue::Object{{"base", DesignReference(action->artifact)}}} : JsonValue{JsonValue::Object{}}});
     if (!baseline.Succeeded()) co_return Completion::Failure(baseline.Error());
-    std::string prompt = std::string(DesignBriefPrefix) + input.input.text +
-        "\nChoose the composition for the task. Use an 800 by 520 pixel artboard for desktop when unspecified; "
-        "choose a portrait artboard when the brief calls for mobile. The legal canvas is 320 to 1600 by 220 to 1200 pixels. "
-        "Use 1 to 24 nodes. Use consistent alignment, at least 24 px of card padding, and 12 to 20 px between controls. "
-        "Allow at least 44 px for a screen heading and for inputs and filled buttons. "
-        "A card is a background grouping, and its label is only shown in the layer list. Use heading or caption for visible titles. "
-        "Use button only for the main action, secondary_button for alternative actions, link for navigation, "
-        "checkbox for a form option, toggle for a persistent setting, and body or caption for explanatory copy. "
-        "For sign-in, distinguish the main submit action from password recovery and account creation links. "
-        "Write concise, natural screen copy in the user's language. Put implementation notes in note. "
-        "Give each node a stable ASCII id. Keep all nodes within the artboard and avoid overlaps other than full containment by a card.";
+    std::string prompt = std::string(DesignBriefPrefix) + brief +
+        "\nBuild a polished, responsive, interactive A2UI prototype. Use 2 to 48 components. "
+        "Choose a cohesive theme object: appearance (auto, light, or dark), palette (aurora, midnight, emerald, sunset, crimson, ocean, monochrome, or brand), "
+        "and optional #RRGGBB accent and accent_secondary colors (use \"\" if relying on the palette default). "
+        "For modern, vibrant, tech, or creative briefs, pick dark or rich light palettes like aurora, midnight, ocean, emerald, or sunset with vivid accent colors. "
+        "For quiet enterprise/settings briefs, light or auto with brand/midnight works well. "
+        "The root id must be root (a Stack, Split, or Tabs). Use stable ASCII ids starting with a letter (letters, digits, underscores). "
+        "Containers with children: "
+        "Stack (plain, panel, card, glass, accent, hero, form, row, between, center, dense), "
+        "Split (balanced 50/50, feature 52/48, sidebar 34/66; exactly 2 children; stacks on narrow screens), "
+        "Tabs (default or pills; 2 to 6 child containers whose labels become real interactive tab titles), "
+        "Modal (default or sheet; exactly 2 children: [trigger_button_id, modal_content_stack_id] for real interactive dialogs like password recovery or terms). "
+        "Leaf components (children must be []): "
+        "Text (display, heading, subheading, body, caption, eyebrow, metric), "
+        "Badge (accent, solid, outline, success, warning; optional icon), "
+        "Icon (default, accent, circle, square; set icon to one of spark, shield, lock, mail, user, key, check, globe, code, layers, settings, search, bell, star, bolt, rocket, heart, chart, chat, github, wechat, google, apple, phone, cloud, arrow_right, plus), "
+        "Image (rich vector artwork: aurora, mesh, dashboard, security, waves, brand, workspace, design), "
+        "Divider (line or labeled, e.g. labeled for 'Or continue with'), "
+        "TextField (text, required, email, password, multiline, number; always supply helpful placeholder text and optional icon), "
+        "CheckBox (unchecked, checked), "
+        "ChoicePicker (chips, radio, multi; supply 2 to 12 strings in options), "
+        "Slider (default, percent), "
+        "Button (primary, secondary, outline, ghost, link). "
+        "Leave unused placeholder/icon as \"\" and unused options/children as []. "
+        "Composition guidelines: "
+        "1) Never nest a bordered card/panel inside another card/panel redundantly; use form or plain inside card/glass/Tabs. "
+        "2) For login & registration screens, use a Split (feature) with a hero gradient brand showcase on the left (Badge, display Text, Image aurora/security, and 2-3 Icon feature rows) and a glass/card panel on the right containing real interactive Tabs ('Sign in' and 'Sign up' in the user's language), each with its own form Stack, placeholder-equipped TextFields, between Stack for Remember me + Modal/link Forgot password, one clear primary Button, a labeled Divider, and outline social Buttons. "
+        "3) Use concise, natural screen copy in the user's language and put brief design rationale in note.";
     const auto& latest = baseline.Value().model_value;
     const auto* previous = latest ? Property(*latest, "document") : nullptr;
     const auto* base = latest ? Property(*latest, "base") : nullptr;
-    if (previous) prompt += "\nRevise this approved design according to the request. Keep the IDs of retained controls.\n" + Document(*previous).dump();
-    const auto schema = DesignSchema();
+    if (previous && redesign) {
+      prompt += "\nCreate a different design concept from the original brief. Change the layout and visual hierarchy, keeping the requested capabilities.\n" +
+          Document(*Property(*previous, "brief")).dump();
+    } else if (previous) {
+      if (!target.empty()) prompt += "\nApply the feedback only inside component " + target +
+          " and its descendants. Keep its existing placement unless removing it. Preserve all other components, their order, title and brief.";
+      prompt += "\nRevise this design according to the request. Keep the IDs of retained controls.\n" + Document(*previous).dump();
+    }
+    const auto schema = DesignSurfaceSchema();
     auto model = co_await run.CompleteAsync({.instruction = prompt, .output_schema = schema});
     if (!model.Succeeded()) co_return Completion::Failure(model.Error());
-    auto verified = VerifyGeneratedDesign(model.Value().structured);
+    auto verified = VerifyDesignFeedback(model.Value().structured, previous, target);
     if (!verified.Succeeded()) {
       prompt += std::string(DesignCorrectionPrefix) + verified.Error().message +
           ". Preserve the requirements and valid node IDs. Return the complete corrected document.";
       model = co_await run.CompleteAsync({.instruction = std::move(prompt), .output_schema = schema});
       if (!model.Succeeded()) co_return Completion::Failure(model.Error());
-      verified = VerifyGeneratedDesign(model.Value().structured);
+      verified = VerifyDesignFeedback(model.Value().structured, previous, target);
       if (!verified.Succeeded()) co_return Completion::Failure(verified.Error());
     }
     prepared = JsonValue{JsonValue::Object{
-        {"document", *model.Value().structured}, {"base", base ? *base : JsonValue{}}}};
-    auto saved = co_await run.SaveCheckpointAsync({.stage = std::string(DesignReview), .schema_version = 1, .state = prepared});
+        {"document", *model.Value().structured}, {"base", base && !redesign ? *base : JsonValue{}}}};
+    auto saved = co_await run.SaveCheckpointAsync({
+        .stage = std::string(review ? DesignReview : publish_stage), .schema_version = 1, .state = prepared});
     if (!saved.Succeeded()) co_return Completion::Failure(saved.Error());
   }
-  auto approval = co_await run.RequestInputAsync(Stage(run, "review"), {
-      .title = "Review design",
-      .schema = {Value(Json{{"const", true}})},
-      .presentation = JsonValue{JsonValue::Object{{"kind", JsonValue{std::string(DesignReview)}},
-          {"design", *Property(prepared, "document")}, {"base", *Property(prepared, "base")}}}});
-  if (!approval.Succeeded()) co_return Completion::Failure(approval.Error());
-  auto decision = co_await run.WaitForInputAsync(std::get<kit::InputRequested>(approval.Value().outcome).id);
-  if (!decision.Succeeded()) co_return Completion::Failure(decision.Error());
-  if (decision.Value().state != kit::InteractionState::Submitted) {
-    co_return Fail<kit::RunCompletion>(kit::ErrorCode::AlreadyClosed, "Design review closed");
+  if (review) {
+    auto approval = co_await run.RequestInputAsync(Stage(run, "review"), {
+        .title = "Review design",
+        .schema = {Value(Json{{"const", true}})},
+        .presentation = JsonValue{JsonValue::Object{{"kind", JsonValue{std::string(DesignReview)}},
+            {"design", *Property(prepared, "document")}, {"base", *Property(prepared, "base")}}}});
+    if (!approval.Succeeded()) co_return Completion::Failure(approval.Error());
+    auto decision = co_await run.WaitForInputAsync(std::get<kit::InputRequested>(approval.Value().outcome).id);
+    if (!decision.Succeeded()) co_return Completion::Failure(decision.Error());
+    if (decision.Value().state != kit::InteractionState::Submitted) {
+      co_return Fail<kit::RunCompletion>(kit::ErrorCode::AlreadyClosed, "Design review closed");
+    }
   }
   auto saved = co_await Invoke(run, "publish", {PublishDesign, std::move(prepared)});
   if (!saved.Succeeded()) co_return Completion::Failure(saved.Error());
@@ -664,7 +684,8 @@ kit::Async<kit::RunCompletion> RunDesign(kit::RunContext run, kit::RunInput inpu
       co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidState, "Design reply is waiting for confirmation");
     }
   }
-  co_return Completion::Success({.summary = "Design approved", .artifacts = {artifact}});
+  const auto resources = huxerui::UseService<huxerui::Resources>();
+  co_return Completion::Success({.summary = resources->GetString(::app::strings::ui_design_ready), .artifacts = {artifact}});
 }
 
 } // namespace agentkit_preview

@@ -9,34 +9,43 @@ inline const huxerui::agentkit::AgentId DesignAgent{"preview.design"};
 inline const huxerui::agentkit::ToolId ReadDesign{"preview.design.read"};
 inline const huxerui::agentkit::ToolId PublishDesign{"preview.design.publish"};
 inline constexpr std::string_view DesignReview = "design.review";
+inline constexpr std::string_view DesignFeedback = "ganwork.design.feedback";
+inline constexpr std::string_view DesignRedesign = "ganwork.design.redesign";
 inline constexpr std::string_view DesignArtifactType = "design/board+json";
+inline constexpr std::string_view DesignArtifactPrefix = "preview-design-a2ui-";
 inline constexpr std::string_view DesignBriefPrefix = "Design a polished product screen for this brief:\n";
 inline constexpr std::string_view DesignCorrectionPrefix = "\nCorrect the previous design. Validation failed: ";
+
+struct DesignTheme {
+  std::string appearance = "auto";
+  std::string palette = "brand";
+  std::string accent;
+  std::string accent_secondary;
+  bool operator==(const DesignTheme&) const = default;
+};
 
 struct DesignNode {
   std::string id;
   std::string kind;
   std::string label;
   std::string note;
-  int x;
-  int y;
-  int width;
-  int height;
+  std::string variant;
+  std::vector<std::string> children;
+  std::string placeholder;
+  std::string icon;
+  std::vector<std::string> options;
   bool operator==(const DesignNode&) const = default;
 };
 
 struct DesignBoard {
   std::string title;
   std::string brief;
-  int width;
-  int height;
   std::vector<DesignNode> nodes;
+  std::string surface;
+  DesignTheme theme;
 };
 
-huxerui::agentkit::JsonSchema DesignSchema();
-huxerui::agentkit::JsonValue SampleDesign(std::string title);
 huxerui::agentkit::AgentResult<DesignBoard> ParseDesign(const huxerui::agentkit::JsonValue& document);
-huxerui::View DesignArtboard(std::shared_ptr<const DesignBoard> board, std::string highlighted, float height = 340.0F);
 std::optional<huxerui::View> RenderDesignArtifact(const huxerui::agentkit::ArtifactPreview& preview);
 huxerui::agentkit::ArtifactStore WithDesignArtifacts(huxerui::agentkit::ArtifactStore fallback, huxerui::File directory);
 bool HasDesignTargets(const std::vector<huxerui::agentkit::TargetBaseline>& targets);

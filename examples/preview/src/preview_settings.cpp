@@ -653,18 +653,20 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
     };
     std::vector<View> rows{SettingsRow(::app::strings::ui_execution_mode, ::app::strings::ui_execution_mode_help,
         std::move(access), stack_fields, colors)};
-    rows.push_back(SettingsRow(::app::strings::ui_authorized_directories, ::app::strings::ui_authorized_directories_help,
-        Row{ProvideEnvironment(secondary, Button(::app::strings::ui_add_directory).OnClick(add_directory)
-            .With(Enabled(!busy.Get() && draft->file_access.directories.size() < 64)).Key("settings-add-authorized-directory"))},
-        stack_fields, colors));
-    for (const auto& directory : draft->file_access.directories) {
-      rows.push_back(Row{Text(directory).LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow(), Tooltip(directory)),
-          ProvideEnvironment(secondary, Button(::app::strings::ui_revoke_directory).OnClick([draft, directory] {
-            auto value = draft.Get();
-            std::erase(value.file_access.directories, directory);
-            draft = std::move(value);
-          }).With(Enabled(!busy.Get())))}
-          .With(Padding(EdgeInsets::Symmetric(0.0F, 8.0F)), Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)).Key(directory));
+    if (draft->file_access.mode != PermissionMode::FullAccess) {
+      rows.push_back(SettingsRow(::app::strings::ui_authorized_directories, ::app::strings::ui_authorized_directories_help,
+          Row{ProvideEnvironment(secondary, Button(::app::strings::ui_add_directory).OnClick(add_directory)
+              .With(Enabled(!busy.Get() && draft->file_access.directories.size() < 64)).Key("settings-add-authorized-directory"))},
+          stack_fields, colors));
+      for (const auto& directory : draft->file_access.directories) {
+        rows.push_back(Row{Text(directory).LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow(), Tooltip(directory)),
+            ProvideEnvironment(secondary, Button(::app::strings::ui_revoke_directory).OnClick([draft, directory] {
+              auto value = draft.Get();
+              std::erase(value.file_access.directories, directory);
+              draft = std::move(value);
+            }).With(Enabled(!busy.Get())))}
+            .With(Padding(EdgeInsets::Symmetric(0.0F, 8.0F)), Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)).Key(directory));
+      }
     }
     content.push_back(SettingsPanel(std::move(rows), colors).Key("settings-file-access"));
     break;

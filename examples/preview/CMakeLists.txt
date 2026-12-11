@@ -55,6 +55,8 @@ huxerui_use_library(ganwork
         TARGET HuxerUI::AgentKit
         PATH "${CMAKE_CURRENT_SOURCE_DIR}/../.."
 )
+include(cmake/A2ui.cmake)
+agentkit_preview_link_a2ui(ganwork)
 if (NOT HUXERUI_LIBRARY_GRAPH_ONLY)
     target_link_libraries(ganwork PRIVATE HuxerUI::Markdown nlohmann_json::nlohmann_json)
     if (WIN32)

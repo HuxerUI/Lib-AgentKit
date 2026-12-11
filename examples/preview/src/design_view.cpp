@@ -3,11 +3,13 @@
 #include <app_resources.h>
 
 #include "design.h"
+#include "design_surface.h"
 #include "code_tools.h"
 #include "code_workflow.h"
 #include "presentation_view.h"
 #include "preview_theme.h"
 #include "preview_settings.h"
+#include "preview_json.h"
 #include "workspace_evidence.h"
 
 #include <huxerui/huxerui.h>
@@ -106,147 +108,16 @@ View ReviewDesignImpact(std::shared_ptr<kit::AgentRuntime> runtime, std::shared_
       PreviewChat(target->owner, std::move(options))));
 }
 
-struct ArtboardSize { using Value = Size; };
-struct ArtboardNodeBounds { using Value = Rect; };
-struct ArtboardFitWidth { using Value = bool; };
-
-Rect DesignBounds(const DesignNode& node) {
-  return {static_cast<float>(node.x), static_cast<float>(node.y), static_cast<float>(node.width), static_cast<float>(node.height)};
-}
-
-class ArtboardLayout final : public Layout<ArtboardLayout> {
-public:
-  using Layout::Layout;
-
-  static LayoutResult Measure(LayoutContext& context, ViewNode& node, Constraints constraints) {
-    const auto natural = *node.LayoutValue<ArtboardSize>();
-    const float fit = std::min(constraints.max_width / natural.width, constraints.max_height / natural.height);
-    const bool scale_up = node.LayoutValueOr<ArtboardFitWidth>(false) && constraints.HasBoundedWidth();
-    const float scale = scale_up ? fit : std::min(1.0F, fit);
-    const Size board{natural.width * scale, natural.height * scale};
-    const auto size = constraints.Constrain(board);
-    const Point origin{(size.width - board.width) / 2, (size.height - board.height) / 2};
-    auto result = LayoutResult{}.SetSize(size);
-    for (std::size_t i = 0; i < node.ChildCount(); ++i) {
-      auto& child = node.ChildAt(i);
-      const auto bounds = child.LayoutValueOr<ArtboardNodeBounds>({0, 0, natural.width, natural.height});
-      const auto width = bounds.width * scale;
-      const auto height = bounds.height * scale;
-      context.Measure(child, {.min_width = width, .max_width = width, .min_height = height, .max_height = height});
-      result.Place(child, {origin.x + bounds.x * scale, origin.y + bounds.y * scale});
-    }
-    return result;
-  }
-};
-
-std::vector<const DesignNode*> DesignPaintOrder(const DesignBoard& board) {
-  std::vector<const DesignNode*> ordered;
-  for (const auto& node : board.nodes) ordered.push_back(&node);
-  std::ranges::stable_sort(ordered, std::greater{}, [](const auto* node) {
-    return node->kind == "card" ? node->width * node->height : 0;
-  });
-  return ordered;
-}
-
-void PaintDesignNode(PaintContext& paint, const DesignNode& node, Rect bounds, float scale, const DesignNode* main_action) {
-  const auto ink = Color::Rgb(23, 34, 53);
-  const auto muted = Color::Rgb(77, 92, 112);
-  const auto accent = Color::Rgb(39, 76, 171);
-  const auto edge = Color::Rgb(207, 216, 230);
-  const auto white = Color::White();
-  const auto corners = CornerRadii{8.0F * scale};
-  if (node.kind == "card") {
-    const auto radius = CornerRadii{14.0F * scale};
-    paint.DrawShadow(bounds, Color::Rgb(38, 54, 86, 0.12F), {}, 18.0F * scale, 0, radius);
-    paint.DrawRect(bounds, white, radius);
-    paint.DrawBorder(bounds, edge, {.width = scale}, radius);
-    return;
-  }
-  const bool primary = &node == main_action;
-  const bool link = node.kind == "link" || (node.kind == "button" && !primary && main_action &&
-      node.height * 5 < main_action->height * 4);
-  const bool secondary = node.kind == "secondary_button" || (node.kind == "button" && !primary && !link);
-  const bool field = node.kind == "field";
-  const bool heading = node.kind == "heading";
-  const bool caption = node.kind == "caption";
-  const bool toggle = node.kind == "toggle";
-  const bool checkbox = node.kind == "checkbox";
-  const bool boxed = primary || secondary || field;
-  if (boxed) {
-    paint.DrawRect(bounds, primary ? accent : field ? Color::Rgb(250, 252, 255) : white, corners);
-    if (!primary) paint.DrawBorder(bounds, edge, {.width = scale}, corners);
-  }
-  float inset = boxed ? std::min(bounds.width * 0.12F, 14.0F * scale) : 0.0F;
-  if (toggle || checkbox) {
-    const auto size = std::min(bounds.height * 0.65F, 18.0F * scale);
-    const Rect indicator{bounds.x, bounds.y + (bounds.height - size) / 2, size * (toggle ? 1.8F : 1.0F), size};
-    const auto radius = CornerRadii{toggle ? size / 2 : size * 0.22F};
-    paint.DrawRect(indicator, toggle ? Color::Rgb(225, 231, 240) : white, radius);
-    paint.DrawBorder(indicator, edge, {.width = scale}, radius);
-    if (toggle) paint.DrawCircle({indicator.x + size / 2, indicator.y + size / 2}, size * 0.35F, white);
-    inset = indicator.width + 9.0F * scale;
-  }
-  const Rect text{bounds.x + inset, bounds.y, bounds.width - inset * (boxed ? 2.0F : 1.0F), bounds.height};
-  if (text.IsEmpty()) return;
-  const auto nominal = (heading ? 32.0F : caption ? 13.0F : 15.0F) * scale;
-  const auto font = Font::System(std::min(nominal, text.height / 1.36F)).WithWeight(
-      heading ? FontWeight::Bold : caption || primary || secondary || link ? FontWeight::SemiBold : FontWeight::Regular);
-  paint.PushClip(bounds);
-  paint.DrawText(text, node.label, {font, primary ? white : link || secondary ? accent : heading ? ink : muted},
-      {.align = primary || secondary ? TextAlign::Center : TextAlign::Leading, .vertical_align = TextVerticalAlign::Center});
-  paint.PopClip();
-}
-
-View RenderArtboard(std::shared_ptr<const DesignBoard> board, std::string highlighted, std::optional<float> height,
-    std::function<void(std::string)> select) {
-  const Size natural{static_cast<float>(board->width), static_cast<float>(board->height)};
-  const auto order = DesignPaintOrder(*board);
-  std::vector<View> layers{Canvas([board, order, natural, highlighted = std::move(highlighted)](PaintContext& paint, Size size) {
-    const float scale = size.width / natural.width;
-    if (scale <= 0.0F) return;
-    const Rect surface{0, 0, size.width, size.height};
-    paint.DrawRect(surface, Color::Rgb(240, 244, 251), CornerRadii{10.0F});
-    paint.PushClip(surface, CornerRadii{10.0F});
-    const DesignNode* main_action = nullptr;
-    for (const auto& node : board->nodes) {
-      if (node.kind == "button" && (!main_action || node.width * node.height > main_action->width * main_action->height))
-        main_action = &node;
-    }
-    std::optional<Rect> selected;
-    for (const auto* node : order) {
-      const auto area = DesignBounds(*node);
-      const Rect bounds{area.x * scale, area.y * scale, area.width * scale, area.height * scale};
-      PaintDesignNode(paint, *node, bounds, scale, main_action);
-      if (node->id == highlighted) selected = bounds;
-    }
-    if (selected) paint.DrawBorder(*selected, Color::Rgb(91, 122, 207), {.width = 1.5F}, CornerRadii{5.0F});
-    paint.PopClip();
-  }).Key("design-artboard-paint")};
-  if (select) {
-    for (const auto* node : order) {
-      layers.push_back(Column{}.OnClick([select, id = node->id] { select(id); })
-          .With(PointerCursor(PointerCursorKind::Hand), Semantics{.hidden = true})
-          .LayoutValue<ArtboardNodeBounds>(DesignBounds(*node)).Key("design-hit/" + node->id));
-    }
-  }
-  auto artboard = ArtboardLayout(std::move(layers)).LayoutValue<ArtboardSize>(natural)
-      .LayoutValue<ArtboardFitWidth>(!height).With(Semantics{.label = ::app::strings::ui_design_artboard});
-  return height ? std::move(artboard).With(Frame{.max_height = *height}) : std::move(artboard);
-}
-
 } // namespace
 
-View DesignArtboard(std::shared_ptr<const DesignBoard> board, std::string highlighted, float height) {
-  return RenderArtboard(std::move(board), std::move(highlighted), height, {});
-}
-
 std::optional<View> RenderDesignArtifact(const kit::ArtifactPreview& preview) {
-  if (!preview.artifact.id.value.starts_with("preview-design-") || !preview.structured) return {};
+  if (!preview.artifact.id.value.starts_with(DesignArtifactPrefix) || !preview.structured) return {};
   auto verified = ParseDesign(*preview.structured);
   if (!verified.Succeeded()) return Text(verified.Error().message);
   auto board = std::make_shared<const DesignBoard>(std::move(verified).Value());
   return ScrollView(Column{Text(board->title, TextRole::Title), Text(board->brief),
-      DesignArtboard(board, {}).Key("design-source-artboard")}.With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch)))
+      RenderDesignSurface(board, {}, std::nullopt).Key("design-source-artboard")}
+      .With(Spacing(14.0F), CrossAlign(CrossAxisAlignment::Stretch)))
       .With(Grow(), ScrollBar());
 }
 
@@ -270,6 +141,101 @@ View DesignReviewButton(std::function<void(ViewHandle)> open) {
 View DesignImpactButton(StringVariant label, std::function<void(ViewHandle)> open) {
   const auto origin = UseViewHandle();
   return Button(std::move(label)).With(origin).OnClick([open, origin] { open(origin); });
+}
+
+[[huxerui::composable]]
+View InlineDesign(kit::ArtifactRef ref, std::shared_ptr<kit::Conversation> conversation, kit::Revision access,
+    bool latest, std::function<void(ViewHandle)> open) {
+  using namespace ::app::strings;
+  const auto tasks = UseTaskScope();
+  const auto origin = UseViewHandle();
+  const auto theme = UseTheme();
+  const auto& colors = theme.colors;
+  const auto loaded = UseState(std::shared_ptr<const DesignBoard>{});
+  const auto feedback = UseState(false);
+  const auto selected = UseState(std::string{});
+  const auto note = UseState(TextEditingValue{});
+  const auto error = UseState(std::string{});
+  const auto busy = UseState(false);
+  Lifecycle([tasks, conversation, ref, loaded, error, selected, feedback] {
+    loaded = nullptr;
+    error = "";
+    selected = "";
+    feedback = false;
+    auto handle = tasks.Launch([conversation, ref, loaded, error]() -> Task<void> {
+      auto preview = co_await conversation->PreviewArtifactAsync(ref);
+      if (!preview.Succeeded()) { error = preview.Error().message; co_return; }
+      if (!preview.Value().structured) { error = "Design version has no artboard."; co_return; }
+      auto board = ParseDesign(*preview.Value().structured);
+      if (!board.Succeeded()) { error = board.Error().message; co_return; }
+      loaded = std::make_shared<const DesignBoard>(std::move(board).Value());
+    });
+    return [handle] { handle.Cancel(); };
+  }, conversation, ref, access);
+  const auto submit = [tasks, conversation, ref, selected, note, error, busy, feedback](bool redraw) {
+    if (busy.Get()) return;
+    const auto part = redraw ? std::string{} : selected.Get();
+    const auto text = redraw ? std::string{} : note->text;
+    if (!redraw && text.find_first_not_of(" \r\n\t") == std::string::npos) return;
+    busy = true;
+    error = "";
+    tasks.Launch([conversation, ref, part, text, redraw, busy, error, feedback, note, selected]() -> Task<void> {
+      auto sent = co_await conversation->DispatchArtifactActionAsync(kit::NewCommandId(),
+          {ref, std::string(redraw ? DesignRedesign : DesignFeedback), DecodeJson({{"text", text}, {"part", part}})});
+      busy = false;
+      if (!sent.Succeeded()) { error = sent.Error().message; co_return; }
+      feedback = false;
+      note = TextEditingValue{};
+      selected = "";
+    });
+  };
+  const auto board = loaded.Get();
+  std::vector<View> children;
+  if (board) {
+    children.push_back(Row{
+        Image(::app::images::design).Tint(colors.primary).With(Frame{.width = 16.0F, .height = 16.0F}),
+        Text(board->title, TextRole::Title).LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow()),
+        Text(StringVariant::Format(ui_version_0, ref.version), TextRole::Label),
+    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
+    children.push_back(RenderDesignSurface(board, feedback.Get() ? selected.Get() : std::string{}, std::nullopt,
+        feedback.Get() ? std::function<void(std::string)>{[selected](std::string id) { selected = std::move(id); }}
+                       : std::function<void(std::string)>{}));
+    const auto quiet = PreviewSecondaryButton(UseEnvironment<ButtonStyle>(), colors);
+    std::vector<View> actions;
+    if (latest && !feedback.Get())
+      actions.push_back(Button(ui_design_feedback).OnClick([feedback] { feedback = true; }).Key("design-feedback"));
+    actions.push_back(Button(ui_design_redesign).OnClick([submit] { submit(true); })
+        .With(Enabled(!busy.Get())).Key("design-redesign"));
+    const auto details_key = "artifact-review-action/Review artifact v" + std::to_string(ref.version);
+    actions.push_back(Button(ui_design_open).OnClick([open, origin] { open(origin); })
+        .With(Semantics{.identifier = details_key}).Key(details_key));
+    children.push_back(ProvideEnvironment(quiet, Flow(std::move(actions)).With(Spacing(8.0F))));
+    if (latest && feedback.Get()) {
+      std::vector<std::pair<std::string, StringVariant>> scopes{{"", ui_design_whole}};
+      for (const auto& node : board->nodes) {
+        const auto label = (node.kind == "Stack" || node.kind == "Split" || node.kind == "Tabs" || node.kind == "Modal")
+            ? ui_design_region_label : ui_design_component_label;
+        scopes.emplace_back(node.id, StringVariant::Format(label, node.label.empty() ? node.id : node.label));
+      }
+      const auto found = std::ranges::find(scopes, selected.Get(), &decltype(scopes)::value_type::first);
+      const auto index = found == scopes.end() ? 0U : static_cast<std::size_t>(found - scopes.begin());
+      children.push_back(Select(scopes, index, [](const auto& scope) { return Text(scope.second); })
+          .Label(ui_design_feedback_target).OnChanged([selected, scopes](std::size_t item) { selected = scopes.at(item).first; })
+          .Key("design-feedback-target"));
+      children.push_back(TextField(note.Get()).Label(ui_design_feedback_text).Variant(TextFieldVariant::Outlined)
+          .LineLimits(TextFieldLineLimits::MultiLine(2, 4)).OnChanged([note](const auto& text) { note = text; })
+          .Key("design-feedback-text"));
+      children.push_back(Row{Spacer(), ProvideEnvironment(quiet,
+          Button(ui_cancel).OnClick([feedback, selected, note] { feedback = false; selected = ""; note = TextEditingValue{}; })),
+          ProvideEnvironment(PreviewPrimaryButton(quiet, colors), Button(ui_design_send_feedback).OnClick([submit] { submit(false); })
+              .With(Enabled(!busy.Get() && note->text.find_first_not_of(" \r\n\t") != std::string::npos)).Key("design-feedback-send")),
+      }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
+    }
+  }
+  if (!error->empty()) children.push_back(Text(error.Get(), TextRole::Label));
+  else if (!board) children.push_back(Text(ui_reading_the_source_version, TextRole::Label));
+  return Column(std::move(children)).With(origin, Spacing(9.0F), Padding(12.0F), CrossAlign(CrossAxisAlignment::Stretch),
+      CornerRadius(10.0F), Border{colors.outline}, Background(colors.surface)).Key("design-inline");
 }
 
 class DesignReviewColumns final : public Layout<DesignReviewColumns> {
@@ -351,9 +317,10 @@ View DesignDetails(const ReviewedDesign& design, const std::vector<kit::Artifact
     const bool active = node.id == selected;
     const auto activate = [select, id = node.id] { select(id); };
     nodes.push_back(Row{
-        Image(node.kind == "card" ? ::app::images::layers : ::app::images::design).Tint(colors.on_surface_variant)
+        Image((node.kind == "Stack" || node.kind == "Split" || node.kind == "Tabs" || node.kind == "Modal") ?
+            ::app::images::layers : ::app::images::design).Tint(colors.on_surface_variant)
             .With(Frame{.width = 13.0F, .height = 13.0F}),
-        Text(node.label).Style({Font::System(12.0F).WithWeight(active ? FontWeight::SemiBold : FontWeight::Regular),
+        Text(node.label.empty() ? node.id : node.label).Style({Font::System(12.0F).WithWeight(active ? FontWeight::SemiBold : FontWeight::Regular),
             active ? colors.on_primary_container : colors.on_surface})
             .LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow()),
     }.OnClick(activate).On<ViewEvents::KeyDown>([activate](const KeyEvent& event) {
@@ -385,7 +352,7 @@ View DesignDetails(const ReviewedDesign& design, const std::vector<kit::Artifact
   if (source_actions) inspector.push_back(ProvideEnvironment(quiet, std::move(*source_actions)));
   if (inspect) inspector.push_back(ProvideEnvironment(quiet, Button(::app::strings::ui_inspect_impact).OnClick(std::move(inspect))));
   details.push_back(DesignReviewColumns{
-      RenderArtboard(design.board, selected, std::nullopt, select).With(Padding(14.0F), CornerRadius(10.0F),
+      RenderDesignSurface(design.board, selected, std::nullopt, select).With(Padding(14.0F), CornerRadius(10.0F),
           Border{colors.outline}, Background(colors.surface_container_low)).Key("design-review-artboard"),
       Column(std::move(inspector)).With(Spacing(8.0F), Padding(10.0F), CrossAlign(CrossAxisAlignment::Stretch),
           CornerRadius(10.0F), Border{colors.outline}, Background(colors.surface_container)).Key("design-inspector"),
@@ -612,7 +579,7 @@ View DesignChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr
   std::vector<kit::ArtifactRef> versions;
   if (current) {
     for (const auto& artifact : current->artifacts) {
-      if (!artifact.id.value.starts_with("preview-design-")) continue;
+      if (!artifact.id.value.starts_with(DesignArtifactPrefix)) continue;
       if (review->artifact && artifact.id != review->artifact->id) continue;
       versions.push_back(artifact);
     }
@@ -625,6 +592,22 @@ View DesignChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr
     return fallback ? fallback(item, std::move(session), draft) : std::nullopt;
   };
   if (options.review_only) return PreviewChat(conversation, std::move(options));
+  options.render_block = [snapshot, open, source_focus, fallback = base_options.render_block](const kit::Message& message,
+      const kit::ContentBlock& block, std::shared_ptr<kit::Conversation> session) -> std::optional<View> {
+    const auto* artifact = std::get_if<kit::ArtifactBlock>(&block.body);
+    if (!artifact || !artifact->artifact.id.value.starts_with(DesignArtifactPrefix) || message.author == kit::MessageAuthor::User)
+      return fallback ? fallback(message, block, std::move(session)) : std::nullopt;
+    const auto current = snapshot.Get();
+    if (!current) return {};
+    const auto latest = std::ranges::none_of(current->artifacts, [&](const auto& ref) {
+      return ref.id == artifact->artifact.id && ref.version > artifact->artifact.version;
+    });
+    return InlineDesign(artifact->artifact, std::move(session), current->access_revision, latest,
+        [open, source_focus, ref = artifact->artifact](ViewHandle origin) {
+          source_focus = origin;
+          open(ref);
+        }).Key("design-inline/" + artifact->artifact.id.value + "/" + std::to_string(artifact->artifact.version));
+  };
   options.open_artifact_review = [show_published, source_focus, request_id, impact, impact_message,
       fallback = base_options.open_artifact_review](const kit::ArtifactPreview& item, std::optional<ViewHandle> origin) {
     if (item.type != DesignArtifactType) return fallback && fallback(item, std::move(origin));

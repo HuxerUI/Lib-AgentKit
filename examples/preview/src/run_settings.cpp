@@ -359,9 +359,8 @@ StringResource PermissionLabel(PermissionMode mode) {
   return ::app::strings::ui_ask;
 }
 
-kit::PolicyDecision RouteToolReview(const kit::PolicyRequest& request, PermissionMode mode, bool needs_approval, bool requires_human) {
+kit::PolicyDecision RouteToolReview(const kit::PolicyRequest& request, PermissionMode mode, bool needs_approval) {
   using kit::AccessDecision;
-  if (requires_human) return {AccessDecision::RequireConfirmation, {}};
   if (!needs_approval || mode == PermissionMode::FullAccess) return {AccessDecision::Allow, {}};
   if (mode == PermissionMode::AutoReview && request.invocation && ReviewableTool(*request.invocation))
     return {AccessDecision::AllowReview, {}};

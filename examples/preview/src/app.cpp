@@ -9,6 +9,7 @@
 #include "code_workflow.h"
 #include "conversation_collaboration.h"
 #include "design.h"
+#include "design_surface.h"
 #include "fork_review_view.h"
 #include "goal_view.h"
 #include "general_workflow.h"
@@ -159,38 +160,33 @@ public:
         if (!data.is_object()) co_return kit::AgentResult<std::unique_ptr<kit::ModelTurnStream>>::Failure({
             .code = kit::ErrorCode::InvalidArgument, .message = "Supply chart categories and values as JSON in local preview"});
         events = {kit::ModelStructuredOutput{agentkit_preview::DecodeJson(data)}};
-      } else if (fields && fields->contains("nodes")) {
+      } else if (fields && fields->contains("components")) {
         constexpr auto marker = agentkit_preview::DesignBriefPrefix;
         if (latest.starts_with(marker)) {
           const auto brief = latest.substr(marker.size());
           topic = brief.substr(0, brief.find('\n'));
         }
         const bool release = topic.starts_with("Workspace release:");
-        auto draft = agentkit_preview::SampleDesign(release ? "Settings" : topic);
+        auto draft = agentkit_preview::SampleDesignSurface(topic, release);
 #if defined(AGENTKIT_PREVIEW_TEST)
+        if (topic == "Label this field Workspace theme" &&
+            latest.find("Apply the feedback only inside component theme ") != std::string::npos) {
+          const auto begin = latest.find("\n{\"brief\"");
+          if (begin != std::string::npos) {
+            const auto end = latest.find('\n', begin + 1);
+            auto surface = nlohmann::json::parse(latest.substr(begin + 1, end - begin - 1));
+            for (auto& node : surface.at("components")) {
+              if (node.at("id") == "theme") node["label"] = "Workspace theme";
+            }
+            draft = agentkit_preview::DecodeJson(surface);
+          }
+        }
         if (topic == "Settings wireframe" && latest.find(agentkit_preview::DesignCorrectionPrefix) == std::string::npos) {
-          auto& nodes = std::get<kit::JsonValue::Array>(std::get<kit::JsonValue::Object>(draft.value).at("nodes").value);
-          std::get<kit::JsonValue::Object>(nodes.at(2).value).at("y") = kit::JsonValue{std::int64_t{45}};
+          auto surface = agentkit_preview::EncodeJson(draft);
+          surface["components"][0]["children"].push_back("root");
+          draft = agentkit_preview::DecodeJson(surface);
         }
 #endif
-        if (release) {
-          auto& nodes = std::get<kit::JsonValue::Array>(std::get<kit::JsonValue::Object>(draft.value).at("nodes").value);
-          auto update = [&](std::string_view original, std::string_view id, std::string_view label, std::string_view note) {
-            for (auto& value : nodes) {
-              auto& node = std::get<kit::JsonValue::Object>(value.value);
-              if (std::get<std::string>(node.at("id").value) != original) continue;
-              node.at("id") = kit::JsonValue{std::string(id)};
-              node.at("label") = kit::JsonValue{std::string(label)};
-              node.at("note") = kit::JsonValue{std::string(note)};
-              break;
-            }
-          };
-          update("heading", "heading", "Settings", "Name the workspace settings screen.");
-          update("appearance", "product", "Product mode", "Group the mode and its description.");
-          update("theme", "description", "Manage the settings used by this workspace.", "Explain what the setting changes.");
-          update("contrast", "mode", "Enabled", "Track whether the current product mode is enabled.");
-          update("appearance-title", "product-title", "Product mode", "");
-        }
         events = {kit::ModelStructuredOutput{std::move(draft)}};
       } else if (latest.starts_with("Create a one-slide outline of the supplied report:\n")) {
         auto report = latest.substr(latest.find('\n') + 1);
@@ -218,12 +214,14 @@ public:
                    const auto* entry = std::get_if<kit::ModelContent>(&item);
                    const auto* text = entry ? std::get_if<std::string>(&entry->body) : nullptr;
                    return entry && entry->role == kit::ModelContent::Role::Context && text &&
-                       text->find("design/board+json") != std::string::npos && text->find("\"nodes\"") != std::string::npos;
+                       text->find(agentkit_preview::DesignArtifactType) != std::string::npos &&
+                       text->find("\"components\"") != std::string::npos;
                  }); design != request.items.end()) {
         const auto& serialized = std::get<std::string>(std::get<kit::ModelContent>(*design).body);
         const auto document = nlohmann::json::parse(serialized.substr(serialized.rfind('\n') + 1));
         std::vector<std::string> labels;
-        for (const auto& node : document.at("nodes")) {
+        for (const auto& node : document.at("components")) {
+          if (node.at("id") == "root") continue;
           labels.push_back(node.at("label").get<std::string>());
           if (labels.size() == 6) break;
         }
@@ -1338,7 +1336,9 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
             request.operation != kit::JsonValue{}) {
           co_return kit::AgentResult<kit::PolicyDecision>::Success({kit::AccessDecision::RequireConfirmation, {}});
         }
-        if (request.capability == kit::Capability::ReworkArtifact && request.plan)
+        const auto permissions = local_files->Current();
+        if (request.capability == kit::Capability::ReworkArtifact && request.plan &&
+            permissions->mode != agentkit_preview::PermissionMode::FullAccess)
           co_return Result::Success({AccessDecision::RequireConfirmation, {}});
         if (request.capability == kit::Capability::UseRunConfiguration && request.agent && request.agent->id == agentkit_preview::CodeAgent &&
             request.run_configuration && request.run_configuration->model == agentkit_preview::DemoModel)
@@ -1374,25 +1374,20 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
         }
         if (request.capability != kit::Capability::ExecuteTool || !request.invocation)
           co_return Result::Success({AccessDecision::Allow, {}});
-        const auto permissions = local_files->Current();
         const auto& call = *request.invocation;
 #ifdef _WIN32
         if (agentkit_preview::IsSshWorkspaceMutation(tool))
-          co_return Result::Success(agentkit_preview::RouteToolReview(request, permissions->mode, true, false));
+          co_return Result::Success(agentkit_preview::RouteToolReview(request, permissions->mode, true));
 #endif
-        const bool requires_human = tool == agentkit_preview::ConfirmPreview ||
-            (agentkit_preview::IsCodePatchTool(tool) && std::ranges::any_of(request.sources, [](const auto& source) {
-              const auto* resource = std::get_if<kit::ResourceRef>(&source.source);
-              return resource && resource->version.starts_with(agentkit_preview::CodeEditorVersionPrefix);
-            }));
-        const bool needs_approval = agentkit_preview::IsLocalFileTool(tool) ? local_files->NeedsApproval(call, *permissions) :
+        const bool needs_approval = agentkit_preview::IsLocalFileTool(tool)
+            ? local_files->NeedsApproval(call, *permissions, workspace ? workspace->NativeFolder() : std::nullopt) :
             tool != agentkit_preview::CollaborationActivity &&
             tool != agentkit_preview::UpdateRunPlan &&
             tool != agentkit_preview::GeneratePresentation && tool != agentkit_preview::ReadCodeFiles && !workspace_read &&
             tool != agentkit_preview::ReadDesign && tool != agentkit_preview::PublishDesign &&
             tool != agentkit_preview::ReadReport && tool != agentkit_preview::PrepareReleaseOutline &&
             tool != agentkit_preview::PublishReportChart;
-        co_return Result::Success(agentkit_preview::RouteToolReview(request, permissions->mode, needs_approval, requires_human));
+        co_return Result::Success(agentkit_preview::RouteToolReview(request, permissions->mode, needs_approval));
       },
       .tool_reviewer = agentkit_preview::MakeToolReviewer(files.exports, std::move(review_model), runtime_ref),
       .tool_resources = [presentations = agentkit_preview::PresentationResources(files, runtime_ref),
@@ -1650,11 +1645,11 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
   Require(agentkit_preview::RegisterDesignTools(registered, designs));
   register_specialist(
       {.ref = {agentkit_preview::DesignAgent, 1}, .display_name = "Design assistant",
-          .instructions = instructions("Design local interface wireframes using the supplied component vocabulary."),
+          .instructions = instructions("Design interactive interface prototypes using the supplied A2UI component vocabulary."),
           .model = selected, .tools = {agentkit_preview::ReadDesign, agentkit_preview::PublishDesign},
           .capabilities = {kit::Capability::ReadGoal, kit::Capability::ReadProject, kit::Capability::ManageTask, kit::Capability::Reply},
           .requires_model = {.text_stream = true, .structured_output = true}},
-      "create or revise an interface wireframe", agentkit_preview::RunDesign);
+      "create or revise an interface prototype", agentkit_preview::RunDesign);
   const auto image_available = [host] {
     const auto service = host.lock();
     if (!service) return false;
@@ -3311,7 +3306,6 @@ View PreviewShell() {
       ? comparison->origin.conversation->Snapshot() : active_snapshot;
   const auto current_folder = heading_snapshot ? heading_snapshot->summary.workspace : workspace_id;
   const auto folder_name = agentkit_preview::WorkspaceDisplayName;
-  const auto workspace_collaboration_menu = UseMenu();
   const auto new_group = [dialogs, service, current_folder, folder_name, workspace_expansion] {
     const auto workspace = current_folder ? service->workspaces->Find(*current_folder) : std::nullopt;
     const auto scope = workspace ? current_folder : std::nullopt;
@@ -3356,28 +3350,6 @@ View PreviewShell() {
       auto folder_row = NavigationAction(std::move(title), open ? NavigationSymbol::Down : NavigationSymbol::Right,
           toggle, true, false, {}, open, 34.0F)
           .With(Tooltip(std::move(tooltip))).Key("workspace/" + entry.id.value);
-      if (folders.size() > 1) {
-        folder_row = std::move(folder_row).On<ViewEvents::ContextMenuRequested>(
-            [workspace_collaboration_menu, service, id = entry.id](Point location) {
-          std::vector<MenuEntry> choices;
-          const auto links = service->navigation->collaboration_links;
-          for (const auto& other : service->workspaces->Folders()) {
-            if (other.id == id) continue;
-            const auto link = agentkit_preview::WorkspaceLink(id, other.id);
-            const bool active = links.contains(link);
-            const auto label = StringVariant::Format(active ? ::app::strings::ui_collaboration_unlink_0 :
-                ::app::strings::ui_collaboration_link_0, agentkit_preview::WorkspaceDisplayName(other));
-            choices.emplace_back(MenuItem(label, [service, link, active] {
-              EditNavigation(service, [link, active](auto& stored) {
-                if (active) stored.collaboration_links.erase(link);
-                else stored.collaboration_links.insert(link);
-                return kit::AgentResult<void>::Success();
-              });
-            }));
-          }
-          if (!choices.empty()) workspace_collaboration_menu.ShowAt(location, std::move(choices));
-        });
-      }
       auto add = agentkit_preview::PreviewChromeAction(::app::images::add, new_label, create, theme)
           .Key("workspace-new/" + entry.id.value);
       std::vector<View> branch{NavigationRowWithAction(std::move(folder_row), std::move(add))};

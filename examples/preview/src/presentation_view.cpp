@@ -167,7 +167,8 @@ View SlideScreenshot(std::shared_ptr<kit::AgentRuntime> runtime, kit::ArtifactRe
   if (const auto picture = screenshot.Get()) {
     std::vector<View> body{Image(picture->image).Fit(ImageFit::Contain).With(Grow(),
         Semantics{.label = std::string(PresentationScreenshotLabel)})};
-    if (picture->selectable) body.push_back(Button(::app::strings::ui_select_implementation_screenshot).OnClick(std::move(select)));
+    if (picture->selectable && select)
+      body.push_back(Button(::app::strings::ui_select_implementation_screenshot).OnClick(std::move(select)));
     return Column(std::move(body)).With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
   }
   return Text(::app::strings::ui_loading_implementation_screenshot, TextRole::Label);
@@ -398,7 +399,8 @@ SlideScene FitSlideText(SlideScene scene, TextMeasurer& measurer) {
 [[huxerui::composable]]
 View VisualPresentationSlide(SlideScene scene, std::optional<PresentationChart> chart,
     std::shared_ptr<kit::AgentRuntime> runtime, std::optional<kit::ArtifactRef> artifact, std::size_t page,
-    std::function<void(std::size_t)> select, std::optional<float> height_limit, std::optional<View> screenshot) {
+    std::function<void(std::size_t)> select, std::optional<float> height_limit, std::optional<View> screenshot,
+    std::string surface_key = "presentation-slide") {
   const auto tasks = UseTaskScope();
   const auto fitted_scene = FitSlideText(scene, UseTextMeasurer());
   const auto temporary = PictureReviewDirectory(UseApplication());
@@ -482,7 +484,7 @@ View VisualPresentationSlide(SlideScene scene, std::optional<PresentationChart> 
   }
   if (scene.screenshot && screenshot)
     elements.push_back(View(*screenshot).LayoutValue<SlideElementBounds>(*scene.screenshot));
-  auto surface = SlideSceneLayout(std::move(elements)).With(ClipChildren{}, CornerRadius(5.0F)).Key("presentation-slide");
+  auto surface = SlideSceneLayout(std::move(elements)).With(ClipChildren{}, CornerRadius(5.0F)).Key(std::move(surface_key));
   View viewport = PresentationViewport{std::move(surface)};
   return height_limit ? std::move(viewport).LayoutValue<SlideHeightLimit>(*height_limit) : std::move(viewport);
 }
@@ -1503,8 +1505,91 @@ View RenderBrowserPresentationExport(const kit::CustomBlock& block, const File& 
 }
 #endif
 
+namespace {
+
+[[huxerui::composable]]
+View InlinePresentation(kit::SessionId session_id, kit::ArtifactRef artifact, std::shared_ptr<kit::Conversation> conversation,
+    std::shared_ptr<kit::AgentRuntime> runtime, kit::Revision access, State<PresentationReviewPages> pages,
+    OpenPresentationLocation open) {
+  const auto tasks = UseTaskScope();
+  const auto theme = UseTheme();
+  const auto preview = UseState(std::shared_ptr<const kit::ArtifactPreview>{});
+  const auto error = UseState(std::string{});
+  Lifecycle([tasks, artifact, conversation, preview, error] {
+    preview = nullptr;
+    error = "";
+    auto load = tasks.Launch([artifact, conversation, preview, error]() -> Task<void> {
+      auto value = co_await conversation->PreviewArtifactAsync(artifact);
+      if (value.Succeeded()) preview = std::make_shared<const kit::ArtifactPreview>(std::move(value).Value());
+      else error = value.Error().message;
+    });
+    return [load] { load.Cancel(); };
+  }, artifact, conversation, access);
+  if (!error->empty()) return Text(error.Get(), TextRole::Label);
+  if (!preview.Get()) return Text(::app::strings::ui_reading_the_source_version, TextRole::Label);
+  if (!preview.Get()->structured) return Text(::app::strings::ui_this_slide_could_not_be_found_in);
+  const auto outline = ReadPresentationOutline(*preview.Get()->structured);
+  if (!outline.Succeeded() || outline.Value().slides.empty()) return Text(::app::strings::ui_this_slide_could_not_be_found_in);
+  const auto version = std::pair{artifact.id, artifact.version};
+  const auto& positions = pages.Get();
+  const auto saved = positions.find(version);
+  const auto page = saved == positions.end() ? 1 : PresentationPartPage(saved->second).value_or(1);
+  const auto size = outline.Value().slides.size();
+  const auto index = std::min(page, size) - 1;
+  const auto choose = [pages, version](std::size_t current) {
+    auto positions = pages.Get();
+    positions.insert_or_assign(version, SlidePart(current));
+    pages = std::move(positions);
+  };
+  const auto& structured = std::get<JsonValue::Object>(preview.Get()->structured->value);
+  const auto screenshot = structured.find("screenshot_page");
+  const bool has_screenshot = screenshot != structured.end() &&
+      screenshot->second == JsonValue{static_cast<std::int64_t>(index + 1)};
+  const auto* chart = ChartFor(outline.Value(), outline.Value().slides[index]);
+  const auto& colors = theme.colors;
+  const auto controls = PresentationNavigationStyle(UseEnvironment<ButtonStyle>(), colors.on_surface_variant);
+  const auto title = preview.Get()->name.empty() ? outline.Value().title : preview.Get()->name;
+  return Column{
+      Row{Image(::app::images::slides).Tint(colors.primary).With(Frame{.width = 16.0F, .height = 16.0F}),
+          Text(title, TextRole::Title).LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow()),
+          Text(StringVariant::Format(::app::strings::ui_version_0, artifact.version), TextRole::Label),
+          PreviewChromeAction(::app::images::open_external,
+              StringVariant::Format(::app::strings::ui_open_presentation, title, artifact.version),
+              [open, session = session_id, artifact, index] { open({session, artifact, SlidePart(index)}); }, theme)
+              .Key("artifact-review-action/Review artifact v" + std::to_string(artifact.version)),
+      }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)).Key("presentation-inline-heading"),
+      VisualPresentationSlide(ComposeSlide(outline.Value(), index, has_screenshot),
+          chart ? std::optional{*chart} : std::nullopt, runtime, artifact, index + 1, {}, 260.0F,
+          has_screenshot ? std::optional<View>{SlideScreenshot(runtime, artifact, index + 1, {})} : std::nullopt,
+          "presentation-inline-slide"),
+      ProvideEnvironment(controls, Row{
+          Button(::app::strings::ui_presentation_inline_previous).OnClick([choose, index] { choose(index - 1); })
+              .With(Enabled(index > 0)).Key("presentation-inline-previous"),
+          Text(std::to_string(index + 1) + " / " + std::to_string(size), TextRole::Label).Key("presentation-inline-counter"),
+          Button(::app::strings::ui_presentation_inline_next).OnClick([choose, index] { choose(index + 1); })
+              .With(Enabled(index + 1 < size)).Key("presentation-inline-next"),
+      }.With(MainAlign{MainAxisAlignment::Center}, Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center))),
+  }.With(CornerRadius(10.0F), Padding(12.0F), Border{colors.outline}, Background(colors.surface),
+      CrossAlign(CrossAxisAlignment::Stretch), Spacing(8.0F)).Key("presentation-inline");
+}
+
+} // namespace
+
 void ConfigurePreviewArtifactReview(kit::AgentChatOptions& options, std::shared_ptr<kit::AgentRuntime> runtime,
     State<PresentationReviewPages> pages, OpenPresentationLocation open, std::shared_ptr<CodeWorkspaces> workspaces) {
+  if (open) {
+    options.render_block = [runtime, pages, open, fallback = options.render_block](const kit::Message& message,
+        const kit::ContentBlock& block, std::shared_ptr<kit::Conversation> session) -> std::optional<View> {
+      const auto* artifact = std::get_if<kit::ArtifactBlock>(&block.body);
+      if (!artifact || !artifact->artifact.id.value.starts_with("presentation:") || message.author == kit::MessageAuthor::User)
+        return fallback ? fallback(message, block, std::move(session)) : std::nullopt;
+      const auto snapshot = session->Snapshot();
+      if (!snapshot || std::ranges::find(snapshot->artifacts, artifact->artifact) == snapshot->artifacts.end() ||
+          HasLaterVersion(*snapshot, artifact->artifact))
+        return fallback ? fallback(message, block, std::move(session)) : std::nullopt;
+      return InlinePresentation(snapshot->summary.id, artifact->artifact, std::move(session), runtime, snapshot->access_revision, pages, open);
+    };
+  }
   options.render_artifact = [pages, runtime, workspaces = std::move(workspaces)](
       const kit::ArtifactPreview& preview, std::shared_ptr<kit::Conversation> session,
       State<kit::AgentChatDraftSources> draft) -> std::optional<View> {

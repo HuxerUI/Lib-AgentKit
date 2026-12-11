@@ -5,6 +5,7 @@
 #include "code_tools.h"
 #include "code_workflow.h"
 #include "design.h"
+#include "design_surface.h"
 #include "general_workflow.h"
 #include "presentation.h"
 #include "presentation_tools.h"
@@ -322,7 +323,7 @@ View CandidateArtifact(const CandidatePreview& preview, const CandidatePreview* 
   if (preview.metadata.name != title) content.push_back(Text(preview.metadata.name, TextRole::Title));
   content.push_back(Text(StringVariant::Format(::app::strings::ui_version_0, preview.metadata.ref.version), TextRole::Label));
   if (preview.board) {
-    content.push_back(DesignArtboard(preview.board, {}, 204.0F));
+    content.push_back(RenderDesignSurface(preview.board, {}, 204.0F));
     if (other && other->board) {
       std::vector<std::string> differences;
       for (const auto& node : preview.board->nodes) {
@@ -330,10 +331,11 @@ View CandidateArtifact(const CandidatePreview& preview, const CandidatePreview* 
         if (found == other->board->nodes.end()) differences.push_back("Only here: " + node.label);
         else if (*found != node) differences.push_back("Different: " + node.label);
       }
-      if (preview.board->width != other->board->width || preview.board->height != other->board->height)
-        differences.push_back("Different artboard size");
-      if (!differences.empty()) {
+      const bool layout_changed = differences.empty() &&
+          (preview.board->surface != other->board->surface || preview.board->theme != other->board->theme);
+      if (!differences.empty() || layout_changed) {
         content.push_back(Text(::app::strings::ui_differences, TextRole::Label));
+        if (layout_changed) content.push_back(Text(::app::strings::ui_design_layout_changed));
         for (auto& line : differences) content.push_back(Text(std::move(line)));
       }
     }

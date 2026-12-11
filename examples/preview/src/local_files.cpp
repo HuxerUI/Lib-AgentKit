@@ -557,7 +557,8 @@ kit::AgentResult<std::string> LocalFileAccess::ResolveTaskDirectory(const kit::R
   return kit::AgentResult<std::string>::Success(TextPath(path.Value()));
 }
 
-bool LocalFileAccess::NeedsApproval(const kit::ToolInvocation& invocation, const LocalFilePermissions& permissions) const {
+bool LocalFileAccess::NeedsApproval(const kit::ToolInvocation& invocation, const LocalFilePermissions& permissions,
+    const std::optional<File>& workspace) const {
   if (invocation.tool.id == choose_directory || invocation.tool.id == task_directory) return false;
   const auto scratch = ResolvePath(TaskDirectory(invocation.run).Path());
   if (scratch.Succeeded() && !invocation.prepared_targets.empty() &&
@@ -570,10 +571,17 @@ bool LocalFileAccess::NeedsApproval(const kit::ToolInvocation& invocation, const
     if (source.Succeeded() && Within(scratch.Value(), source.Value())) return false;
   }
   if (invocation.effect == kit::ToolEffect::Read && !invocation.prepared_targets.empty()) {
+    fs::path workspace_root;
+    if (workspace) {
+      const auto root = LocalDirectory(*workspace);
+      if (root.Succeeded()) workspace_root = fs::u8path(root.Value());
+    }
     const auto covered = std::ranges::all_of(invocation.prepared_targets, [&](const auto& target) {
+      const auto path = fs::u8path(target.target.value);
+      if (!workspace_root.empty() && Within(workspace_root, path)) return true;
       return std::ranges::any_of(permissions.directories, [&](const auto& directory) {
         const auto root = LocalDirectory(File(directory));
-        return root.Succeeded() && Within(fs::u8path(root.Value()), fs::u8path(target.target.value));
+        return root.Succeeded() && Within(fs::u8path(root.Value()), path);
       });
     });
     if (covered) return false;

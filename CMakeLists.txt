@@ -241,6 +241,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
             examples/preview/src/code_workflow.cpp
             examples/preview/src/code_goal.cpp
             examples/preview/src/design.cpp
+            examples/preview/src/design_surface.cpp
             examples/preview/src/design_view.cpp
             examples/preview/src/fork_review_view.cpp
             examples/preview/src/conversation_collaboration.cpp
@@ -279,6 +280,8 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
     endif ()
     agentkit_preview_embed_skills(huxerui_agentkit_preview_tests)
     huxerui_use_library(huxerui_agentkit_preview_tests TARGET HuxerUI::AgentKit)
+    include(examples/preview/cmake/A2ui.cmake)
+    agentkit_preview_link_a2ui(huxerui_agentkit_preview_tests)
     huxerui_add_resources(huxerui_agentkit_preview_tests ROOT "${CMAKE_CURRENT_SOURCE_DIR}/examples/preview/resources" NAMESPACE app)
     get_property(agentkit_preview_test_resources TARGET huxerui_agentkit_preview_tests PROPERTY HUXERUI_RESOURCE_PACKAGE)
     target_compile_definitions(huxerui_agentkit_preview_tests PRIVATE AGENTKIT_PREVIEW_TEST

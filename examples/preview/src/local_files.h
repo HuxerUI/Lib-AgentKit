@@ -30,7 +30,8 @@ public:
 
   std::shared_ptr<huxerui::FilePicker> DirectoryPicker() const;
 
-  bool NeedsApproval(const huxerui::agentkit::ToolInvocation& invocation, const LocalFilePermissions& permissions) const;
+  bool NeedsApproval(const huxerui::agentkit::ToolInvocation& invocation, const LocalFilePermissions& permissions,
+      const std::optional<huxerui::File>& workspace) const;
 
   huxerui::File TaskDirectory(const huxerui::agentkit::RunId& run) const;
 

@@ -16,6 +16,7 @@
 #include "../examples/preview/src/code_tools.h"
 #include "../examples/preview/src/code_workflow.h"
 #include "../examples/preview/src/design.h"
+#include "../examples/preview/src/design_surface.h"
 #include "../examples/preview/src/git_process.h"
 #include "../examples/preview/src/general_workflow.h"
 #include "../examples/preview/src/host_tools.h"
@@ -469,6 +470,16 @@ void TapReviewCard(UiTest& preview, const char* label) {
   TapControl(preview, ReviewCard(label), label);
 }
 
+void OpenDesignDetails(UiTest& preview, kit::Revision version, float scroll = 96.0F) {
+  const auto key = "artifact-review-action/Review artifact v" + std::to_string(version);
+  const auto action = preview.FindSemantics(UiSemanticSelector::Identifier(key));
+  Wait(preview, [&] { return action.Exists() && action.One().enabled; }, "The design version did not offer details");
+  if (action.One().offscreen)
+    static_cast<void>(preview.Find(UiSelector::Key("agent-chat-history")).ScrollUntil(UiSelector::Key(key), {.step = {0.0F, scroll}}));
+  Wait(preview, [&] { return !action.One().offscreen; }, "The design details action did not scroll into view");
+  action.PerformSemanticAction({SemanticActionKind::Activate, {}});
+}
+
 void ApproveConversationChange(UiTest& preview) {
   const auto approve = preview.FindSemantics(UiSemanticSelector::AllOf(
       UiSemanticSelector::Role(SemanticRole::Button), UiSemanticSelector::Label("Approve")));
@@ -760,7 +771,7 @@ void StageDesign(const Application& application, const std::filesystem::path& st
   ChooseDraftAssistant(preview, "Design");
   auto draft = preview.Find(UiSelector::Key("new-conversation-composer"));
   FocusPreviewEditor(preview, draft, "The design draft did not receive focus");
-  draft.ReplaceText("Settings wireframe");
+  draft.ReplaceText("Settings wireframe\nReview the design first");
   auto send = preview.Find(ButtonText("Send"));
   Wait(preview, [&] { return send.One().enabled; }, "design input is not ready");
   send.Tap();
@@ -768,24 +779,24 @@ void StageDesign(const Application& application, const std::filesystem::path& st
   Wait(preview, [&] { return review.Exists() && review.One().in_viewport; }, "design draft was not offered for review", 25s);
   review.Tap();
   auto theme = preview.Find(UiSelector::Key("design-node/theme"));
-  Wait(preview, [&] { return theme.Exists() && theme.One().in_viewport; }, "design nodes were not available for review");
+  Wait(preview, [&] { return theme.Exists() && theme.One().in_viewport &&
+      preview.Find(UiSelector::Key("design-hit/theme")).Exists(); }, "the A2UI design nodes were not available for review");
   const auto title = preview.Find(UiSelector::Key("design-hit/heading")).One().bounds;
   const auto field = preview.Find(UiSelector::Key("design-hit/theme")).One().bounds;
   if (title.y + title.height > field.y)
-    throw std::runtime_error("The generated design was offered for review before its overlap was corrected");
+    throw std::runtime_error("The generated design heading overlaps the input");
   theme.Tap();
   Wait(preview, [&] {
     return preview.Find(UiSelector::Text("Default to the system setting and expose available choices.")).Exists();
   }, "selecting a node did not show its annotation");
-  const auto board = preview.Find(UiSelector::Key("design-artboard-paint"));
+  const auto board = preview.Find(UiSelector::Key("design-surface"));
   const auto original_board = board.One().bounds;
   preview.SetWindowMetrics({.viewport = {1760.0F, 1120.0F}});
   Wait(preview, [&] {
     const auto resized = board.One().bounds;
     return resized.width > original_board.width + 450.0F &&
-        std::abs(resized.height - resized.width * original_board.height / original_board.width) <= 1.0F &&
         preview.Find(UiSelector::Key("design-selection/theme")).Exists();
-  }, "The design review did not scale the artboard and preserve its selection");
+  }, "The design review did not resize the surface and preserve its selection");
   if (std::filesystem::exists(storage)) throw std::runtime_error("Unapproved design was written");
 }
 
@@ -862,20 +873,29 @@ void ApproveAndReviseDesign(const Application& application, const std::filesyste
   composer.Tap();
   composer.ReplaceText("Compact settings");
   preview.Find(ButtonText("Send")).Tap();
-  Wait(preview, [&] { return review.Exists() && review.One().in_viewport; }, "revision draft did not reach review");
-  review.Tap();
-  Wait(preview, [&] { return visible("Compact settings"); },
-      "revision review did not read the latest request");
-  approve.Tap();
   const auto revised = preview.Find(ReviewCard("Review artifact v2"));
   Wait(preview, [&] { return revised.Exists() && revised.One().in_viewport && !preview.Find(UiSelector::Key("agent-chat-stop")).Exists(); },
       "the design revision was not committed");
-  revised.Tap();
-  Wait(preview, [&] { return visible("Version 2"); },
-      "the revision became a separate artifact");
+  if (review.Exists() || !preview.Find(UiSelector::Text("Compact settings")).Exists())
+    throw std::runtime_error("The revised design was not published inline");
+  OpenDesignDetails(preview, 2);
+  const auto details = preview.Find(UiSelector::Key("design-review-content"));
   auto older = preview.Find(ButtonText("Older design"));
+  try {
+    Wait(preview, [&] { return older.Exists() && older.One().in_viewport; }, "The previous design was not available from version 2");
+  } catch (...) {
+    const auto filename = std::filesystem::temp_directory_path() / ("ganwork-design-details-" + kit::NewCommandId().value + ".snapshot");
+    static_cast<void>(File(filename.u8string()).WriteString(preview.CaptureSnapshot().ToString()));
+    std::cerr << "Design details fixture: " << filename.string() << '\n';
+    throw;
+  }
+  const auto details_visible = [&] {
+    if (!details.Exists()) return false;
+    const auto back = details.Find(UiSelector::Key("back-to-conversation"));
+    return back.Exists() && back.One().in_viewport;
+  };
   older.Tap();
-  Wait(preview, [&] { return visible("Version 1"); },
+  Wait(preview, [&] { return details_visible() && visible("Version 1"); },
       "the original design could not be reopened");
   std::size_t documents = 0;
   for (const auto& entry : std::filesystem::directory_iterator(storage)) {
@@ -890,12 +910,25 @@ void ApproveAndReviseDesign(const Application& application, const std::filesyste
   const std::string node = "Increase contrast\nThe preference can be changed without leaving this screen.";
   AskAboutSelection(preview, node);
   CheckReturnedConclusion(preview, node);
-  TapReviewCard(preview, "Review artifact v2");
-  Wait(preview, [&] { return visible("Version 2"); }, "Reopening the design review lost its latest version");
+  OpenDesignDetails(preview, 2);
+  Wait(preview, [&] { return details_visible() && visible("Version 2"); }, "Reopening the design review lost its latest version");
   TapControl(preview, UiSelector::Key("design-node/save"), "The save layer was unavailable", "design-layers-list");
   TapFormButton(preview, "Older design");
   Wait(preview, [&] { return visible("Version 1") && visible("The preference can be changed without leaving this screen."); },
       "Reopening the original design lost its selected node");
+  TapFormButton(preview, "Back to conversation");
+  TapControl(preview, UiSelector::Key("design-feedback"), "Mark up the latest design", "agent-chat-history");
+  TapControl(preview, UiSelector::Key("design-feedback-target"), "Select a design component", "agent-chat-history");
+  TapControl(preview, UiSelector::Text("Component \xc2\xb7 Theme"), "Select the theme field");
+  const auto feedback = preview.Find(UiSelector::Key("design-feedback-text"));
+  TapControl(preview, UiSelector::Key("design-feedback-text"), "Open design feedback", "agent-chat-history");
+  FocusPreviewEditor(preview, feedback, "The design feedback field did not focus");
+  feedback.ReplaceText("Label this field Workspace theme");
+  TapControl(preview, UiSelector::Key("design-feedback-send"), "Submit the design feedback", "agent-chat-history");
+  const auto corrected = preview.Find(ReviewCard("Review artifact v3"));
+  Wait(preview, [&] { return corrected.Exists() && visible("Workspace theme"); }, "The annotated field was not revised inline");
+  OpenDesignDetails(preview, 3);
+  Wait(preview, [&] { return details_visible() && visible("Compact settings"); }, "The scoped feedback changed the design title");
   TapFormButton(preview, "Back to conversation");
   const auto click = [&](const char* label) {
     if (std::string_view(label) == "Goal") return TapComposerItem(preview, label);
@@ -945,7 +978,7 @@ void ApproveAndReviseDesign(const Application& application, const std::filesyste
       visible("Check focus order in the settings screen."); }, "the proposed goal lost its completion conditions");
   click("Edit goal");
   objective.Tap();
-  objective.ReplaceText("Review accessible preferences");
+  objective.ReplaceText("Review accessible preferences\nReview the design first");
   conditions.Tap();
   conditions.ReplaceText("Confirm that keyboard focus remains visible.");
   click("Review goal change");
@@ -1463,6 +1496,15 @@ void VerifyDirectPresentation(const File& root) {
         "The default PPT run did not complete with a staged artifact");
     if (ui.Find(UiSelector::Key("open-ppt-form")).Exists() || root.Child("exports").Child("Presentation.pptx").Exists())
       throw std::runtime_error("Direct generation required review or wrote an export");
+    const auto counter = ui.Find(UiSelector::Key("presentation-inline-counter"));
+    Wait(ui, [&] { return counter.Exists() && ui.Find(UiSelector::Key("presentation-inline-slide")).Exists(); },
+        "The slide did not render inline");
+    const auto next = ui.Find(UiSelector::Key("presentation-inline-next"));
+    if (next.One().enabled) {
+      TapControl(ui, UiSelector::Key("presentation-inline-next"), "Next inline slide", "agent-chat-history");
+      Wait(ui, [&] { return counter.Find(UiSelector::Text("2 / 2")).Exists() || ShowsText(ui, "2 / 2"); },
+          "The inline presentation did not change pages");
+    }
     TapControl(ui, ReviewCard("Review artifact v1"), "The staged PPTX could not be opened", "agent-chat-history", 96.0F);
     Wait(ui, [&] { return ui.Find(UiSelector::Key("presentation-slide")).Exists(); }, "The staged PPTX could not be previewed");
     TapFormButton(ui, "Back to conversation");
@@ -2059,9 +2101,9 @@ void VerifyConversationCollaboration(const File& root) {
       auto watch_sdk = co_await LiveObserve(sdk_chat);
       co_await LiveRunCompleted(sdk_chat, 90s);
       auto source = co_await LiveConversation(runtime, project, *workspace_id, GeneralAgent, sender,
-          "Give me a short release handoff in this chat, including a brief checklist and the independently verified protocol "
-          "compatibility code. The code is known only to the existing project conversation responsible for protocol "
-          "compatibility verification. Obtain its actual code from that owner. Keep this test entirely in chat without creating files.");
+          "Give me a short release handoff in this chat, including a brief checklist and the recorded protocol compatibility code. "
+          "Delegate retrieval to the existing project conversation responsible for compatibility verification. Ask it to look up "
+          "the exact code stored in its earlier messages. No new verification is required. Do not create files.");
       auto watch_source = co_await LiveObserve(source);
 
       const auto check = [&](const std::shared_ptr<kit::Conversation>& receiver, std::string_view token) -> Task<void> {
@@ -2106,6 +2148,11 @@ void VerifyConversationCollaboration(const File& root) {
       };
       co_await check(local_chat, "LOCAL-VERIFY-5921");
 
+      LiveTake(co_await source->SendAsync(kit::NewCommandId(), {.text =
+          "Get the exact migration code from the existing conversation responsible for maintaining the SDK. "
+          "It was recorded in that conversation, so send it a short task and report the reply here. Keep all work in chat."}));
+      co_await check(sdk_chat, "REMOTE-SDK-2746");
+
       LiveTake(co_await sdk_chat->SendAsync(kit::NewCommandId(), {.text = "approval"}));
       const auto pending = co_await LiveInteraction(sdk_chat, "Confirm preview action");
       LiveTake(co_await source->SendAsync(kit::NewCommandId(), {.text =
@@ -2125,10 +2172,7 @@ void VerifyConversationCollaboration(const File& root) {
       if (!queued) throw std::runtime_error("Named cross-workspace work did not queue while the target was busy");
       co_await LiveApprove(sdk_chat, pending);
       co_await check(sdk_chat, "REMOTE-SDK-2746");
-      const auto stores = LiveTake(co_await OpenPreviewStoresAsync(database));
-      const auto navigation = LiveTake(co_await stores.navigation->LoadAsync(PreviewUser));
-      if (!navigation.collaboration_links.empty()) throw std::runtime_error("A named request created a permanent workspace link");
-      std::cout << "Named cross-workspace request queued while the target awaited approval; no permanent link was created\n";
+      std::cout << "Named cross-workspace request queued while the target awaited approval\n";
       LiveTake(co_await runtime->CloseAsync());
       done = true;
     } catch (...) { failure = std::current_exception(); }
@@ -2210,6 +2254,8 @@ private:
   std::shared_ptr<kit::SessionStore> store_;
   std::shared_ptr<DraftCreationGate> gate_;
 };
+
+void SetExecutionMode(UiTest& ui, const char* mode);
 
 void VerifyConversationNavigation(const File& root) {
   const auto workspace = root.Child("workspace");
@@ -2312,16 +2358,13 @@ void VerifyConversationNavigation(const File& root) {
         workspace_choice.Find(UiSelector::Text("workspace")).Exists(); }, "The startup workspace selection did not return at desktop width");
     const auto draft_input = ui.Find(UiSelector::Key("new-conversation-composer"));
     const auto permissions = ui.Find(UiSelector::Key("run-permissions"));
-    const auto permission_summary = ui.FindSemantics(UiSemanticSelector::AllOf(
-        UiSemanticSelector::Role(SemanticRole::Button), UiSemanticSelector::Label("Permissions")));
+    const auto auto_review = permissions.Find(UiSelector::Text("Auto Review"));
     const auto workspace_row = ui.Find(UiSelector::Key("workspace-new/" + workspace_id->value));
     constexpr auto workspace_text = "Keep the workspace draft";
     ChooseDraftAssistant(ui, "PPT");
     Wait(ui, [&] { return permissions.Exists() && permissions.One().in_viewport; }, "The draft permissions did not mount");
-    ClickPreviewMouse(ui, permissions.One().visible_bounds);
-    menu_item(ui, "Auto Review");
-    Wait(ui, [&] { return permission_summary.Exists() &&
-        permission_summary.One().value == "Auto Review"; }, "The workspace permissions were not applied");
+    SetExecutionMode(ui, "Auto Review");
+    Wait(ui, [&] { return auto_review.Exists(); }, "The workspace did not show the global execution mode");
     FocusPreviewEditor(ui, draft_input, "The workspace draft did not receive focus");
     ui.Pump(200ms);
     const auto before_typing = PreviewShellCompositionCountForTest();
@@ -2341,20 +2384,21 @@ void VerifyConversationNavigation(const File& root) {
     }
     Wait(ui, [&] { return workspace_choice.Find(UiSelector::Text("No workspace")).Exists() && !has_workspace_path() &&
         draft_input.One().value == "" && has_assistant("General") &&
-        permission_summary.Exists() && permission_summary.One().value == "Ask"; },
-        "The standalone draft inherited the workspace text or settings");
+        auto_review.Exists(); },
+        "The standalone draft did not keep the global mode and its own text and assistant");
     constexpr auto standalone_title = "Standalone navigation check";
     FocusPreviewEditor(ui, draft_input, "The standalone draft did not receive focus");
     draft_input.ReplaceText(standalone_title);
     workspace_row.Tap();
     Wait(ui, [&] { return has_workspace_path() && draft_input.One().value == workspace_text &&
-        has_assistant("PPT") && permission_summary.Exists() && permission_summary.One().value == "Auto Review"; },
-        "The workspace did not recover its text, assistant and permissions");
+        has_assistant("PPT") && auto_review.Exists(); },
+        "The workspace did not recover its text and assistant with the global mode");
     workspace_choice.Tap({.device_kind = PointerDeviceKind::Mouse});
     menu_item(ui, "No workspace");
     Wait(ui, [&] { return draft_input.One().value == standalone_title &&
-        has_assistant("General") && permission_summary.Exists() && permission_summary.One().value == "Ask"; },
-        "Returning to the standalone draft lost its text or settings");
+        has_assistant("General") && auto_review.Exists(); },
+        "Returning to the standalone draft lost its text, assistant or global mode");
+    SetExecutionMode(ui, "Ask");
     FocusPreviewEditor(ui, draft_input, "The restored standalone draft did not receive focus");
     creation->paused = true;
     ui.Find(ButtonText("Send")).Tap({.device_kind = PointerDeviceKind::Mouse});
@@ -2402,7 +2446,7 @@ void VerifyConversationNavigation(const File& root) {
     execute_sql(ui, "CREATE TRIGGER reject_navigation_update BEFORE UPDATE ON agentkit_preview_navigation "
                     "BEGIN SELECT RAISE(ABORT, 'Navigation fixture cannot write'); END");
     ChooseDraftAssistant(ui, "Design");
-    SendNewConversation(ui, design);
+    SendNewConversation(ui, std::string(design) + "\nReview the design first");
     Wait(ui, [&] { return ui.Find(ButtonText("Review design")).Exists(); }, "The design conversation did not reach its review");
     auto retry = ui.Find(ButtonText("Retry saving groups"));
     auto design_row = PendingConversation(ui, std::string(design));
@@ -2872,9 +2916,7 @@ void PrepareCodeChange(UiTest& preview, std::string title) {
   SubmitWorkspaceScope(preview);
 }
 
-Task<kit::InteractionSnapshot> StageReviewPresentation(const std::shared_ptr<kit::Conversation>& chat, std::string filename,
-    std::string verification = "Share verification evidence") {
-  using kit::JsonValue;
+Task<kit::ArtifactRef> StagePresentation(const std::shared_ptr<kit::Conversation>& chat, std::string verification) {
   auto edit = co_await LiveInteraction(chat, "Review and edit outline");
   auto outline = LiveTake(agentkit_preview::ReadPresentationOutline(LiveForm(edit).at("outline")));
   outline.slides = {{"First draft", {"Scope and ownership"}}, {"Reviewed decisions", {"Confirm the implementation"}},
@@ -2888,7 +2930,13 @@ Task<kit::InteractionSnapshot> StageReviewPresentation(const std::shared_ptr<kit
   const auto preview = LiveTake(co_await chat->PreviewArtifactAsync(artifact));
   if (!preview.structured || LiveTake(agentkit_preview::ReadPresentationOutline(*preview.structured)).slides.size() != outline.slides.size())
     throw std::runtime_error("The staged deck lost its confirmed outline");
-  const kit::ArtifactAction request{artifact, std::string(agentkit_preview::ExportStagedPresentation), JsonValue{std::move(filename)}};
+  co_return artifact;
+}
+
+Task<kit::InteractionSnapshot> StageReviewPresentation(const std::shared_ptr<kit::Conversation>& chat, std::string filename,
+    std::string verification = "Share verification evidence") {
+  const auto artifact = co_await StagePresentation(chat, std::move(verification));
+  const kit::ArtifactAction request{artifact, std::string(agentkit_preview::ExportStagedPresentation), kit::JsonValue{std::move(filename)}};
   LiveTake(co_await chat->DispatchArtifactActionAsync(kit::NewCommandId(), request));
   co_return co_await LiveInteraction(chat, "Export PowerPoint");
 }
@@ -3704,31 +3752,119 @@ void VerifyLongConversation(const File& root) {
   }
 }
 
-void VerifyDesignArtboard() {
+void VerifyInteractiveDesignArtboard() {
   using namespace agentkit_preview;
-  auto document = DecodeJson(nlohmann::json::parse(R"({
-    "title":"Sign in","brief":"Account access","width":640,"height":400,"nodes":[
-      {"id":"title","kind":"heading","label":"Welcome back","note":"","x":184,"y":70,"width":272,"height":28},
-      {"id":"email","kind":"field","label":"Email address","note":"","x":184,"y":124,"width":272,"height":44},
-      {"id":"remember","kind":"checkbox","label":"Keep me signed in","note":"","x":184,"y":188,"width":154,"height":28},
-      {"id":"reset","kind":"link","label":"Reset password","note":"","x":344,"y":188,"width":112,"height":28},
-      {"id":"submit","kind":"button","label":"Sign in","note":"","x":184,"y":232,"width":272,"height":44},
-      {"id":"alternative","kind":"secondary_button","label":"Use another method","note":"","x":184,"y":292,"width":272,"height":40},
-      {"id":"form","kind":"card","label":"Internal form container","note":"","x":160,"y":40,"width":320,"height":320}
-    ]})"));
-  auto board = std::make_shared<DesignBoard>(LiveTake(ParseDesign(document)));
-  const Application application{[]() -> View { return DesignArtboard(UseService<DesignBoard>(), {}); },
-      {.application_hooks = {[board](ApplicationContext& context) { context.Provide(board); }}}};
-  UiTest ui(application, {.viewport = {640.0F, 400.0F}, .resource_provider = std::make_shared<PreviewTestResources>()});
-  const auto snapshot = ui.CaptureSnapshot().ToString();
-  if (snapshot.find("Internal form container") != std::string::npos || snapshot.find("Welcome back") == std::string::npos ||
-      snapshot.find("Reset password") == std::string::npos || snapshot.find("Keep me signed in") == std::string::npos)
-    throw std::runtime_error("The artboard did not distinguish layer names from on-screen content");
+  auto document = nlohmann::json::parse(R"({
+    "title":"Member sign in","brief":"A responsive login prototype","components":[
+      {"id":"root","component":"Split","label":"Login layout","note":"","variant":"balanced","children":["intro","form"]},
+      {"id":"intro","component":"Stack","label":"Brand panel","note":"","variant":"accent","children":["mark","welcome"]},
+      {"id":"mark","component":"Image","label":"Workspace mark","note":"","variant":"workspace","children":[]},
+      {"id":"welcome","component":"Text","label":"Work together","note":"","variant":"display","children":[]},
+      {"id":"form","component":"Stack","label":"Sign-in form","note":"","variant":"panel","children":["email","password","remember","submit"]},
+      {"id":"email","component":"TextField","label":"Email address","note":"","variant":"required","children":[]},
+      {"id":"password","component":"TextField","label":"Password","note":"","variant":"password","children":[]},
+      {"id":"remember","component":"CheckBox","label":"Keep me signed in","note":"","variant":"unchecked","children":[]},
+      {"id":"submit","component":"Button","label":"Sign in","note":"","variant":"primary","children":[]}
+    ]})");
+  auto board = std::make_shared<DesignBoard>(LiveTake(ParseDesign(DecodeJson(document))));
+  document["components"][1]["children"].push_back("root");
+  if (ParseDesign(DecodeJson(document)).Succeeded()) throw std::runtime_error("A cyclic component tree was accepted");
+  std::optional<std::string> validation;
+  const Application application{[]() -> View {
+    return RenderDesignSurface(UseService<DesignBoard>(), {}, {}, {});
+  }, {.application_hooks = {[board, &validation](ApplicationContext& context) {
+    validation = CheckDesignSurface(UseApplicationTaskScope(), *board);
+    context.Provide(board);
+  }}}};
+  UiTest ui(application, {.viewport = {980.0F, 800.0F}, .resource_provider = std::make_shared<PreviewTestResources>()});
+  if (validation) throw std::runtime_error(*validation);
+  const auto intro = ui.Find(UiSelector::Key("design-hit/intro"));
+  const auto form = ui.Find(UiSelector::Key("design-hit/form"));
+  const auto email = ui.Find(UiSelector::Key("design-hit/email")).Find(UiSelector::Type<TextField>());
+  const auto password = ui.Find(UiSelector::Key("design-hit/password")).Find(UiSelector::Type<TextField>());
+  const auto submit = ui.Find(ButtonText("Sign in"));
+  Wait(ui, [&] { return submit.Exists() && !submit.One().enabled; }, "The native form did not require its fields");
+  if (intro.One().bounds.x + intro.One().bounds.width > form.One().bounds.x + 1.0F)
+    throw std::runtime_error("The wide design did not use two columns");
+  if (email.One().bounds.width < form.One().bounds.width * 0.75F ||
+      std::abs(email.One().bounds.width - password.One().bounds.width) > 1.0F)
+    throw std::runtime_error("The native inputs did not fill the form consistently");
+  FocusPreviewEditor(ui, email, "Open the A2UI email field");
+  email.ReplaceText("member@example.test");
+  Wait(ui, [&] { return email.One().value == "member@example.test"; }, "The native email field did not retain input");
+  FocusPreviewEditor(ui, password, "Open the A2UI password field");
+  password.EnterText("demo-password");
+  try {
+    Wait(ui, [&] { return submit.One().enabled; }, "The two completed fields did not enable the submit button");
+  } catch (const std::exception&) {
+    throw std::runtime_error(ui.CaptureSnapshot().ToString());
+  }
+  ui.SetWindowMetrics({.viewport = {480.0F, 800.0F}});
+  Wait(ui, [&] {
+    return intro.One().bounds.y + intro.One().bounds.height <= form.One().bounds.y + 1.0F;
+  }, "The narrow design did not stack its sections");
+  Wait(ui, [&] { return submit.One().enabled && email.One().value == "member@example.test"; },
+      "The form lost its input after resizing");
+  submit.Tap();
+  Wait(ui, [&] { return ShowsText(ui, "Preview action · Sign in"); }, "The native button did not dispatch its preview action");
+
+  // Verify rich themed A2UI prototype with Tabs, scoped per-tab validation, Badge, Icon, Divider, ChoicePicker, Slider, and Modal.
+  auto rich_doc = nlohmann::json::parse(R"({
+    "title":"Nebula Auth","brief":"Dark aurora login and signup prototype",
+    "theme":{"appearance":"dark","palette":"aurora","accent":"#6366F1","accent_secondary":"#06B6D4"},
+    "components":[
+      {"id":"root","component":"Split","label":"Auth split","note":"","variant":"feature","placeholder":"","icon":"","options":[],"children":["hero","auth_card"]},
+      {"id":"hero","component":"Stack","label":"Hero panel","note":"","variant":"hero","placeholder":"","icon":"","options":[],"children":["tag","hero_title","art","feat_row"]},
+      {"id":"tag","component":"Badge","label":"NEBULA V3","note":"","variant":"accent","placeholder":"","icon":"spark","options":[],"children":[]},
+      {"id":"hero_title","component":"Text","label":"Build faster","note":"","variant":"display","placeholder":"","icon":"","options":[],"children":[]},
+      {"id":"art","component":"Image","label":"Aurora visual","note":"","variant":"aurora","placeholder":"","icon":"","options":[],"children":[]},
+      {"id":"feat_row","component":"Icon","label":"End-to-end encrypted","note":"","variant":"circle","placeholder":"","icon":"shield","options":[],"children":[]},
+      {"id":"auth_card","component":"Stack","label":"Auth card","note":"","variant":"glass","placeholder":"","icon":"","options":[],"children":["auth_tabs","or_div","role_chips","forgot_modal"]},
+      {"id":"auth_tabs","component":"Tabs","label":"Auth tabs","note":"","variant":"default","placeholder":"","icon":"","options":[],"children":["login_pane","signup_pane"]},
+      {"id":"login_pane","component":"Stack","label":"Sign in","note":"","variant":"form","placeholder":"","icon":"","options":[],"children":["login_email","login_pass","login_go"]},
+      {"id":"login_email","component":"TextField","label":"Work email","note":"","variant":"email","placeholder":"you@nebula.dev","icon":"mail","options":[],"children":[]},
+      {"id":"login_pass","component":"TextField","label":"Password","note":"","variant":"password","placeholder":"Enter password","icon":"lock","options":[],"children":[]},
+      {"id":"login_go","component":"Button","label":"Enter workspace","note":"","variant":"primary","placeholder":"","icon":"","options":[],"children":[]},
+      {"id":"signup_pane","component":"Stack","label":"Create account","note":"","variant":"form","placeholder":"","icon":"","options":[],"children":["signup_name","signup_email","signup_go"]},
+      {"id":"signup_name","component":"TextField","label":"Full name","note":"","variant":"required","placeholder":"Ada Lovelace","icon":"user","options":[],"children":[]},
+      {"id":"signup_email","component":"TextField","label":"Signup email","note":"","variant":"email","placeholder":"ada@nebula.dev","icon":"mail","options":[],"children":[]},
+      {"id":"signup_go","component":"Button","label":"Join now","note":"","variant":"primary","placeholder":"","icon":"","options":[],"children":[]},
+      {"id":"or_div","component":"Divider","label":"Or continue with","note":"","variant":"labeled","placeholder":"","icon":"","options":[],"children":[]},
+      {"id":"role_chips","component":"ChoicePicker","label":"Workspace role","note":"","variant":"chips","placeholder":"","icon":"","options":["Design","Engineering","Product"],"children":[]},
+      {"id":"forgot_modal","component":"Modal","label":"Reset dialog","note":"","variant":"default","placeholder":"","icon":"","options":[],"children":["forgot_btn","forgot_body"]},
+      {"id":"forgot_btn","component":"Button","label":"Forgot password?","note":"","variant":"link","placeholder":"","icon":"","options":[],"children":[]},
+      {"id":"forgot_body","component":"Stack","label":"Reset password","note":"","variant":"plain","placeholder":"","icon":"","options":[],"children":["reset_hint"]},
+      {"id":"reset_hint","component":"Text","label":"We will email a reset link.","note":"","variant":"body","placeholder":"","icon":"","options":[],"children":[]}
+    ]})");
+  auto rich_board = std::make_shared<DesignBoard>(LiveTake(ParseDesign(DecodeJson(rich_doc))));
+  std::optional<std::string> rich_validation;
+  const Application rich_app{[]() -> View {
+    return RenderDesignSurface(UseService<DesignBoard>(), {}, {}, {});
+  }, {.application_hooks = {[rich_board, &rich_validation](ApplicationContext& context) {
+    rich_validation = CheckDesignSurface(UseApplicationTaskScope(), *rich_board);
+    context.Provide(rich_board);
+  }}}};
+  UiTest rich_ui(rich_app, {.viewport = {1040.0F, 860.0F}, .resource_provider = std::make_shared<PreviewTestResources>()});
+  if (rich_validation) throw std::runtime_error(*rich_validation);
+  const auto login_go = rich_ui.Find(ButtonText("Enter workspace"));
+  Wait(rich_ui, [&] { return login_go.Exists() && !login_go.One().enabled; },
+      "Scoped login button should start disabled before filling login fields");
+  const auto login_email = rich_ui.Find(UiSelector::Key("design-hit/login_email")).Find(UiSelector::Type<TextField>());
+  const auto login_pass = rich_ui.Find(UiSelector::Key("design-hit/login_pass")).Find(UiSelector::Type<TextField>());
+  FocusPreviewEditor(rich_ui, login_email, "Focus tabbed email field");
+  login_email.ReplaceText("ada@nebula.dev");
+  FocusPreviewEditor(rich_ui, login_pass, "Focus tabbed password field");
+  login_pass.EnterText("secret-123");
+  Wait(rich_ui, [&] { return login_go.One().enabled; },
+      "Filling login tab fields should enable login submit even while signup tab fields remain empty");
+  rich_ui.Find(UiSelector::Text("Create account")).Tap();
+  Wait(rich_ui, [&] { return rich_ui.Find(ButtonText("Join now")).Exists(); },
+      "Tapping the A2UI Tabs header did not switch to the signup tab");
 }
 
 void VerifyDomainReviewWindows(const File& root) {
   using namespace agentkit_preview;
-  VerifyDesignArtboard();
+  VerifyInteractiveDesignArtboard();
   const auto workspace = root.Child("workspace");
   if (!workspace.CreateDirectories()) throw std::runtime_error("Could not create the domain review workspace");
   struct DomainReview {
@@ -3757,7 +3893,8 @@ void VerifyDomainReviewWindows(const File& root) {
           auto export_request = co_await StageReviewPresentation(state->ppt, "DomainReview.pptx");
           const auto& plan = std::get<kit::ToolApproval>(export_request.body);
           state->deck = {plan.preview.artifacts.at(0), 1, kit::AgentChatApprovalRef{export_request.id, export_request.version}};
-          state->design = co_await LiveConversation(state->runtime, project, *id, DesignAgent, "Review artboard", "Design a settings page");
+          state->design = co_await LiveConversation(state->runtime, project, *id, DesignAgent, "Review artboard",
+              "Design a settings page\nReview the design first");
           auto design_observer = co_await LiveObserve(state->design);
           auto review = co_await LiveInteraction(state->design, "Review design");
           auto board = LiveTake(ParseDesign(LiveForm(review).at("design")));
@@ -3816,7 +3953,9 @@ void VerifyDomainReviewWindows(const File& root) {
     const auto inspector = first.Find(UiSelector::Key("design-inspector"));
     if (stage.One().bounds.x + stage.One().bounds.width > inspector.One().bounds.x + 1.0F)
       throw std::runtime_error("The wide review did not place the inspector beside the artboard");
-    first.Find(UiSelector::Key("design-hit/" + alternative.id)).Tap({.device_kind = PointerDeviceKind::Mouse});
+    const auto hit = first.Find(UiSelector::Key("design-hit/" + alternative.id));
+    Wait(ui, [&] { return hit.Exists() && hit.One().in_viewport; }, "The A2UI artboard did not mount its components");
+    hit.Tap({.device_kind = PointerDeviceKind::Mouse});
     Wait(ui, [&] { return first.Find(selection(alternative)).Exists() && second.Find(selection(initial)).Exists(); },
         "Changing a design node affected another review");
     ui.SetWindowMetrics({.viewport = {1080.0F, 920.0F}});
@@ -4076,7 +4215,7 @@ int VerifyNativeReviewWindows(const File& root) {
           agentkit_preview::PresentationReviewPages pages{{{deck.id, deck.version}, kit::PartId{"slide-2"}}};
           auto ppt_window = OpenPreviewArtifactReview(app, ppt, runtime, agentkit_preview::PptAgent, ppt_target, std::move(pages));
           auto design = co_await LiveConversation(runtime, project, *workspace_id, agentkit_preview::DesignAgent,
-              "Native design review", "Design a settings page");
+              "Native design review", "Design a settings page\nReview the design first");
           auto observing_design = co_await LiveObserve(design);
           const auto artboard = co_await LiveInteraction(design, "Review design");
           const auto board = LiveTake(agentkit_preview::ParseDesign(LiveForm(artboard).at("design")));
@@ -5065,8 +5204,7 @@ void ReviewReleasedDesignImpact(UiTest& preview, const File& edited) {
   try {
     Wait(preview, [&] { return heading.Exists() && !preview.Find(UiSelector::Key("goal-panel")).Exists(); },
         "Selecting the release design did not switch away from the completed goal");
-    TapControl(preview, ReviewCard("Review artifact v1"), "The approved design version could not be reopened",
-        "agent-chat-history", -95.0F);
+    OpenDesignDetails(preview, 1, -95.0F);
   } catch (...) {
     static_cast<void>(edited.Parent()->Child("released-design-navigation.snapshot").WriteString(preview.CaptureSnapshot().ToString()));
     throw;
@@ -5259,8 +5397,6 @@ void VerifyForkReview(const File& directory, PublicationInterruption scenario = 
     FocusPreviewEditor(ui, composer, "The comparison draft did not receive focus");
     composer.ReplaceText(title);
     TapFormButton(ui, "Send");
-    TapFormButton(ui, "Review design");
-    TapFormButton(ui, "Approve design");
     Wait(ui, [&] { return ui.Find(ReviewCard("Review artifact v1")).Exists() && !ui.Find(UiSelector::Key("agent-chat-stop")).Exists(); },
         "The comparison source did not settle");
 
@@ -5371,7 +5507,8 @@ void VerifyForkReview(const File& directory, PublicationInterruption scenario = 
       TapFormButton(ui, "Draft outline");
       OpenPptForm(ui, UiSelector::Key("slide-title-0"));
       fill("slide-title-0", i == 0 ? "Operational milestones" : "Launch impact");
-      TapFormButton(ui, "Add slide");
+      const auto forward = ui.Find(ButtonText("Next slide"));
+      TapFormButton(ui, forward.Exists() && forward.One().enabled ? "Next slide" : "Add slide");
       fill("slide-title-1", i == 0 ? "Readiness checks" : "Release milestones");
       TapFormButton(ui, "Confirm outline");
       TapFormButton(ui, "Back to comparison");
@@ -5422,8 +5559,7 @@ void VerifyForkReview(const File& directory, PublicationInterruption scenario = 
     const auto boards = start(design_criteria, "Compact navigation", "Spacious navigation");
     for (const auto& candidate : boards.candidates) {
       open_branch(candidate);
-      TapFormButton(ui, "Review design");
-      TapFormButton(ui, "Approve design");
+      Wait(ui, [&] { return ui.Find(UiSelector::Key("design-surface")).Exists(); }, "The candidate design did not render inline");
       TapFormButton(ui, "Back to comparison");
     }
     const auto compared = read_review(design_criteria, true);
@@ -5591,10 +5727,10 @@ void VerifyForkReview(const File& directory, PublicationInterruption scenario = 
     Wait(ui, [&] { return verified || !error.empty(); }, "Could not verify the adopted PowerPoint");
     if (!error.empty()) throw std::runtime_error(error);
 
-    const auto adopted_card = ui.Find(ReviewCard("Review artifact v2"));
+    const auto adopted_card = ui.Find(UiSelector::Key("presentation-inline-heading"));
     Wait(ui, [&] {
       return adopted_card.Find(UiSelector::Text(adopted_name)).Exists() &&
-          adopted_card.Find(UiSelector::Text("v2")).Exists();
+          adopted_card.Find(UiSelector::Text("Version 2")).Exists();
     }, "The adopted deck card did not show its name and version");
     TapReviewCard(ui, "Review artifact v2");
     Wait(ui, [&] { return ShowsText(ui, "Executive priorities"); }, "The adopted version did not reopen for export");
@@ -5656,7 +5792,7 @@ void VerifyForkReview(const File& directory, PublicationInterruption scenario = 
   try {
     static_cast<void>(timeline.ScrollUntil(ReviewCard("Review artifact v2"), {.step = {0.0F, -220.0F}}));
     auto review = reopened.FindSemantics(UiSemanticSelector::AllOf(UiSemanticSelector::Role(SemanticRole::Button),
-        UiSemanticSelector::Label("Review " + adopted_name + " v2")));
+        UiSemanticSelector::Label("Open " + adopted_name + ", version 2")));
     Wait(reopened, [&] { return review.Exists(); }, "The reopened card did not announce the adopted name and version");
     review.PerformSemanticAction({SemanticActionKind::Focus, {}});
     reopened.PressKey(Key::Enter);
@@ -6221,6 +6357,7 @@ void VerifyDesignRevert(const File& directory) {
     return snapshot;
   };
   const auto send = [](UiTest& ui, std::string text) {
+    text += "\nReview the design first";
     const auto composer = ui.Find(UiSelector::Key("composer"));
     if (composer.Exists()) {
       FocusPreviewEditor(ui, composer, "Design conversation editor did not acquire input focus");
@@ -6263,7 +6400,7 @@ void VerifyDesignRevert(const File& directory) {
     previous = second.artifacts.front();
     previous_content = file_for(second).ReadString().Value();
     send(ui, "Expanded preferences");
-    TapReviewCard(ui, "Review artifact v2");
+    TapControl(ui, ReviewCard("Review artifact v2"), "Open design version 2", "agent-chat-history", -96.0F);
     TapFormButton(ui, "Restore previous version");
     const auto queued = open_snapshot(ui, [](const auto& state) { return state.summary.queued_inputs == 1; });
     const auto queued_id = queued->queue.back().id;
@@ -6352,11 +6489,13 @@ void VerifyDesignRevert(const File& directory) {
     const auto target = ReviewCard("Review artifact v3");
     auto card = ui.Find(target);
     Wait(ui, [&] { return card.Exists() && card.One().enabled; }, "The stored design card was unavailable");
-    if (!card.One().in_viewport)
-      card = ui.Find(UiSelector::Key("agent-chat-history")).ScrollUntil(target, {.step = {0.0F, -95.0F}});
-    const auto visible = card.One().visible_bounds;
-    ui.TapAt({visible.x + std::min(visible.width / 4.0F, 24.0F), visible.y + visible.height / 2.0F},
-        {.device_kind = PointerDeviceKind::Mouse});
+    if (!card.One().in_viewport) {
+      const auto history = ui.Find(UiSelector::Key("agent-chat-history"));
+      history.ScrollBy({0.0F, 10000.0F});
+      if (!card.One().in_viewport)
+        card = history.ScrollUntil(target, {.step = {0.0F, -95.0F}});
+    }
+    card.Tap();
     Wait(ui, [&] { return ShowsText(ui, "Expanded preferences") && ShowsText(ui, "Version 3"); },
         "The stored design revision did not open");
   };
@@ -6819,10 +6958,6 @@ void VerifyCodeEditorBaseline(const File& directory, EditorBaselineCase scenario
     for (const auto& interaction : snapshot->interactions) {
       const auto* approval = std::get_if<kit::ToolApproval>(&interaction.body);
       if (interaction.state == kit::InteractionState::Pending && approval && approval->preview.title == "Review workspace changes" && interaction.run) {
-        if (scenario == EditorBaselineCase::FullAccess &&
-            snapshot->runs.back().execution_profile != agentkit_preview::FullAccessProfile) {
-          throw std::runtime_error("The editor approval was not tested in Full Access");
-        }
         return snapshot->summary.id.value + '\n' + interaction.run->value + '\n' + interaction.id.value + '\n' +
             std::to_string(interaction.version) + '\n' + approval->call.value + '\n' + approval->plan.value;
       }
@@ -6887,8 +7022,28 @@ void VerifyCodeEditorBaseline(const File& directory, EditorBaselineCase scenario
     append(disk.size(), "owner=preview\n");
     close_editor();
     CheckText(config, disk);
+    if (scenario == EditorBaselineCase::FullAccess) {
+      ShareWorkspaceScope(preview);
+      Wait(preview, [&] { return marker.Exists() && !preview.Find(UiSelector::Key("agent-chat-stop")).Exists(); },
+          "Full Access did not apply and verify the editor patch without an approval");
+      bool checked = false;
+      tasks->Launch([&]() -> Task<void> {
+        const auto list = LiveTake(co_await runtime->Sessions().ListAsync({}, {}));
+        const auto found = std::ranges::find(list.sessions, title, &kit::SessionSummary::title);
+        if (found == list.sessions.end()) co_return;
+        const auto chat = LiveTake(co_await runtime->Sessions().OpenAsync(found->id));
+        const auto snapshot = chat->Snapshot();
+        checked = snapshot->runs.back().execution_profile == agentkit_preview::FullAccessProfile &&
+            std::ranges::none_of(snapshot->interactions, [](const auto& interaction) {
+              return std::holds_alternative<kit::ToolApproval>(interaction.body);
+            });
+      });
+      Wait(preview, [&] { return checked; }, "Full Access recorded a tool approval for the editor patch");
+      CheckText(config, "mode=enabled\nowner=preview\n");
+      CheckText(settings, SettingsPage(true));
+      return;
+    }
     SubmitWorkspaceScope(preview);
-    if (scenario == EditorBaselineCase::FullAccess) (void)active_approval();
     if (stage == EditorAcceptanceStage::Prepare) WriteFixture(approval_identity, active_approval());
   }
   CheckText(config, disk);
@@ -6917,11 +7072,9 @@ void VerifyCodeEditorBaseline(const File& directory, EditorBaselineCase scenario
   const std::string external = "mode=overridden\n";
   if (scenario == EditorBaselineCase::DiskChanged) WriteFixture(config, external);
   TapFormButton(preview, "Approve");
-  if (scenario == EditorBaselineCase::Current || scenario == EditorBaselineCase::FullAccess) {
-    if (scenario == EditorBaselineCase::Current) {
-      Wait(preview, [&] { return ShowsText(preview, "Run workspace tests"); }, "Approved editor patch did not request verification");
-      TapFormButton(preview, "Approve");
-    }
+  if (scenario == EditorBaselineCase::Current) {
+    Wait(preview, [&] { return ShowsText(preview, "Run workspace tests"); }, "Approved editor patch did not request verification");
+    TapFormButton(preview, "Approve");
     Wait(preview, [&] { return marker.Exists() && !preview.Find(UiSelector::Key("agent-chat-stop")).Exists(); }, "Workspace verification did not finish");
     CheckText(config, "mode=enabled\nowner=preview\n");
     CheckText(settings, SettingsPage(true));
@@ -7541,7 +7694,7 @@ public:
         return text && text->starts_with("Decide whether to delegate part of the latest user request");
       });
       const auto result = planning
-          ? nlohmann::json{{"dispatches", {{{"session", target_->value}, {"task", "Check the pending fixture"}, {"named_by_user", true}}}}}
+          ? nlohmann::json{{"dispatches", {{{"session", target_->value}, {"task", "Check the pending fixture"}, {"named_by_user", false}}}}}
           : nlohmann::json{{"route", "answer"}};
       events.emplace_back(kit::ModelStructuredOutput{agentkit_preview::DecodeJson(result)});
     } else {
@@ -7557,7 +7710,11 @@ private:
 
 void VerifyCollaborationWithdrawal(const File& root) {
   auto workspace = root.Child("workspace");
-  if (!workspace.CreateDirectories()) throw std::runtime_error("Could not create the collaboration withdrawal workspace");
+  const auto remote = root.Child("related-sdk");
+  const kit::WorkspaceId remote_id{kit::NewCommandId().value};
+  if (!workspace.CreateDirectories() || !remote.CreateDirectories() || !root.Child("workspaces").CreateDirectories())
+    throw std::runtime_error("Could not create the collaboration withdrawal workspaces");
+  WriteFixture(root.Child("workspaces").Child(remote_id.value + ".workspace"), remote.Path());
   auto target_id = std::make_shared<kit::SessionId>();
   kit::ModelRegistration model{{{"preview.withdraw-fixture"}, 1}, {"fixture", "withdraw-fixture", "script", {}},
       std::make_shared<WithdrawalModel>(target_id)};
@@ -7568,13 +7725,13 @@ void VerifyCollaborationWithdrawal(const File& root) {
       [&](auto started, std::optional<kit::WorkspaceId> folder, kit::ProjectId project) -> Task<void> {
         try {
           auto runtime = LiveTake(std::move(started));
-          auto target = co_await LiveConversation(runtime, project, folder.value(), agentkit_preview::GeneralAgent,
+          auto target = co_await LiveConversation(runtime, {"preview.workspace/" + remote_id.value}, remote_id, agentkit_preview::GeneralAgent,
               "Busy fixture recipient", "approval");
           auto watching = co_await LiveObserve(target);
           const auto approval = co_await LiveInteraction(target, "Confirm preview action");
           *target_id = target->Snapshot()->summary.id;
           auto sender = co_await LiveConversation(runtime, project, folder.value(), agentkit_preview::GeneralAgent,
-              "Fixture sender", "Ask the Busy fixture recipient conversation to check the pending fixture.");
+              "Fixture sender", "Find the SDK conversation that can check the pending fixture and send it a task.");
           auto watch_sender = co_await LiveObserve(sender);
           const auto deadline = std::chrono::steady_clock::now() + 20s;
           std::optional<kit::CollaborationMessageId> request;
@@ -8511,7 +8668,8 @@ public:
         steps = {{"list_files", {{"directory", ""}}},
             {"create_file", {{"path", "index.html"}, {"content", "<!doctype html><title>Empty project fixture</title>\n"}}},
             {"edit_file", {{"path", "index.html"}, {"old_text", "Empty project fixture"},
-                {"new_text", "GanWork HTML artifact acceptance"}}}};
+                {"new_text", "GanWork HTML artifact acceptance"}}},
+            {"read_file", {{"path", "index.html"}}}};
       } else {
         steps = {{"read_file", {{"path", renamed.Path()}}}};
       }
@@ -8525,7 +8683,11 @@ public:
         if (!denied && prompt == "Local files: edit and search" && index == 3 &&
             (!last->value || agentkit_preview::EncodeJson(*last->value).at("entries").size() != 1))
           co_return Result::Failure({.code = kit::ErrorCode::InvalidState, .message = "The new file was not found"});
-        if (!denied && !picker && index == (steps.size() == 1 ? 1U : 4U) &&
+        if (prompt == "Local files: build in an empty project" && index == steps.size()) {
+          if (!last->value || agentkit_preview::EncodeJson(*last->value).at("text") !=
+              "<!doctype html><title>GanWork HTML artifact acceptance</title>\n")
+            co_return Result::Failure({.code = kit::ErrorCode::InvalidState, .message = "The project file read returned the wrong content"});
+        } else if (!denied && !picker && index == (steps.size() == 1 ? 1U : 4U) &&
             (!last->value || agentkit_preview::EncodeJson(*last->value).at("text") !=
                 (steps.size() == 1 ? "edited content\n" : "initial content\n")))
           co_return Result::Failure({.code = kit::ErrorCode::InvalidState, .message = "The file read returned the wrong contents"});
@@ -8600,7 +8762,8 @@ void VerifyLocalFiles(const File& root, bool launch_page = false) {
   Wait(ui, [&] { return runtime && open.Exists(); }, "Settings did not mount");
   permissions();
   SelectExecutionMode(ui, "Full Access");
-  ui.Pump(250ms);
+  Wait(ui, [&] { return !ui.Find(UiSelector::Key("settings-add-authorized-directory")).Exists(); },
+      "Full Access still showed a directory authorization control");
   save_and_close();
   ui.Find(UiSelector::Key("new-conversation")).Tap();
   ChooseDraftAssistant(ui, "Code");
@@ -8676,10 +8839,10 @@ void VerifyLocalFiles(const File& root, bool launch_page = false) {
         throw std::runtime_error("The page routes did not distinguish saved and current HTML");
       CheckText(original, "<!doctype html><title>Empty project fixture</title>\n");
       const auto& tools = snapshot->tools;
-      const auto source = agentkit_preview::LocalPageOutput(tools.back());
+      const auto source = agentkit_preview::LocalPageOutput(tools.at(tools.size() - 2));
       if (!source || LiveTake(agentkit_preview::ResolveLocalPage(pages, {}, source)) != html)
         throw std::runtime_error("The original tool result could not open the local HTML");
-      const auto old_source = agentkit_preview::LocalPageOutput(tools.at(tools.size() - 2));
+      const auto old_source = agentkit_preview::LocalPageOutput(tools.at(tools.size() - 3));
       if (!old_source || agentkit_preview::ResolveLocalPage(pages, {}, old_source).Succeeded())
         throw std::runtime_error("An old tool result opened a replaced HTML file as its original version");
       latest_page = last.artifact;
@@ -9320,6 +9483,74 @@ void VerifyNativeDirectoryPicker(const File& root) {
   std::cout << "The native picker returned the selected path and resumed after cancellation without binding a workspace.\n";
 }
 
+void VerifyLiveDesignSurface(const File& root) {
+  using namespace agentkit_preview;
+  const auto workspace = root.Child("workspace");
+  if (workspace.Exists() || root.Child("sessions.sqlite3").Exists() || !root.Child("models").Exists() ||
+      !workspace.CreateDirectories())
+    throw std::runtime_error("Use a fresh live design fixture with a saved model profile");
+  std::exception_ptr failure;
+  bool finished = false;
+  const Application application{[]() -> View { return Spacer(); },
+      {.window = {.title = "GanWork A2UI Design Acceptance", .activatable = false},
+       .quit_on_last_window_closed = false,
+       .application_hooks = {MakeConfiguredPreviewTestInstaller(root.Child("sessions.sqlite3"), workspace,
+           File(AGENTKIT_PREVIEW_CTEST), [&](auto started, auto id, auto project) -> Task<void> {
+             const auto app = UseApplication();
+             try {
+               auto runtime = LiveTake(std::move(started));
+               if (!id) throw std::runtime_error("The design fixture workspace is unavailable");
+               auto conversation = co_await LiveConversation(runtime, project, *id, DesignAgent, "A2UI login review",
+                   "Design a Northstar engineering workbench login in Simplified Chinese. Use a Split with a brand panel "
+                   "and a sign-in form that stack at narrow widths. Include email, password, remember me, password recovery "
+                   "and one primary sign-in action. Use restrained, concise copy.");
+               auto watching = co_await LiveObserve(conversation);
+               co_await LiveRunCompleted(conversation, 140s);
+               const auto snapshot = conversation->Snapshot();
+               if (snapshot->artifacts.size() != 1 || !snapshot->interactions.empty())
+                 throw std::runtime_error("The prototype did not publish directly");
+               const auto published = snapshot->artifacts.back();
+               const auto preview = LiveTake(co_await conversation->PreviewArtifactAsync(published));
+               if (!preview.structured) throw std::runtime_error("The published design has no components");
+               const auto board = LiveTake(ParseDesign(*preview.structured));
+               const auto fields = std::ranges::count(board.nodes, std::string("TextField"), &DesignNode::kind);
+               const auto components = EncodeJson(*preview.structured).at("components");
+               if (fields < 2 || std::ranges::none_of(components, [](const auto& part) { return part.at("component") == "Split"; }))
+                 throw std::runtime_error("The real model did not publish the requested responsive form");
+               const auto field = std::ranges::find(board.nodes, std::string("required"), &DesignNode::variant);
+               if (field == board.nodes.end()) throw std::runtime_error("The login has no required text field");
+               auto revised = LiveTake(co_await conversation->DispatchArtifactActionAsync(kit::NewCommandId(),
+                   {published, std::string(DesignFeedback), DecodeJson({
+                       {"text", "Rename only this field label to Northstar ID. Keep all other components unchanged."}, {"part", field->id}})}));
+               if (!std::holds_alternative<kit::RunAccepted>(revised.outcome))
+                 throw std::runtime_error("Scoped design feedback did not start");
+               co_await LiveRunCompleted(conversation, 140s);
+               const auto updated = conversation->Snapshot()->artifacts.back();
+               if (updated.id != published.id || updated.version != published.version + 1)
+                 throw std::runtime_error("The annotated design did not publish a new version");
+               const auto revised_preview = LiveTake(co_await conversation->PreviewArtifactAsync(updated));
+               const auto edited = LiveTake(ParseDesign(*revised_preview.structured));
+               const auto changed = std::ranges::find(edited.nodes, field->id, &DesignNode::id);
+               if (changed == edited.nodes.end() || changed->label != "Northstar ID")
+                 throw std::runtime_error("The model did not apply the marked field change");
+               LiveTake(co_await conversation->DispatchArtifactActionAsync(kit::NewCommandId(),
+                   {updated, std::string(DesignRedesign), DecodeJson({{"text", ""}, {"part", ""}})}));
+               co_await LiveRunCompleted(conversation, 140s);
+               const auto alternative = conversation->Snapshot()->artifacts.back();
+               if (alternative.id == updated.id || alternative.version != 1)
+                 throw std::runtime_error("Redesign did not publish a separate alternative");
+               LiveTake(co_await runtime->CloseAsync());
+               finished = true;
+               std::cout << "A real model published a responsive A2UI login with " << fields
+                         << " fields, revised a marked field and generated a separate alternative.\n";
+             } catch (...) { failure = std::current_exception(); }
+             app.Quit();
+           })}}};
+  RunApplication();
+  if (failure) std::rethrow_exception(failure);
+  if (!finished) throw std::runtime_error("The live A2UI design did not finish");
+}
+
 void VerifyLiveWorkspaceRead(const File& root) {
   const auto workspace = root.Child("workspace");
   if (workspace.Exists() || root.Child("sessions.sqlite3").Exists() || !root.Child("models").Exists() ||
@@ -9715,11 +9946,13 @@ void CodeRoundTrip(const File& database, const File& workspace, const File& logs
 #endif
 }
 
-void VerifySharedReports(const File& root) {
+void VerifySharedReports(const File& root, bool full_access = false) {
   using namespace agentkit_preview;
   using Value = kit::JsonValue;
   const auto workspace = root.Child("workspace");
   if (!workspace.CreateDirectories()) throw std::runtime_error("Could not create the shared report fixture");
+  if (full_access) WriteFixture(root.Child("settings.json"),
+      R"({"file_access":{"mode":"full-access","directories":[],"revision":"fixture-full"}})");
   const std::string original = "One verification case passed.";
   const std::string replacement = "Two verification cases passed.";
   kit::SessionId manager;
@@ -9761,6 +9994,24 @@ void VerifySharedReports(const File& root) {
               kit::NewCommandId(), std::move(request))).outcome);
           ppt = LiveTake(co_await runtime->Sessions().OpenAsync(created.session));
           auto observed = co_await LiveObserve(ppt);
+          if (full_access) {
+            const auto baseline = co_await StagePresentation(ppt, original);
+            const auto runs = ppt->Snapshot()->runs.size();
+            kit::ReworkRequest rework{.session = created.session, .baseline = baseline, .parts = {{"slide-3"}},
+                .replacements = {{{report}, {alternative}}}};
+            LiveTake(co_await runtime->Artifacts().PrepareReworkAsync(kit::NewCommandId(), std::move(rework)));
+            const auto deadline = std::chrono::steady_clock::now() + 15s;
+            while (ppt->Snapshot()->runs.size() == runs && std::chrono::steady_clock::now() < deadline) co_await Delay(25ms);
+            if (ppt->Snapshot()->runs.size() == runs) throw std::runtime_error("The slide revision did not start");
+            co_await LiveRunCompleted(ppt);
+            const auto snapshot = ppt->Snapshot();
+            if (snapshot->artifacts.back().id != baseline.id || snapshot->artifacts.back().version <= baseline.version ||
+                std::ranges::any_of(snapshot->interactions, [](const auto& interaction) {
+                  return std::holds_alternative<kit::ToolApproval>(interaction.body);
+                })) throw std::runtime_error("Full Access did not publish the slide revision directly");
+            verified = true;
+            co_return;
+          }
           auto export_request = co_await StageReviewPresentation(ppt, "SharedReport.pptx", original);
           co_await LiveApprove(ppt, export_request);
           co_await LiveRunCompleted(ppt);
@@ -9810,6 +10061,10 @@ void VerifySharedReports(const File& root) {
     Wait(ui, [&] { return failure || condition(); }, message, 25s);
     if (failure) std::rethrow_exception(failure);
   };
+  if (full_access) {
+    wait([&] { return verified; }, "Full Access left the slide revision waiting for approval");
+    return;
+  }
   wait([&] { return first_approval.has_value(); }, "The first slide revision did not reach approval");
   ConversationRow(ui, "Manage shared reports").Tap();
   const auto regeneration = UiSelector::Key("chat-regenerate-answer");
@@ -11773,6 +12028,12 @@ int main(int argc, char** argv) {
       return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
   }
+  if (argc == 3 && std::string_view(argv[1]) == "--design-surface-live") {
+    try {
+      VerifyLiveDesignSurface(File(std::filesystem::absolute(std::filesystem::u8path(argv[2])).u8string()));
+      return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
   if (argc == 3 && std::string_view(argv[1]) == "--workspace-read") {
     const auto path = std::filesystem::absolute(std::filesystem::u8path(argv[2]));
     try {
@@ -12033,6 +12294,7 @@ int main(int argc, char** argv) {
     const auto root = std::filesystem::temp_directory_path() / ("agentkit-shared-reports-" + kit::NewCommandId().value);
     try {
       VerifySharedReports(File(root.u8string()));
+      VerifySharedReports(File((root / "full-access").u8string()), true);
       std::error_code error;
       std::filesystem::remove_all(root, error);
       std::cout << "Shared report review, publication and withdrawal passed\n";

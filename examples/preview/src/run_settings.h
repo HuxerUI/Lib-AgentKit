@@ -128,7 +128,7 @@ private:
 };
 
 huxerui::agentkit::PolicyDecision RouteToolReview(const huxerui::agentkit::PolicyRequest& request,
-    PermissionMode mode, bool needs_approval, bool requires_human);
+    PermissionMode mode, bool needs_approval);
 
 huxerui::agentkit::ToolReviewer MakeToolReviewer(huxerui::File export_folder,
     std::optional<huxerui::agentkit::AgentResult<huxerui::agentkit::ModelRegistration>> model,
