@@ -1,6 +1,24 @@
 #include "host_tools.h"
 
+#include "preview_json.h"
+
 #include <app_resources.h>
+#include <huxerui/data.h>
+#include <huxerui/huxerui.h>
+#include <huxerui/task.h>
+
+#include <algorithm>
+#include <cstdlib>
+#include <memory>
+#include <ranges>
+#include <string_view>
+
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace agentkit_preview {
 
@@ -11,31 +29,206 @@ std::optional<huxerui::StringResource> HostToolLabel(const huxerui::agentkit::To
   return {};
 }
 
+namespace {
+
+namespace kit = huxerui::agentkit;
+using Json = nlohmann::json;
+
+std::string LowerAsciiWeb(std::string_view text) {
+  std::string out(text);
+  for (auto& ch : out) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+  }
+  return out;
+}
+
+std::string ReadEnvValue(std::string_view name) {
+  if (name.empty()) return {};
+#ifdef _WIN32
+  std::wstring wname(name.begin(), name.end());
+  const DWORD needed = GetEnvironmentVariableW(wname.c_str(), nullptr, 0);
+  if (!needed) return {};
+  std::wstring wval(needed, L'\0');
+  const DWORD count = GetEnvironmentVariableW(wname.c_str(), wval.data(), needed);
+  if (!count || count >= needed) return {};
+  wval.resize(count);
+  const int len = WideCharToMultiByte(CP_UTF8, 0, wval.data(), static_cast<int>(wval.size()), nullptr, 0, nullptr, nullptr);
+  std::string out(len, '\0');
+  if (len) WideCharToMultiByte(CP_UTF8, 0, wval.data(), static_cast<int>(wval.size()), out.data(), len, nullptr, nullptr);
+  return out;
+#else
+  std::string key(name);
+  const char* val = std::getenv(key.c_str());
+  return val ? std::string(val) : std::string{};
+#endif
+}
+
+std::string ResolveKeyValue(std::string_view raw) {
+  auto trimmed = TrimModelField(std::string(raw));
+  if (trimmed.empty()) return {};
+  const auto env_name = ModelKeyEnvironment(trimmed);
+  if (!env_name.empty()) return ReadEnvValue(env_name);
+  return trimmed;
+}
+
+bool ValidApiKey(std::string_view key) {
+  return !key.empty() && key.size() <= 1024 &&
+      std::ranges::none_of(key, [](unsigned char ch) { return ch <= 32 || ch >= 127; });
+}
+
+bool ValidSearchEndpointUrl(std::string_view url) {
+  if (url.empty() || url.size() > 2048 ||
+      std::ranges::any_of(url, [](unsigned char ch) { return ch <= 32 || ch == 127 || ch == '\\'; })) {
+    return false;
+  }
+  const auto parsed = huxerui::Uri::Parse(url);
+  if (!parsed || !parsed->Authority() || parsed->Authority()->empty() ||
+      parsed->Authority()->find('@') != std::string_view::npos) {
+    return false;
+  }
+  const auto scheme = LowerAsciiWeb(parsed->Scheme());
+  if (scheme == "https") return true;
+  if (scheme != "http") return false;
+  auto host = *parsed->Authority();
+  if (host.starts_with('[')) {
+    const auto end = host.find(']');
+    if (end != std::string_view::npos) host = host.substr(0, end + 1);
+  } else if (const auto colon = host.find(':'); colon != std::string_view::npos) {
+    host = host.substr(0, colon);
+  }
+  const auto lower_host = LowerAsciiWeb(host);
+  return lower_host == "127.0.0.1" || lower_host == "localhost" || lower_host == "[::1]";
+}
+
+std::string WebToolLabel(huxerui::StringResource label) {
+  return huxerui::UseService<huxerui::Resources>()->GetString(label);
+}
+
+} // namespace
+
+WebSearchConfigHolder::WebSearchConfigHolder(WebSearchSettings settings, std::string env_endpoint, std::string env_key)
+    : settings_(std::move(settings)), env_endpoint_(std::move(env_endpoint)), env_key_(std::move(env_key)) {}
+
+void WebSearchConfigHolder::Update(WebSearchSettings settings) {
+  std::scoped_lock lock(mutex_);
+  settings_ = std::move(settings);
+}
+
+WebSearchConfigHolder::ResolvedConfig WebSearchConfigHolder::ResolveLocked() const {
+  ResolvedConfig out;
+  if (settings_.provider == WebSearchProviderKind::Off) {
+    if (!ValidApiKey(env_key_)) return out;
+    out.provider = WebSearchProviderKind::Brave;
+    out.endpoint = env_endpoint_.empty() ? "https://api.search.brave.com/res/v1/web/search" : env_endpoint_;
+    out.key = env_key_;
+    out.valid = ValidSearchEndpointUrl(out.endpoint);
+    return out;
+  }
+  out.provider = settings_.provider;
+  out.endpoint = TrimModelField(settings_.endpoint);
+  out.key = ResolveKeyValue(settings_.api_key);
+  switch (out.provider) {
+  case WebSearchProviderKind::Brave:
+    if (out.endpoint.empty()) out.endpoint = "https://api.search.brave.com/res/v1/web/search";
+    out.valid = ValidSearchEndpointUrl(out.endpoint) && ValidApiKey(out.key);
+    break;
+  case WebSearchProviderKind::Tavily:
+    if (out.endpoint.empty()) out.endpoint = "https://api.tavily.com/search";
+    out.valid = ValidSearchEndpointUrl(out.endpoint) && ValidApiKey(out.key);
+    break;
+  case WebSearchProviderKind::Searxng:
+    out.valid = ValidSearchEndpointUrl(out.endpoint);
+    break;
+  case WebSearchProviderKind::Off:
+    break;
+  }
+  return out;
+}
+
+bool WebSearchConfigHolder::Available() const {
+  std::scoped_lock lock(mutex_);
+  return ResolveLocked().valid;
+}
+
+std::string_view WebSearchConfigHolder::ActiveProviderName() const {
+  std::scoped_lock lock(mutex_);
+  const auto resolved = ResolveLocked();
+  if (!resolved.valid) return "off";
+  switch (resolved.provider) {
+  case WebSearchProviderKind::Brave: return "brave";
+  case WebSearchProviderKind::Tavily: return "tavily";
+  case WebSearchProviderKind::Searxng: return "searxng";
+  case WebSearchProviderKind::Off: return "off";
+  }
+  return "off";
+}
+
+std::string WebSearchConfigHolder::ResolvedEndpoint() const {
+  std::scoped_lock lock(mutex_);
+  const auto resolved = ResolveLocked();
+  return resolved.valid ? resolved.endpoint : std::string{};
+}
+
+std::shared_ptr<kit::WebSearchProvider> WebSearchConfigHolder::CreateProvider() const {
+  std::scoped_lock lock(mutex_);
+  const auto resolved = ResolveLocked();
+  if (!resolved.valid) return nullptr;
+  auto key_fn = [key = resolved.key]() -> kit::Async<std::string> {
+    co_return kit::AgentResult<std::string>::Success(key);
+  };
+  switch (resolved.provider) {
+  case WebSearchProviderKind::Brave:
+    return kit::MakeBraveWebSearchProvider({.endpoint = resolved.endpoint, .api_key = std::move(key_fn)});
+  case WebSearchProviderKind::Tavily:
+    return kit::MakeTavilyWebSearchProvider({.endpoint = resolved.endpoint, .api_key = std::move(key_fn)});
+  case WebSearchProviderKind::Searxng: {
+    kit::SearxngWebSearchOptions opts{.endpoint = resolved.endpoint};
+    if (!resolved.key.empty()) opts.api_key = std::move(key_fn);
+    return kit::MakeSearxngWebSearchProvider(std::move(opts));
+  }
+  case WebSearchProviderKind::Off:
+    return nullptr;
+  }
+  return nullptr;
+}
+
+kit::AgentResult<void> RegisterWebTools(const std::shared_ptr<kit::AgentRuntime>& runtime,
+    std::shared_ptr<LocalFileAccess> access, std::shared_ptr<WebSearchConfigHolder> search) {
+  kit::WebToolsOptions web_options{
+      .search_provider = [search]() -> std::shared_ptr<kit::WebSearchProvider> {
+        return search ? search->CreateProvider() : nullptr;
+      },
+      .search_title = [] { return WebToolLabel(app::strings::ui_tool_web_search); },
+      .fetch_title = [] { return WebToolLabel(app::strings::ui_tool_web_fetch); },
+      .format_search_preview = [search](const kit::WebSearchRequest& req) {
+        const auto endpoint = search ? search->ResolvedEndpoint() : std::string{};
+        return endpoint.empty() ? req.query : endpoint + "\n" + req.query;
+      },
+      .capture_revision = [access]() {
+        return access ? access->Current()->revision : std::string{};
+      },
+      .revision_changed = [access](std::string_view rev) {
+        return access && !rev.empty() && access->Current()->revision != rev;
+      },
+      .default_fetch_format = kit::WebFetchFormat::Markdown,
+      .emit_source_blocks = true,
+  };
+  auto registered = runtime->RegisterTool(kit::MakeWebFetchTool(web_options));
+  if (!registered.Succeeded()) return registered;
+  return runtime->RegisterTool(kit::MakeWebSearchTool(std::move(web_options)));
+}
+
 } // namespace agentkit_preview
 
 #ifdef _WIN32
-#include "preview_json.h"
 #include "ssh_workspace.h"
 #include "windows_process.h"
 
-#include <huxerui/clipboard.h>
-#include <huxerui/huxerui.h>
-#include <huxerui/task.h>
-
-#include <algorithm>
 #include <array>
 #include <chrono>
 #include <filesystem>
-#include <memory>
-#include <ranges>
-#include <string_view>
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <windows.h>
 #include <wincrypt.h>
-#include <winhttp.h>
 
 namespace agentkit_preview {
 namespace {
@@ -297,208 +490,6 @@ Execution ExecutePowerShell(Json plan, std::stop_token stop, std::shared_ptr<Loc
   return Execution::Success(std::move(result));
 }
 
-struct HttpEndpoint {
-  std::wstring host;
-  std::wstring target;
-  INTERNET_PORT port;
-  bool secure;
-};
-
-std::optional<HttpEndpoint> ParseEndpoint(std::string_view url) {
-  if (url.size() > 4096 || std::ranges::any_of(url, [](unsigned char ch) { return ch <= 32 || ch == 127 || ch == '\\'; }))
-    return {};
-  auto text = Wide(url.substr(0, url.find('#')));
-  URL_COMPONENTSW fields{};
-  fields.dwStructSize = sizeof(fields);
-  fields.dwHostNameLength = fields.dwUrlPathLength = fields.dwExtraInfoLength = static_cast<DWORD>(-1);
-  fields.dwUserNameLength = fields.dwPasswordLength = static_cast<DWORD>(-1);
-  if (!WinHttpCrackUrl(text.c_str(), static_cast<DWORD>(text.size()), 0, &fields) || !fields.dwHostNameLength ||
-      fields.dwUserNameLength || fields.dwPasswordLength ||
-      (fields.nScheme != INTERNET_SCHEME_HTTP && fields.nScheme != INTERNET_SCHEME_HTTPS))
-    return {};
-  HttpEndpoint result{
-      std::wstring(fields.lpszHostName, fields.dwHostNameLength),
-      fields.dwUrlPathLength ? std::wstring(fields.lpszUrlPath, fields.dwUrlPathLength) : L"/",
-      fields.nPort, fields.nScheme == INTERNET_SCHEME_HTTPS};
-  if (fields.dwExtraInfoLength) result.target.append(fields.lpszExtraInfo, fields.dwExtraInfoLength);
-  return result;
-}
-
-struct HttpHandle {
-  HINTERNET value;
-  ~HttpHandle() { if (value) WinHttpCloseHandle(value); }
-};
-
-struct HttpBody {
-  std::string bytes;
-  std::string content_type;
-  bool truncated = false;
-};
-
-kit::AgentResult<HttpBody> HttpGet(const HttpEndpoint& url, const std::wstring& headers,
-    const LocalFileAccess& access, const std::string& revision, std::stop_token stop) {
-  using Result = kit::AgentResult<HttpBody>;
-  const auto deadline = std::chrono::steady_clock::now() + 25s;
-  const auto stopped = [&] { return Interrupted(access, revision, stop); };
-  const auto failure = [&](std::string message) {
-    return Fail<HttpBody>(kit::ErrorCode::ProviderFailure, std::move(message));
-  };
-  HttpHandle session{WinHttpOpen(L"GanWork/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-      WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0)};
-  if (!session.value || !WinHttpSetTimeouts(session.value, 5000, 5000, 5000, 5000))
-    return failure("Could not initialize the web request");
-  HttpHandle connection{WinHttpConnect(session.value, url.host.c_str(), url.port, 0)};
-  if (!connection.value) return failure("Could not open the web connection");
-  HttpHandle request{WinHttpOpenRequest(connection.value, L"GET", url.target.c_str(), nullptr, WINHTTP_NO_REFERER,
-      WINHTTP_DEFAULT_ACCEPT_TYPES, url.secure ? WINHTTP_FLAG_SECURE : 0)};
-  DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
-  if (!request.value || !WinHttpSetOption(request.value, WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)))
-    return failure("Could not prepare the web request");
-  if (stopped()) return failure("Web request cancelled");
-  if (!WinHttpSendRequest(request.value, headers.c_str(), static_cast<DWORD>(headers.size()),
-          WINHTTP_NO_REQUEST_DATA, 0, 0, 0) || stopped() || !WinHttpReceiveResponse(request.value, nullptr))
-    return failure("The web request failed or timed out");
-
-  DWORD status = 0;
-  DWORD size = sizeof(status);
-  if (!WinHttpQueryHeaders(request.value, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-          WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX))
-    return failure("The web server did not provide an HTTP status");
-  if (status >= 300 && status < 400) return failure("The server redirected the approved URL. Request the destination separately.");
-  if (status < 200 || status >= 300) return failure("Web request returned HTTP " + std::to_string(status));
-
-  HttpBody body;
-  std::array<wchar_t, 256> content_type{};
-  size = sizeof(content_type);
-  if (WinHttpQueryHeaders(request.value, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX,
-          content_type.data(), &size, WINHTTP_NO_HEADER_INDEX))
-    body.content_type = Utf8(content_type.data());
-
-  constexpr std::size_t max_body = 1 << 20;
-  std::array<char, 8192> buffer{};
-  while (!stopped() && std::chrono::steady_clock::now() < deadline) {
-    DWORD count = 0;
-    if (!WinHttpReadData(request.value, buffer.data(), static_cast<DWORD>(buffer.size()), &count))
-      return failure("Could not read the web response");
-    if (stopped()) break;
-    if (!count) return Result::Success(std::move(body));
-    const auto keep = std::min<std::size_t>(count, max_body - body.bytes.size());
-    body.bytes.append(buffer.data(), keep);
-    if (keep < count) {
-      body.truncated = true;
-      return Result::Success(std::move(body));
-    }
-  }
-  return failure("Web response timed out");
-}
-
-std::string QueryParameter(std::string_view text) {
-  constexpr std::string_view hex = "0123456789ABCDEF";
-  std::string result;
-  for (unsigned char ch : text) {
-    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
-        ch == '-' || ch == '_' || ch == '.' || ch == '~') {
-      result += static_cast<char>(ch);
-    } else {
-      result += '%';
-      result += hex[ch >> 4];
-      result += hex[ch & 15];
-    }
-  }
-  return result;
-}
-
-std::string LowerAscii(std::string text) {
-  for (auto& ch : text) if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-  return text;
-}
-
-std::string PageText(std::string bytes) {
-  auto lower = LowerAscii(bytes);
-  for (const std::string_view tag : {"head", "script", "style", "template", "iframe", "noscript", "svg"}) {
-    const std::string opener = "<" + std::string(tag);
-    const std::string closer = "</" + std::string(tag);
-    std::size_t start = 0;
-    while ((start = lower.find(opener, start)) != std::string::npos) {
-      const auto tag_end = start + opener.size();
-      if (tag_end < lower.size() && std::string_view{" \t\r\n>/"}.find(lower[tag_end]) == std::string_view::npos) {
-        start = tag_end;
-        continue;
-      }
-      const auto close = lower.find(closer, tag_end);
-      const auto end = close == std::string::npos ? close : lower.find('>', close + closer.size());
-      const auto length = end == std::string::npos ? bytes.size() - start : end + 1 - start;
-      bytes.erase(start, length);
-      lower.erase(start, length);
-    }
-  }
-  auto rich = huxerui::ClipboardItem{.html = std::move(bytes)}.ToAttributedText();
-  return rich.Succeeded() ? CleanText(rich.Value().PlainText()) : std::string{};
-}
-
-bool LimitText(std::string& text, std::size_t max_bytes) {
-  if (text.size() <= max_bytes) return false;
-  while ((static_cast<unsigned char>(text[max_bytes]) & 0xc0U) == 0x80U) --max_bytes;
-  text.resize(max_bytes);
-  return true;
-}
-
-Execution WebError(const kit::AgentError& error) {
-  return Execution::Success({.outcome = kit::ToolOutcome::Failed, .reason = error});
-}
-
-Execution ExecuteWeb(Json plan, std::stop_token stop, std::shared_ptr<LocalFileAccess> access, WebSearchConfiguration search) {
-  const auto revision = plan.at("revision").get<std::string>();
-  if (Interrupted(*access, revision, stop)) return Cancelled();
-  auto url = plan.at("url").get<std::string>();
-  auto parsed = ParseEndpoint(url);
-  if (!parsed) return Fail<kit::ToolExecutionResult>(kit::ErrorCode::InvalidArgument, "Expected a valid HTTP or HTTPS URL");
-  const bool searching = plan.contains("query");
-  std::wstring headers = L"Accept: text/html, text/plain, text/markdown, application/json\r\n";
-  if (searching) {
-    if (!search.Available() || search.endpoint != url)
-      return Fail<kit::ToolExecutionResult>(kit::ErrorCode::Conflict, "Web search configuration changed");
-    parsed->target += Wide((parsed->target.find(L'?') == std::wstring::npos ? "?" : "&") +
-        std::string("q=") + QueryParameter(plan.at("query").get<std::string>()) + "&count=" +
-        std::to_string(plan.at("max_results").get<unsigned>()));
-    headers = L"Accept: application/json\r\nX-Subscription-Token: " + Wide(search.key) + L"\r\n";
-  }
-  auto body = HttpGet(*parsed, headers, *access, revision, stop);
-  if (Interrupted(*access, revision, stop)) return Cancelled();
-  if (!body.Succeeded()) return WebError(body.Error());
-
-  if (searching) {
-    const auto response = Json::parse(body.Value().bytes, nullptr, false);
-    if (!response.is_object() || !response.contains("web") || !response.at("web").is_object() ||
-        !response.at("web").contains("results") || !response.at("web").at("results").is_array())
-      return Fail<kit::ToolExecutionResult>(kit::ErrorCode::ProviderFailure, "The search provider did not return a result list");
-    auto results = Json::array();
-    for (const auto& entry : response.at("web").at("results")) {
-      if (!entry.is_object() || !entry.contains("url") || !entry.at("url").is_string()) continue;
-      const auto result_url = entry.at("url").get<std::string>();
-      if (!ParseEndpoint(result_url)) continue;
-      const auto field = [&](const char* key, std::size_t max) {
-        auto text = entry.contains(key) && entry.at(key).is_string() ? PageText(entry.at(key).get<std::string>()) : std::string{};
-        LimitText(text, max);
-        return text;
-      };
-      results.push_back({{"title", field("title", 400)}, {"url", result_url}, {"snippet", field("description", 800)}});
-      if (results.size() >= plan.at("max_results").get<unsigned>()) break;
-    }
-    return Execution::Success({.outcome = kit::ToolOutcome::Succeeded,
-        .model_value = DecodeJson(Json{{"query", plan.at("query")}, {"results", std::move(results)}})});
-  }
-
-  auto response = std::move(body).Value();
-  auto type = LowerAscii(response.content_type.substr(0, response.content_type.find(';')));
-  if (!type.starts_with("text/") && type != "application/json")
-    return Fail<kit::ToolExecutionResult>(kit::ErrorCode::Unsupported, "This URL does not return a text page");
-  auto page = type == "text/html" ? PageText(std::move(response.bytes)) : CleanText(std::move(response.bytes));
-  response.truncated |= LimitText(page, 32000);
-  return Execution::Success({.outcome = kit::ToolOutcome::Succeeded,
-      .model_value = DecodeJson(Json{{"url", url}, {"text", std::move(page)}, {"truncated", response.truncated}})});
-}
-
 using Prepared = kit::AgentResult<kit::PreparedChange>;
 
 std::string Label(huxerui::StringResource label) {
@@ -520,27 +511,6 @@ kit::Async<kit::PreparedChange> PreparePowerShell(const LocalFileAccess& access,
   const auto details = huxerui::UseService<huxerui::Resources>()->GetString(app::strings::ui_tool_powershell_approval);
   co_return Prepared::Success({.preview = {.title = Label(app::strings::ui_tool_powershell),
       .summary = details + "\n" + folder + "\n\n" + command},
-      .execution_data = DecodeJson(std::move(plan)), .undo_support = kit::UndoSupport::None});
-}
-
-kit::Async<kit::PreparedChange> PrepareWeb(const LocalFileAccess& access, const WebSearchConfiguration* search,
-    kit::ToolRequest request) {
-  const auto args = EncodeJson(request.arguments);
-  const auto url = search ? search->endpoint : args.at("url").get<std::string>();
-  if (!ParseEndpoint(url) || (search && !search->Available()))
-    co_return Fail<kit::PreparedChange>(kit::ErrorCode::InvalidArgument, "The web URL or search endpoint is invalid");
-  auto summary = url;
-  Json plan{{"url", url}, {"revision", access.Current()->revision}};
-  if (search) {
-    const auto query = args.at("query").get<std::string>();
-    if (query.empty() || query.size() > 400 || std::ranges::any_of(query, [](unsigned char ch) { return ch < 32 || ch == 127; }))
-      co_return Fail<kit::PreparedChange>(kit::ErrorCode::InvalidArgument, "Enter a search query of at most 400 UTF-8 bytes");
-    summary += "\n" + query;
-    plan["query"] = query;
-    plan["max_results"] = args.value("max_results", 5);
-  }
-  co_return Prepared::Success({.preview = {
-      .title = Label(search ? app::strings::ui_tool_web_search : app::strings::ui_tool_web_fetch), .summary = std::move(summary)},
       .execution_data = DecodeJson(std::move(plan)), .undo_support = kit::UndoSupport::None});
 }
 
@@ -602,13 +572,6 @@ kit::AgentResult<Json> RequestSshWorkspace(const SshWorkspace& workspace, Json r
   return kit::AgentResult<Json>::Success(std::move(result.at("value")));
 }
 
-bool WebSearchConfiguration::Available() const {
-  if (key.empty() || key.size() > 1024 || std::ranges::any_of(key, [](unsigned char ch) { return ch <= 32 || ch >= 127; }))
-    return false;
-  auto url = ParseEndpoint(endpoint);
-  return url && (url->secure || url->host == L"127.0.0.1");
-}
-
 kit::ToolResourceResolver HostToolResources(std::shared_ptr<CodeWorkspaces> workspaces,
     std::shared_ptr<LocalFileAccess> access) {
   return [workspaces = std::move(workspaces), access = std::move(access)](kit::ToolInvocation invocation)
@@ -638,7 +601,7 @@ kit::ToolResourceResolver HostToolResources(std::shared_ptr<CodeWorkspaces> work
 }
 
 kit::AgentResult<void> RegisterHostTools(const std::shared_ptr<kit::AgentRuntime>& runtime,
-    std::shared_ptr<LocalFileAccess> access, WebSearchConfiguration search) {
+    std::shared_ptr<LocalFileAccess> access, std::shared_ptr<WebSearchConfigHolder> search) {
   auto shell = runtime->RegisterTool({.id = RunPowerShell, .version = 1,
       .description = "Run a Windows PowerShell command. Returns exit_code, stdout, stderr, and truncated. "
           "The default working directory is the linked project or this run's private task directory.",
@@ -654,28 +617,7 @@ kit::AgentResult<void> RegisterHostTools(const std::shared_ptr<kit::AgentRuntime
         co_return co_await huxerui::RunWorker(ExecutePowerShell, std::move(data), context.StopToken(), access);
       }});
   if (!shell.Succeeded()) return shell;
-  auto fetch = runtime->RegisterTool({.id = WebFetch, .version = 1,
-      .description = "Read an HTTP or HTTPS page as plain text. Returns the URL, text, and whether the result was truncated.",
-      .input_schema = Schema({{"url", {{"type", "string"}}}}, "url"), .effect = kit::ToolEffect::Read,
-      .prepare = [access](kit::ToolPrepareContext, kit::ToolRequest request) {
-        return PrepareWeb(*access, nullptr, std::move(request));
-      },
-      .execute = [access](kit::ToolContext context, kit::PreparedToolCall call) -> kit::Async<kit::ToolExecutionResult> {
-        auto data = EncodeJson(call.change.execution_data);
-        co_return co_await huxerui::RunWorker(ExecuteWeb, std::move(data), context.StopToken(), access, WebSearchConfiguration{});
-      }});
-  if (!fetch.Succeeded()) return fetch;
-  return runtime->RegisterTool({.id = WebSearch, .version = 1,
-      .description = "Search the web using the configured provider. Returns titles, URLs and short snippets.",
-      .input_schema = Schema({{"query", {{"type", "string"}}},
-          {"max_results", {{"type", "integer"}, {"minimum", 1}, {"maximum", 10}}}}, "query"), .effect = kit::ToolEffect::Read,
-      .prepare = [access, search](kit::ToolPrepareContext, kit::ToolRequest request) {
-        return PrepareWeb(*access, &search, std::move(request));
-      },
-      .execute = [access, search](kit::ToolContext context, kit::PreparedToolCall call) -> kit::Async<kit::ToolExecutionResult> {
-        auto data = EncodeJson(call.change.execution_data);
-        co_return co_await huxerui::RunWorker(ExecuteWeb, std::move(data), context.StopToken(), access, search);
-      }});
+  return RegisterWebTools(runtime, std::move(access), std::move(search));
 }
 
 } // namespace agentkit_preview

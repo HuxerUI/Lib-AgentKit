@@ -12,6 +12,15 @@ namespace agentkit_preview {
 enum class PreviewAppearance { Dark, Light, System };
 enum class PreviewPalette;
 enum class ReplyTone { Default, Concise, Friendly, Formal };
+enum class WebSearchProviderKind { Off, Brave, Tavily, Searxng };
+
+struct WebSearchSettings {
+  WebSearchProviderKind provider = WebSearchProviderKind::Off;
+  std::string endpoint;
+  std::string api_key;
+
+  bool operator==(const WebSearchSettings&) const = default;
+};
 
 struct PreviewSettings {
   PreviewAppearance appearance = PreviewAppearance::Dark;
@@ -24,6 +33,7 @@ struct PreviewSettings {
   std::optional<huxerui::agentkit::ModelProviderRef> image_generation_model;
   LocalFilePermissions file_access;
   std::vector<McpServer> mcp_servers;
+  WebSearchSettings web_search;
 
   bool operator==(const PreviewSettings&) const = default;
 };
@@ -39,6 +49,8 @@ huxerui::View PreviewSettingsPage(huxerui::State<PreviewSettings> current, huxer
     RemoveModelProfile remove_model,
     std::function<void()> close, std::function<huxerui::agentkit::Async<void>(LocalFilePermissions)> apply_file_access,
     std::shared_ptr<ImportedSkillSource> imported_skills, std::shared_ptr<McpConnections> mcp,
-    std::shared_ptr<huxerui::agentkit::AgentRuntime> runtime, huxerui::State<bool> busy);
+    std::shared_ptr<huxerui::agentkit::AgentRuntime> runtime, huxerui::State<bool> busy,
+    std::function<huxerui::agentkit::Async<void>(WebSearchSettings)> apply_web_search = {},
+    std::function<huxerui::agentkit::Async<std::string>()> export_diagnostics = {});
 
 } // namespace agentkit_preview

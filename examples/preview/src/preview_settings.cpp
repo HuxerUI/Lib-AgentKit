@@ -13,6 +13,14 @@
 #include <array>
 #include <set>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <wincrypt.h>
+#endif
+
 namespace agentkit_preview {
 namespace {
 
@@ -23,6 +31,84 @@ using Json = nlohmann::json;
 constexpr std::size_t instruction_limit = 4096;
 const std::array appearance_labels{::app::strings::ui_dark, ::app::strings::ui_light, ::app::strings::ui_follow_system};
 const std::array tone_labels{::app::strings::ui_default, ::app::strings::ui_concise, ::app::strings::ui_friendly, ::app::strings::ui_formal};
+const std::array web_search_provider_labels{
+    ::app::strings::ui_web_search_off,
+    ::app::strings::ui_web_search_brave,
+    ::app::strings::ui_web_search_tavily,
+    ::app::strings::ui_web_search_searxng,
+};
+
+constexpr std::size_t max_web_key_bytes = 4096;
+
+#ifdef _WIN32
+struct ProtectedSecretBlob {
+  DATA_BLOB blob{};
+
+  ~ProtectedSecretBlob() {
+    if (!blob.pbData) return;
+    SecureZeroMemory(blob.pbData, blob.cbData);
+    LocalFree(blob.pbData);
+  }
+};
+
+std::vector<std::uint8_t> ProtectWebKey(const std::string& key) {
+  std::string copy = key;
+  DATA_BLOB input{static_cast<DWORD>(copy.size()), reinterpret_cast<BYTE*>(copy.data())};
+  ProtectedSecretBlob output;
+  const bool ok = CryptProtectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output.blob) != 0;
+  SecureZeroMemory(copy.data(), copy.size());
+  if (!ok) throw std::runtime_error("Windows could not protect the web search API key.");
+  return {output.blob.pbData, output.blob.pbData + output.blob.cbData};
+}
+
+std::string UnprotectWebKey(const Json& value) {
+  if (!value.is_array() || value.empty() || value.size() > max_web_key_bytes * 2) return {};
+  auto bytes = value.get<std::vector<std::uint8_t>>();
+  DATA_BLOB input{static_cast<DWORD>(bytes.size()), bytes.data()};
+  ProtectedSecretBlob output;
+  if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output.blob) ||
+      !output.blob.cbData || output.blob.cbData > max_web_key_bytes) {
+    return {};
+  }
+  return {reinterpret_cast<const char*>(output.blob.pbData), output.blob.cbData};
+}
+#endif
+
+std::string_view WebSearchProviderId(WebSearchProviderKind kind) {
+  switch (kind) {
+  case WebSearchProviderKind::Off: return "off";
+  case WebSearchProviderKind::Brave: return "brave";
+  case WebSearchProviderKind::Tavily: return "tavily";
+  case WebSearchProviderKind::Searxng: return "searxng";
+  }
+  return "off";
+}
+
+WebSearchProviderKind ParseWebSearchProvider(std::string_view id) {
+  if (id == "brave") return WebSearchProviderKind::Brave;
+  if (id == "tavily") return WebSearchProviderKind::Tavily;
+  if (id == "searxng") return WebSearchProviderKind::Searxng;
+  return WebSearchProviderKind::Off;
+}
+
+WebSearchSettings ReadWebSearchSettings(const Json& doc) {
+  WebSearchSettings settings;
+  const auto it = doc.find("web_search");
+  if (it == doc.end() || !it->is_object()) return settings;
+  settings.provider = ParseWebSearchProvider(it->value("provider", std::string{"off"}));
+  settings.endpoint = TrimModelField(it->value("endpoint", std::string{}));
+  if (settings.endpoint.size() > 2048) settings.endpoint.clear();
+  const auto env = TrimModelField(it->value("api_key_env", std::string{}));
+  if (!env.empty()) {
+    settings.api_key = "${" + env + "}";
+  }
+#ifdef _WIN32
+  else if (const auto protected_key = it->find("protected_api_key"); protected_key != it->end()) {
+    settings.api_key = UnprotectWebKey(*protected_key);
+  }
+#endif
+  return settings;
+}
 
 struct PaletteChoice {
   PreviewPalette palette;
@@ -37,7 +123,7 @@ const std::array palettes{
     PaletteChoice{PreviewPalette::Sandstone, "sandstone", ::app::strings::ui_palette_sandstone},
 };
 
-enum class SettingsSection { Models, Personalization, Appearance, Permissions, Skills, Mcp, Storage };
+enum class SettingsSection { Models, Personalization, Appearance, Permissions, Skills, Mcp, WebSearch, Storage };
 
 struct SettingsCategory {
   SettingsSection section;
@@ -52,6 +138,7 @@ const std::array categories{
     SettingsCategory{SettingsSection::Permissions, ::app::strings::ui_permissions, "settings-section-permissions"},
     SettingsCategory{SettingsSection::Skills, ::app::strings::ui_skills, "settings-section-skills"},
     SettingsCategory{SettingsSection::Mcp, ::app::strings::ui_mcp, "settings-section-mcp"},
+    SettingsCategory{SettingsSection::WebSearch, ::app::strings::ui_web_search, "settings-section-web-search"},
     SettingsCategory{SettingsSection::Storage, ::app::strings::ui_storage, "settings-section-storage"},
 };
 
@@ -341,7 +428,8 @@ kit::Async<PreviewSettings> ReadPreviewSettings(File file, PermissionMode defaul
         .instructions = std::move(instructions), .daily_model = ReadModel(doc, "daily_model"),
         .image_model = ReadModel(doc, "image_model"), .review_model = ReadModel(doc, "review_model"),
         .image_generation_model = image_generation_model, .file_access = std::move(file_access),
-        .mcp_servers = ReadMcpServers(doc.value("mcp_servers", Json::array()))});
+        .mcp_servers = ReadMcpServers(doc.value("mcp_servers", Json::array())),
+        .web_search = ReadWebSearchSettings(doc)});
   } catch (const std::exception&) {
     co_return Result::Failure({.code = kit::ErrorCode::InvalidArgument, .message = "The saved Preview settings are invalid."});
   }
@@ -367,13 +455,44 @@ kit::Async<void> SavePreviewSettings(File file, PreviewSettings settings) {
     }
     mcp_servers.push_back(std::move(record));
   }
+  settings.web_search.endpoint = TrimModelField(std::move(settings.web_search.endpoint));
+  settings.web_search.api_key = TrimModelField(std::move(settings.web_search.api_key));
+  if (settings.web_search.endpoint.size() > 2048 ||
+      settings.web_search.endpoint.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
+    co_return Result::Failure({.code = kit::ErrorCode::InvalidArgument, .message = "Enter a valid web search endpoint URL."});
+  }
+  if (settings.web_search.api_key.size() > max_web_key_bytes ||
+      settings.web_search.api_key.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
+    co_return Result::Failure({.code = kit::ErrorCode::InvalidArgument, .message = "Enter a single-line web search API key."});
+  }
+  Json web_search_json{
+      {"provider", WebSearchProviderId(settings.web_search.provider)},
+      {"endpoint", settings.web_search.endpoint},
+  };
+  if (!settings.web_search.api_key.empty()) {
+    const auto env_name = ModelKeyEnvironment(settings.web_search.api_key);
+    if (!env_name.empty()) {
+      web_search_json["api_key_env"] = env_name;
+    } else {
+#ifdef _WIN32
+      try {
+        web_search_json["protected_api_key"] = ProtectWebKey(settings.web_search.api_key);
+      } catch (const std::exception& err) {
+        co_return Result::Failure({.code = kit::ErrorCode::PersistenceFailure, .message = err.what()});
+      }
+#else
+      co_return Result::Failure({.code = kit::ErrorCode::InvalidArgument,
+          .message = "Use an environment variable reference such as ${ENV_VAR} for the web search API key."});
+#endif
+    }
+  }
   auto contents = Json{{"appearance", static_cast<std::size_t>(settings.appearance)},
       {"palette", palette == palettes.end() ? palettes.front().id : palette->id},
       {"tone", static_cast<std::size_t>(settings.tone)}, {"instructions", std::move(settings.instructions)},
       {"daily_model", ModelRecord(settings.daily_model)}, {"image_model", ModelRecord(settings.image_model)},
       {"review_model", ModelRecord(settings.review_model)},
       {"image_generation_model", ModelRecord(settings.image_generation_model)},
-      {"mcp_servers", std::move(mcp_servers)}, {"file_access", {
+      {"mcp_servers", std::move(mcp_servers)}, {"web_search", std::move(web_search_json)}, {"file_access", {
         {"mode", settings.file_access.mode == PermissionMode::FullAccess ? "full-access" :
                  settings.file_access.mode == PermissionMode::AutoReview ? "auto-review" : "ask"},
         {"directories", std::move(settings.file_access.directories)},
@@ -415,21 +534,29 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
     std::shared_ptr<RunSettings> models, File file, AddModelProfile add_model, EditModelProfile edit_model,
     RemoveModelProfile remove_model, std::function<void()> close,
     std::function<kit::Async<void>(LocalFilePermissions)> apply_file_access, std::shared_ptr<ImportedSkillSource> imported_skills,
-    std::shared_ptr<McpConnections> mcp, std::shared_ptr<kit::AgentRuntime> runtime, State<bool> busy) {
+    std::shared_ptr<McpConnections> mcp, std::shared_ptr<kit::AgentRuntime> runtime, State<bool> busy,
+    std::function<kit::Async<void>(WebSearchSettings)> apply_web_search,
+    std::function<kit::Async<std::string>()> export_diagnostics) {
   const auto baseline = current.Get();
   const auto draft = UseState(baseline);
   const auto draft_baseline = UseState(baseline);
   const auto instructions = UseState(TextEditingValue::FromText(baseline.instructions));
+  const auto web_endpoint = UseState(TextEditingValue::FromText(baseline.web_search.endpoint));
+  const auto web_key = UseState(TextEditingValue::FromText(baseline.web_search.api_key));
+  const auto diagnostics_busy = UseState(false);
+  const auto diagnostics_exported = UseState(std::string{});
   const auto error = UseState(std::string{});
   const auto extensions_changed = UseState(std::size_t{0});
   const auto section = UseState(SettingsSection::Models);
   const auto dialog = UseDialog();
   const auto picker = UseService<FilePicker>();
   const auto tasks = UseApplicationTaskScope();
-  Lifecycle([baseline, draft_baseline, draft, instructions, models] {
+  Lifecycle([baseline, draft_baseline, draft, instructions, web_endpoint, web_key, models] {
     if (draft.Get() == draft_baseline.Get()) {
       draft = baseline;
       instructions = TextEditingValue::FromText(baseline.instructions);
+      web_endpoint = TextEditingValue::FromText(baseline.web_search.endpoint);
+      web_key = TextEditingValue::FromText(baseline.web_search.api_key);
     } else {
       auto updated = draft.Get();
       ClearRetiredModelRoles(updated, *models);
@@ -446,13 +573,14 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
   auto fields = UseEnvironment<TextFieldStyle>();
   fields.show_label = false;
   const auto secondary = PreviewSecondaryButton(UseEnvironment<ButtonStyle>(), colors);
-  const auto save = [current, draft, file, tasks, error, busy, apply_file_access, mcp, models] {
+  const auto save = [current, draft, file, tasks, error, busy, apply_file_access, apply_web_search, mcp, models] {
     if (busy.Get()) return;
     busy = true;
     error = "";
-    tasks.Launch([current, draft, file, value = draft.Get(), busy, error, apply_file_access, mcp, models]() mutable -> Task<void> {
+    tasks.Launch([current, draft, file, value = draft.Get(), busy, error, apply_file_access, apply_web_search, mcp, models]() mutable -> Task<void> {
       ClearRetiredModelRoles(value, *models);
       const bool access_changed = value.file_access != current->file_access;
+      const bool web_search_changed = value.web_search != current->web_search;
       if (access_changed) value.file_access.revision = kit::NewCommandId().value;
       auto saved = co_await SavePreviewSettings(file, value);
       if (saved.Succeeded()) {
@@ -469,6 +597,10 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
           auto current_draft = draft.Get();
           current_draft.file_access.revision = value.file_access.revision;
           draft = std::move(current_draft);
+        }
+        if (web_search_changed && apply_web_search) {
+          auto updated = co_await apply_web_search(value.web_search);
+          if (!updated.Succeeded()) error = updated.Error().message;
         }
         if (mcp_changed && !raises_mode) co_await withdraw_connections();
         ClearRetiredModelRoles(value, *models);
@@ -791,14 +923,86 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
     content.push_back(SettingsPanel(std::move(rows), colors).Key("settings-mcp-servers"));
     break;
   }
-  case SettingsSection::Storage:
-    content.push_back(SettingsPanel({
+  case SettingsSection::WebSearch: {
+    const auto provider = draft->web_search.provider;
+    const auto endpoint_placeholder = provider == WebSearchProviderKind::Tavily
+        ? std::string("https://api.tavily.com/search")
+        : provider == WebSearchProviderKind::Searxng
+        ? std::string("https://searx.example.com/search")
+        : std::string("https://api.search.brave.com/res/v1/web/search");
+    std::vector<View> rows{
+        SettingsRow(::app::strings::ui_web_search_provider, ::app::strings::ui_web_search_provider_help,
+            Select(web_search_provider_labels, static_cast<std::size_t>(provider),
+                [](const StringResource& label) { return Text(label); })
+                .Label(::app::strings::ui_web_search_provider)
+                .OnChanged([draft](std::size_t index) {
+                  auto value = draft.Get();
+                  value.web_search.provider = static_cast<WebSearchProviderKind>(index);
+                  draft = std::move(value);
+                }).With(Enabled(!busy.Get())).Key("settings-web-search-provider"),
+            stack_fields, colors),
+    };
+    if (provider != WebSearchProviderKind::Off) {
+      rows.push_back(SettingsRow(::app::strings::ui_web_search_endpoint, ::app::strings::ui_web_search_endpoint_help,
+          ProvideEnvironment(fields, TextField(web_endpoint).Label(::app::strings::ui_web_search_endpoint)
+              .Variant(TextFieldVariant::Outlined).Placeholder(endpoint_placeholder)
+              .LineLimits(TextFieldLineLimits::SingleLine()).OnChanged([draft, web_endpoint](const TextEditingValue& next) {
+                web_endpoint = next;
+                auto value = draft.Get();
+                value.web_search.endpoint = next.text;
+                draft = std::move(value);
+              }).With(Enabled(!busy.Get())).Key("settings-web-search-endpoint")),
+          stack_fields, colors));
+      rows.push_back(SettingsRow(::app::strings::ui_web_search_api_key, ::app::strings::ui_web_search_api_key_help,
+          ProvideEnvironment(fields, TextField(web_key).Label(::app::strings::ui_web_search_api_key)
+              .Variant(TextFieldVariant::Outlined).Placeholder(::app::strings::ui_web_search_api_key_placeholder)
+              .LineLimits(TextFieldLineLimits::SingleLine()).OnChanged([draft, web_key](const TextEditingValue& next) {
+                web_key = next;
+                auto value = draft.Get();
+                value.web_search.api_key = next.text;
+                draft = std::move(value);
+              }).With(Enabled(!busy.Get())).Key("settings-web-search-key")),
+          stack_fields, colors));
+    }
+    content.push_back(SettingsPanel(std::move(rows), colors).Key("settings-web-search"));
+    break;
+  }
+  case SettingsSection::Storage: {
+    std::vector<View> storage_rows{
         Column{
             Text(::app::strings::ui_preview_data_folder).Style({Font::System(14.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
             Text(file.ParentPath().value_or(std::string{})).With(Foreground(colors.on_surface_variant)),
         }.With(Padding(EdgeInsets::Symmetric(0.0F, 15.0F)), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch)),
-    }, colors));
+    };
+    if (export_diagnostics) {
+      const auto run_export = [export_diagnostics, tasks, diagnostics_busy, diagnostics_exported, error] {
+        if (diagnostics_busy.Get()) return;
+        diagnostics_busy = true;
+        error = "";
+        tasks.Launch([export_diagnostics, diagnostics_busy, diagnostics_exported, error]() -> Task<void> {
+          auto result = co_await export_diagnostics();
+          if (result.Succeeded()) {
+            diagnostics_exported = result.Value();
+          } else {
+            error = result.Error().message;
+          }
+          diagnostics_busy = false;
+        });
+      };
+      storage_rows.push_back(SettingsRow(::app::strings::ui_diagnostics, ::app::strings::ui_diagnostics_help,
+          ProvideEnvironment(secondary, Button(diagnostics_busy.Get()
+                  ? ::app::strings::ui_exporting_diagnostics : ::app::strings::ui_export_diagnostics)
+              .OnClick(run_export).With(Enabled(!diagnostics_busy.Get() && !busy.Get())).Key("settings-export-diagnostics")),
+          stack_fields, colors));
+      if (!diagnostics_exported->empty()) {
+        storage_rows.push_back(Text(StringVariant::Format(::app::strings::ui_diagnostics_exported_0, diagnostics_exported.Get()),
+                TextRole::Label).With(Foreground(colors.on_surface_variant), Padding(EdgeInsets::Symmetric(0.0F, 8.0F)))
+            .Key("settings-diagnostics-result"));
+      }
+    }
+    content.push_back(SettingsPanel(std::move(storage_rows), colors));
     break;
+  }
   }
 
   const auto gutter = compact ? 14.0F : 24.0F;

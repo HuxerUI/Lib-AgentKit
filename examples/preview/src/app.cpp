@@ -370,6 +370,7 @@ struct PreviewService {
 #endif
   std::shared_ptr<agentkit_preview::RunSettings> run_settings;
   std::shared_ptr<agentkit_preview::LocalFileAccess> local_files;
+  std::shared_ptr<agentkit_preview::WebSearchConfigHolder> web_search;
   std::optional<File> model_profiles;
   std::map<kit::ModelProviderRef, std::variant<File, agentkit_preview::ModelProfileInput>> model_revisions;
   bool saving_models = false;
@@ -544,6 +545,83 @@ View CheckSshToolReceipt(std::shared_ptr<kit::AgentRuntime> runtime, File eviden
 }
 #endif
 
+[[huxerui::composable]]
+View WebSourcesCard(kit::MessageRef message, kit::BlockId block_id, const kit::CustomBlock& custom) {
+  const auto theme = UseTheme();
+  const auto& colors = theme.colors;
+  const auto data = agentkit_preview::EncodeJson(custom.data);
+  const auto query = data.value("query", std::string{});
+  const auto provider = data.value("provider", std::string{});
+  const auto results = data.contains("sources") && data.at("sources").is_array()
+      ? data.at("sources")
+      : (data.contains("results") && data.at("results").is_array() ? data.at("results") : nlohmann::json::array());
+  if (results.empty()) return Text(custom.fallback, TextRole::Label);
+
+  std::vector<View> header_items{
+      Text(::app::strings::ui_web_sources, TextRole::Label)
+          .Style({Font::FromFamily(theme.typography.family, 12.0F).WithWeight(FontWeight::SemiBold), colors.on_surface}),
+  };
+  if (!query.empty()) {
+    header_items.push_back(Text("· " + query, TextRole::Label)
+        .Style({Font::FromFamily(theme.typography.family, 12.0F), colors.on_surface_variant})
+        .LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow()));
+  } else {
+    header_items.push_back(Spacer().With(Grow()));
+  }
+  if (!provider.empty()) {
+    header_items.push_back(Text(provider, TextRole::Label)
+        .Style({Font::FromFamily(theme.typography.family, 11.0F).WithWeight(FontWeight::Medium), colors.on_surface_variant})
+        .With(Padding(EdgeInsets::Symmetric(7.0F, 2.0F)), CornerRadius(99.0F), Background(colors.surface_container_high)));
+  }
+
+  std::vector<View> rows{
+      Row(std::move(header_items)).With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
+  };
+  const auto links = agentkit_preview::MakePreviewLinkHandler();
+  std::size_t count = 0;
+  for (const auto& entry : results) {
+    if (!entry.is_object() || count >= 6) break;
+    const auto url = entry.value("url", std::string{});
+    if (url.empty()) continue;
+    const auto title = entry.value("title", std::string{});
+    const auto snippet = entry.value("snippet", std::string{});
+    const auto source = entry.value("source_name", entry.value("source", std::string{}));
+    std::vector<View> item_cols;
+    std::vector<View> title_row{
+        Text(title.empty() ? url : title)
+            .Style({Font::FromFamily(theme.typography.family, 13.0F).WithWeight(FontWeight::Medium), colors.primary})
+            .LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow()),
+    };
+    if (!source.empty()) {
+      title_row.push_back(Text(source, TextRole::Label)
+          .Style({Font::FromFamily(theme.typography.family, 11.0F), colors.on_surface_variant})
+          .LineLimit(1).Overflow(TextOverflow::Ellipsis));
+    }
+    title_row.push_back(Image(::app::images::open_external).Tint(colors.on_surface_variant)
+        .With(Frame{.width = 12.0F, .height = 12.0F}, LayoutPriority(1.0F)));
+    item_cols.push_back(Row(std::move(title_row)).With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)));
+    if (!snippet.empty()) {
+      item_cols.push_back(Text(snippet)
+          .Style({Font::FromFamily(theme.typography.family, 12.0F), colors.on_surface_variant})
+          .LineLimit(2).Overflow(TextOverflow::Ellipsis));
+    }
+    auto card = Column(std::move(item_cols)).With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch),
+        Padding(EdgeInsets::Symmetric(10.0F, 7.0F)), CornerRadius(8.0F),
+        Background(colors.surface_container_low), Border{colors.outline});
+    if (links && links->open) {
+      auto open_fn = [links, message, block_id, url] {
+        static_cast<void>(links->open({message, block_id, url}));
+      };
+      card = std::move(card).OnClick(open_fn).With(PointerCursor(PointerCursorKind::Hand),
+          Semantics{.role = SemanticRole::Button, .label = title.empty() ? url : title});
+    }
+    rows.push_back(std::move(card).Key("web-source-" + std::to_string(count++)));
+  }
+  return Column(std::move(rows)).With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch),
+      Padding(10.0F), CornerRadius(10.0F), Background(colors.surface), Border{colors.outline})
+      .Key("web-sources/" + block_id.value);
+}
+
 std::optional<View> RenderPreviewBlock(const PreviewService& service, const kit::Message& message,
     const kit::ContentBlock& block, std::shared_ptr<kit::Conversation> conversation) {
   const auto page_name = [](const kit::ResourceRef& output) {
@@ -611,6 +689,8 @@ std::optional<View> RenderPreviewBlock(const PreviewService& service, const kit:
     return {};
   }
   if (const auto* custom = std::get_if<kit::CustomBlock>(&block.body)) {
+    if (custom->type == kit::WebSourcesContent)
+      return WebSourcesCard(message.ref, block.id, *custom);
     if (custom->type == agentkit_preview::ReportChart)
       return agentkit_preview::RenderReportChart({message.ref, block.id}, *custom, std::move(conversation));
 #ifdef __EMSCRIPTEN__
@@ -1305,7 +1385,7 @@ std::span<const agentkit_preview::ExpertProfile> GanWorkExperts() {
   static const auto profiles = [] {
     const std::vector<kit::ToolId> files{ListWorkspaceFiles, SearchWorkspaceFiles, ReadWorkspaceFiles};
     auto sources = files;
-#ifdef _WIN32
+#ifndef __EMSCRIPTEN__
     sources.insert(sources.end(), {WebSearch, WebFetch});
 #endif
     return std::array{
@@ -1331,6 +1411,7 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
                                               std::optional<File> test_runner,
                                               File test_logs, std::shared_ptr<agentkit_preview::RunSettings> settings,
                                               std::shared_ptr<agentkit_preview::LocalFileAccess> local_files,
+                                              std::shared_ptr<agentkit_preview::WebSearchConfigHolder> web_search,
                                               std::shared_ptr<agentkit_preview::AttachmentImports> attachments,
                                               std::optional<kit::AgentResult<kit::ModelRegistration>> review_model,
                                               const agentkit_preview::PreviewSettings& preferences,
@@ -1360,21 +1441,11 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
         ? Registration::Success(*review)
         : Registration::Failure({.code = kit::ErrorCode::NotFound, .message = "The selected Auto Review model is unavailable"});
   }
-#ifdef _WIN32
-  agentkit_preview::WebSearchConfiguration web_search{
-      Environment("GANWORK_WEB_SEARCH_ENDPOINT"), Environment("GANWORK_WEB_SEARCH_API_KEY")};
-  if (web_search.endpoint.empty()) web_search.endpoint = "https://api.search.brave.com/res/v1/web/search";
-  const bool web_search_available = web_search.Available();
-#endif
   auto runtime_ref = std::make_shared<std::weak_ptr<kit::AgentRuntime>>();
   auto runtime = kit::AgentRuntime::Create({
       .tasks = tasks,
       .principal = [] { return kit::AgentResult<kit::PrincipalId>::Success(preview_user); },
-      .access = [workspaces, local_files, review_user_comparisons, host
-#ifdef _WIN32
-                 , web_search_available
-#endif
-                 ](kit::PolicyRequest request) -> kit::Async<kit::PolicyDecision> {
+      .access = [workspaces, local_files, review_user_comparisons, host, web_search](kit::PolicyRequest request) -> kit::Async<kit::PolicyDecision> {
         using Result = kit::AgentResult<kit::PolicyDecision>;
         using kit::AccessDecision;
         if (review_user_comparisons && request.capability == kit::Capability::CreateComparison &&
@@ -1389,9 +1460,8 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
             request.run_configuration && request.run_configuration->model == agentkit_preview::DemoModel)
           co_return Result::Failure({.code = kit::ErrorCode::Unsupported, .message = "Choose a configured model for the code assistant"});
         const auto tool = request.tool ? request.tool->id : kit::ToolId{};
-#ifdef _WIN32
-        if (tool == agentkit_preview::WebSearch && !web_search_available) co_return Result::Success({AccessDecision::Deny, {}});
-#endif
+        if (tool == agentkit_preview::WebSearch && (!web_search || !web_search->Available()))
+          co_return Result::Success({AccessDecision::Deny, {}});
         if (request.tool && request.actor.principal != preview_user)
           co_return Result::Success({AccessDecision::Deny, "Tool access belongs to another user"});
         if (tool == agentkit_preview::ReadMcpContext) {
@@ -1514,11 +1584,13 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
   Require(agentkit_preview::RegisterCollaborationActivity(*registered));
   Require(agentkit_preview::RegisterRunPlan(*registered));
   Require(agentkit_preview::RegisterProjectInstructions(*registered, workspaces));
+  Require(registered->RegisterContentComponent({kit::WebSourcesContent, kit::WebSourcesContentSchema()}));
   const auto register_workspace_agent = [&](kit::AgentRegistration agent) {
     auto tools = agentkit_preview::WorkspaceModelTools(workspace_tests);
     agent.definition.tools.insert(agent.definition.tools.end(), tools.begin(), tools.end());
     agent.definition.tools.push_back(agentkit_preview::UpdateRunPlan);
     agent.definition.content_types.push_back(agentkit_preview::RunPlanContent);
+    agent.definition.content_types.push_back(kit::WebSourcesContent);
     agent.definition.context.insert(agent.definition.context.begin(), agentkit_preview::ProjectInstructionsContext);
     agent.definition.instructions += "\nWhen working in a project, inspect newly identified target directories before editing "
         "or running their tests. Follow the project instructions supplied for the files in scope.";
@@ -1578,8 +1650,10 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
   if (service && service->mcp) Require(service->mcp->RegisterContextTool(*registered));
 #endif
 #ifdef _WIN32
-  Require(agentkit_preview::RegisterHostTools(registered, local_files, std::move(web_search)));
+  Require(agentkit_preview::RegisterHostTools(registered, local_files, web_search));
   Require(agentkit_preview::RegisterSshWorkspaceTools(*registered, workspaces, evidence, local_files));
+#elif !defined(__EMSCRIPTEN__)
+  Require(agentkit_preview::RegisterWebTools(registered, local_files, web_search));
 #endif
 #ifndef __EMSCRIPTEN__
   Require(agentkit_preview::RegisterLocalFileTools(registered, std::move(local_files), local_pages));
@@ -1655,10 +1729,15 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
   std::vector<kit::AgentId> delegates;
   for (const auto& expert : experts) {
     const auto model = settings->SelectDelegateModel(general, false, {.tool_calls = !expert.tools.empty()}).value_or(DemoModel);
+    std::vector<kit::ContentTypeRef> expert_content;
+    if (std::ranges::find(expert.tools, agentkit_preview::WebSearch) != expert.tools.end()) {
+      expert_content.push_back(kit::WebSourcesContent);
+    }
     Require(registered->RegisterAgent({.definition = {.ref = {expert.id, 1}, .display_name = std::string(expert.name),
         .instructions = std::string(expert.instructions) + " Work on the assigned question only. Use available read tools to verify facts, "
             "and name the files or URLs you checked. State what you could not verify. Return a concise conclusion to the parent.",
-        .model = model.id, .tools = expert.tools, .requires_model = {.text_stream = true},
+        .model = model.id, .tools = expert.tools, .content_types = std::move(expert_content),
+        .requires_model = {.text_stream = true},
         .budget = {.model_turns = 6, .tool_calls = 6}}}));
     delegates.push_back(expert.id);
   }
@@ -1896,10 +1975,15 @@ std::shared_ptr<PreviewService> InstallPreview(ApplicationContext& context, std:
         auto persisted = std::move(store.Value().sessions);
         if (adapt_store) persisted = adapt_store(std::move(persisted));
         service->attachments = std::make_shared<agentkit_preview::AttachmentImports>(data.Child("attachments"));
+        service->web_search = std::make_shared<agentkit_preview::WebSearchConfigHolder>(
+            service->applied_settings.Get().web_search,
+            Environment("GANWORK_WEB_SEARCH_ENDPOINT"),
+            Environment("GANWORK_WEB_SEARCH_API_KEY"));
         service->runtime = MakeRuntime(tasks, std::move(persisted), std::move(models), std::move(files),
                                       service->workspaces, service->worktrees, std::move(code_model),
                                       std::move(test_runner), data.Child("test-logs"), service->run_settings, service->local_files,
-                                      service->attachments, std::move(reviewer), service->applied_settings.Get(), review_user_comparisons,
+                                      service->web_search, service->attachments, std::move(reviewer),
+                                      service->applied_settings.Get(), review_user_comparisons,
                                       service->model_profiles.has_value(), service);
         selection->runtime = service->runtime;
         selection->composer_controls = [owner = std::weak_ptr{service}, settings = service->run_settings](
@@ -2791,6 +2875,8 @@ static void TrackPreviewShellComposition() {
   ++preview_shell_compositions;
 #endif
 }
+
+kit::Async<std::string> ExportPreviewDiagnostics(std::shared_ptr<PreviewService> service);
 
 [[huxerui::composable]]
 View PreviewShell() {
@@ -3909,7 +3995,14 @@ View PreviewShell() {
           [service](agentkit_preview::LocalFilePermissions permissions) -> kit::Async<void> {
             service->local_files->Apply(std::move(permissions));
             co_return co_await service->runtime->RefreshAccessAsync();
-          }, service->imported_skills, service->mcp, service->runtime, service->settings_busy)
+          }, service->imported_skills, service->mcp, service->runtime, service->settings_busy,
+          [service](agentkit_preview::WebSearchSettings search) -> kit::Async<void> {
+            if (service->web_search) service->web_search->Update(std::move(search));
+            co_return co_await service->runtime->RefreshAccessAsync();
+          },
+          [service]() -> kit::Async<std::string> {
+            return ExportPreviewDiagnostics(service);
+          })
       : View(Spacer());
   auto pages = IndexedPages({Column(std::move(content)).With(CrossAlign(CrossAxisAlignment::Stretch)),
       std::move(settings)}, showing_settings.Get() ? 1U : 0U).Key("workbench-main");
@@ -3929,6 +4022,130 @@ View PreviewShell() {
       ProvideEnvironment(DividerStyle{colors.outline}, Divider()),
       std::move(workbench),
   }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(colors.surface));
+}
+
+std::string_view DiagnosticRunState(kit::RunState state) {
+  switch (state) {
+  case kit::RunState::Running: return "running";
+  case kit::RunState::WaitingForInput: return "waiting_for_input";
+  case kit::RunState::WaitingForReply: return "waiting_for_reply";
+  case kit::RunState::WaitingForDependency: return "waiting_for_dependency";
+  case kit::RunState::Cancelling: return "cancelling";
+  case kit::RunState::Succeeded: return "succeeded";
+  case kit::RunState::Failed: return "failed";
+  case kit::RunState::Cancelled: return "cancelled";
+  }
+  return "unknown";
+}
+
+std::string SanitizeDiagnosticMessage(std::string text) {
+  if (text.size() > 240) text.resize(240);
+  // Redact common credential patterns if an upstream error message echoed one.
+  for (std::string_view marker : {"Bearer ", "bearer ", "sk-", "key=", "api_key=", "token="}) {
+    std::size_t pos = 0;
+    while ((pos = text.find(marker, pos)) != std::string::npos) {
+      const auto start = pos + marker.size();
+      auto end = start;
+      while (end < text.size() && text[end] != ' ' && text[end] != '&' && text[end] != '"' && text[end] != '\'' && text[end] != '\n') ++end;
+      text.replace(start, end - start, "[REDACTED]");
+      pos = start + 10;
+    }
+  }
+  return text;
+}
+
+kit::Async<std::string> ExportPreviewDiagnostics(std::shared_ptr<PreviewService> service) {
+  using Result = kit::AgentResult<std::string>;
+  if (!service || !service->runtime || !service->settings_file || !service->settings_file->Parent()) {
+    co_return Result::Failure({.code = kit::ErrorCode::InvalidState, .message = "Diagnostics storage is unavailable."});
+  }
+  const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count();
+  const auto permissions = service->local_files ? service->local_files->Current() : nullptr;
+  const char* mode = !permissions ? "unknown"
+      : permissions->mode == agentkit_preview::PermissionMode::FullAccess ? "full-access"
+      : permissions->mode == agentkit_preview::PermissionMode::AutoReview ? "auto-review" : "ask";
+
+  nlohmann::json models_json = nlohmann::json::array();
+  if (service->run_settings) {
+    for (const auto& model : service->run_settings->Models(agentkit_preview::GeneralAgent)) {
+      models_json.push_back({
+          {"id", model.ref.id.value},
+          {"version", model.ref.version},
+          {"protocol", model.connection.protocol},
+          {"image_input", model.capabilities.image_input},
+          {"file_input", model.capabilities.file_input},
+          {"structured_output", model.capabilities.structured_output},
+          {"tool_calls", model.capabilities.tool_calls},
+      });
+    }
+  }
+
+  nlohmann::json sessions_json = nlohmann::json::array();
+  auto listed = co_await service->runtime->Sessions().ListAsync({.include_archived = true, .page_size = 20}, {});
+  if (listed.Succeeded()) {
+    for (const auto& summary : listed.Value().sessions) {
+      nlohmann::json entry{
+          {"session_id", summary.id.value},
+          {"agent_id", summary.agent.id.value},
+          {"pending_interactions", summary.pending_interactions},
+          {"queued_inputs", summary.queued_inputs},
+      };
+      auto opened = co_await service->runtime->Sessions().OpenAsync(summary.id);
+      if (opened.Succeeded()) {
+        if (const auto snap = opened.Value()->Snapshot()) {
+          entry["run_count"] = snap->runs.size();
+          nlohmann::json runs_json = nlohmann::json::array();
+          const std::size_t start = snap->runs.size() > 5 ? snap->runs.size() - 5 : 0;
+          for (std::size_t i = start; i < snap->runs.size(); ++i) {
+            const auto& run = snap->runs[i];
+            nlohmann::json r{
+                {"run_id", run.id.value},
+                {"model_id", run.model.id.value},
+                {"state", DiagnosticRunState(run.state)},
+                {"input_tokens", run.usage.input_tokens},
+                {"output_tokens", run.usage.output_tokens},
+                {"model_turns", run.usage.model_turns},
+                {"tool_calls", run.usage.tool_calls},
+            };
+            if (run.timing) {
+              const auto end = run.timing->ended_at.value_or(std::chrono::time_point_cast<kit::Duration>(std::chrono::system_clock::now()));
+              r["duration_ms"] = std::max<long long>(0, std::chrono::duration_cast<std::chrono::milliseconds>(end - run.timing->started_at).count());
+            }
+            if (run.failure) {
+              nlohmann::json err{
+                  {"code", static_cast<int>(run.failure->code)},
+                  {"message", SanitizeDiagnosticMessage(run.failure->message)},
+              };
+              if (run.failure->provider_code) err["provider_code"] = *run.failure->provider_code;
+              r["failure"] = std::move(err);
+            }
+            runs_json.push_back(std::move(r));
+          }
+          entry["recent_runs"] = std::move(runs_json);
+        }
+      }
+      sessions_json.push_back(std::move(entry));
+    }
+  }
+
+  nlohmann::json report{
+      {"schema_version", 1},
+      {"exported_at_ms", now_ms},
+      {"execution_mode", mode},
+      {"web_search_provider", service->web_search ? std::string(service->web_search->ActiveProviderName()) : std::string("off")},
+      {"models", std::move(models_json)},
+      {"sessions", std::move(sessions_json)},
+  };
+  auto dir = service->settings_file->Parent()->Child("diagnostics");
+  if (!co_await dir.CreateDirectoriesAsync()) {
+    co_return Result::Failure({.code = kit::ErrorCode::PersistenceFailure, .message = "Could not create diagnostics folder."});
+  }
+  auto target = dir.Child("ganwork-diagnostics-" + std::to_string(now_ms / 1000) + ".json");
+  if (!co_await target.WriteStringAsync(report.dump(2))) {
+    co_return Result::Failure({.code = kit::ErrorCode::PersistenceFailure, .message = "Could not write diagnostics file."});
+  }
+  co_return Result::Success(target.Path());
 }
 
 View App() {

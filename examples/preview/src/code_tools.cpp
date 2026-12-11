@@ -1143,10 +1143,10 @@ std::vector<kit::ToolId> WorkspaceModelTools(bool tests_configured) {
   std::vector<kit::ToolId> tools{ListWorkspaceFiles, SearchWorkspaceFiles, ReadWorkspaceFiles, ApplyWorkspacePatch};
   if (tests_configured) tools.push_back(RunWorkspaceTests);
 #ifdef _WIN32
-  tools.insert(tools.end(), {RunPowerShell, WebSearch, WebFetch, EditSshFile, RunSshCommand});
+  tools.insert(tools.end(), {RunPowerShell, EditSshFile, RunSshCommand});
 #endif
 #ifndef __EMSCRIPTEN__
-  tools.push_back(ReadMcpContext);
+  tools.insert(tools.end(), {WebSearch, WebFetch, ReadMcpContext});
 #endif
 #ifndef __EMSCRIPTEN__
   auto local = LocalFileTools();
