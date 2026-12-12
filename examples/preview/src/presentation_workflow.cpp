@@ -173,7 +173,8 @@ std::string VisualStyleGuidance(bool image_generation) {
       "For non-table slides set table to []. For non-chart slides set chart to {\"kind\":\"none\",\"unit\":\"\",\"source\":\"\",\"points\":[]}. "
       "Use 'Heading | Concise body' formatting inside cards, metrics, timeline, comparison, code, and editorial bullets for crisp visual hierarchy. "
       "Vary visual rhythm across consecutive slides and avoid repeating the same layout back-to-back. "
-      "Make every title a standalone message. Set media to \"\" unless using layout image, code, or an external chart dataset.\n";
+      "Make every title a standalone message. Set media to \"\" unless using layout image, code, or an external chart dataset. "
+      "When the user attaches structured document or table data (CSV, PDF, Markdown), preserve exact figures and column headers verbatim in table/chart slides and cite the filename in chart.source.\n";
   if (image_generation) {
     text += "Use layout image when a visual metaphor or scene communicates the point better than a diagram. "
         "Give each image slide a distinct media prompt describing composition, subject and palette in English that matches your custom palette. "

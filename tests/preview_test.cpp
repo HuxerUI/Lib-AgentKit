@@ -26,6 +26,7 @@
 #include "../examples/preview/src/mcp_oauth.h"
 #include "../examples/preview/src/preview_json.h"
 #include "../examples/preview/src/preview_settings.h"
+#include "../examples/preview/src/pdf_documents.h"
 #include "../examples/preview/src/settings_transfer.h"
 #include "../examples/preview/src/preview_theme.h"
 #include "../examples/preview/src/presentation.h"
@@ -11835,6 +11836,87 @@ void VerifyLocalization(const File& root) {
       "\xe6\xa8\xa1\xe5\x9e\x8b", "API \xe5\xaf\x86\xe9\x92\xa5", "\xe9\x80\x89\xe5\xa1\xab\xe3\x80\x82\xe7\xb2\x98\xe8\xb4\xb4\xe5\xaf\x86\xe9\x92\xa5\xe6\x88\x96\xe8\xbe\x93\xe5\x85\xa5 ${ENV_NAME}");
 }
 
+void VerifyPdfDocuments() {
+  using namespace agentkit_preview;
+  const auto require = [](bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+  };
+  require(IsPdfFile("whitepaper.pdf"), "Expected .pdf recognized");
+  require(IsPdfFile("REPORT.PDF"), "Expected .PDF recognized");
+  require(!IsPdfFile("notes.txt"), "Expected .txt not recognized as PDF");
+
+  // Build a valid two-page PDF with Info Title/Author metadata and valid xref table.
+  const auto build_pdf = [](const std::string& title, const std::vector<std::string>& page_texts) -> Bytes {
+    std::string pdf = "%PDF-1.4\n";
+    std::vector<std::size_t> offsets(1, 0);
+    const auto add_obj = [&](const std::string& body) -> int {
+      const int id = static_cast<int>(offsets.size());
+      offsets.push_back(pdf.size());
+      pdf += std::to_string(id) + " 0 obj\n" + body + "\nendobj\n";
+      return id;
+    };
+
+    const int catalog_id = 1;
+    const int pages_id = 2;
+    const int font_id = 3;
+    std::vector<int> page_ids;
+    std::vector<int> content_ids;
+    for (std::size_t i = 0; i < page_texts.size(); ++i) {
+      page_ids.push_back(4 + static_cast<int>(i * 2));
+      content_ids.push_back(5 + static_cast<int>(i * 2));
+    }
+    const int info_id = 4 + static_cast<int>(page_texts.size() * 2);
+
+    (void)add_obj("<< /Type /Catalog /Pages " + std::to_string(pages_id) + " 0 R >>");
+    std::string kids;
+    for (int pid : page_ids) kids += std::to_string(pid) + " 0 R ";
+    (void)add_obj("<< /Type /Pages /Kids [ " + kids + "] /Count " + std::to_string(page_ids.size()) + " >>");
+    (void)add_obj("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+    for (std::size_t i = 0; i < page_texts.size(); ++i) {
+      (void)add_obj("<< /Type /Page /Parent " + std::to_string(pages_id) +
+          " 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 " + std::to_string(font_id) +
+          " 0 R >> >> /Contents " + std::to_string(content_ids[i]) + " 0 R >>");
+      const std::string stream = "BT /F1 12 Tf 72 720 Td (" + page_texts[i] + ") Tj ET";
+      (void)add_obj("<< /Length " + std::to_string(stream.size()) + " >>\nstream\n" + stream + "\nendstream");
+    }
+    (void)add_obj("<< /Title (" + title + ") /Author (GanWork QA) >>");
+
+    const std::size_t xref_pos = pdf.size();
+    pdf += "xref\n0 " + std::to_string(offsets.size()) + "\n0000000000 65535 f \n";
+    for (std::size_t i = 1; i < offsets.size(); ++i) {
+      char line[32]{};
+      std::snprintf(line, sizeof(line), "%010zu 00000 n \n", offsets[i]);
+      pdf += line;
+    }
+    pdf += "trailer\n<< /Size " + std::to_string(offsets.size()) +
+        " /Root " + std::to_string(catalog_id) + " 0 R /Info " + std::to_string(info_id) + " 0 R >>\n"
+        "startxref\n" + std::to_string(xref_pos) + "\n%%EOF\n";
+    return Bytes(reinterpret_cast<const std::byte*>(pdf.data()),
+        reinterpret_cast<const std::byte*>(pdf.data() + pdf.size()));
+  };
+
+  {
+    const auto pdf_bytes = build_pdf("Q4 Brief", {"Hello GanWork PDFium", "Revenue grew 38 percent"});
+    auto res = ExtractPdfDocument("brief.pdf", pdf_bytes);
+    require(res.Succeeded(), ("PDF extraction failed: " + (res.Succeeded() ? std::string{} : res.Error().message)).c_str());
+    const auto& value = res.Value();
+    require(value.page_count == 2, "Expected 2 PDF pages");
+    require(value.markdown.find("# Q4 Brief") != std::string::npos, "PDF title metadata missing");
+    require(value.markdown.find("## Page 1") != std::string::npos, "PDF page 1 heading missing");
+    require(value.markdown.find("Hello GanWork PDFium") != std::string::npos, "PDF page 1 text missing");
+    require(value.markdown.find("## Page 2") != std::string::npos, "PDF page 2 heading missing");
+    require(value.markdown.find("Revenue grew 38 percent") != std::string::npos, "PDF page 2 text missing");
+    require(value.summary_detail.find("2 pages") != std::string::npos, "PDF summary page count missing");
+  }
+
+  {
+    const std::string bad = "not-a-valid-pdf";
+    Bytes bytes(reinterpret_cast<const std::byte*>(bad.data()),
+        reinterpret_cast<const std::byte*>(bad.data() + bad.size()));
+    require(!ExtractPdfDocument("bad.pdf", bytes).Succeeded(), "Expected corrupt PDF to fail");
+  }
+}
+
 void VerifySettingsTransfer() {
   using namespace agentkit_preview;
   const auto require = [](bool condition, const char* message) {
@@ -11962,6 +12044,13 @@ void VerifySettingsTransfer() {
 } // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--pdf-documents") {
+    try {
+      VerifyPdfDocuments();
+      std::cout << "Preview Lib-PDF document extraction checks passed\n";
+      return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
   if (argc == 2 && std::string_view(argv[1]) == "--settings-transfer") {
     try {
       VerifySettingsTransfer();

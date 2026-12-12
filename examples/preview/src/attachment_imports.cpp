@@ -3,6 +3,7 @@
 #include <huxerui/theme.h>
 
 #include "attachment_imports.h"
+#include "pdf_documents.h"
 
 #include <algorithm>
 #include <array>
@@ -18,6 +19,7 @@ using namespace huxerui;
 constexpr std::string_view prefix = "preview-attachment:";
 constexpr std::size_t max_bytes = 4 << 20;
 constexpr std::size_t max_inline_text_bytes = 256 << 10;
+constexpr std::size_t max_pdf_extract_bytes = 16 << 20;
 constexpr std::array<std::pair<std::string_view, std::string_view>, 7> formats{{
     {"png", "image/png"}, {"jpg", "image/jpeg"}, {"jpeg", "image/jpeg"}, {"webp", "image/webp"}, {"heic", "image/heic"},
     {"heif", "image/heif"}, {"pdf", "application/pdf"},
@@ -147,38 +149,58 @@ kit::Async<std::shared_ptr<const kit::AgentChatAttachment>> AttachmentImports::S
     kit::ModelCapabilities capabilities) {
   using Entry = std::shared_ptr<const kit::AgentChatAttachment>;
   auto media_type = MediaType(source);
-  const bool text_file = media_type.empty();
+  const bool pdf_file = IsPdfFile(source.Name(), source.ContentType());
+  const bool native_pdf = pdf_file && capabilities.file_input;
+  const bool extract_pdf = pdf_file && !native_pdf;
+  const bool text_file = !extract_pdf && media_type.empty();
   if (text_file) media_type = TextAttachmentMediaType(source);
-  if (media_type.empty() || (!text_file && !Supports(capabilities, media_type)))
+  if (!extract_pdf && (media_type.empty() || (!text_file && !Supports(capabilities, media_type))))
     co_return Fail<Entry>(kit::ErrorCode::Unsupported, "The selected model does not accept this file type.");
   auto opened = co_await source.OpenReadAsync();
   if (!opened.Succeeded()) co_return Fail<Entry>(kit::ErrorCode::ProviderFailure, "Could not read the selected file.");
   auto stream = std::move(opened).Value();
-  const std::size_t budget = text_file ? max_inline_text_bytes : max_bytes;
+  const std::size_t budget = extract_pdf ? max_pdf_extract_bytes
+      : text_file ? max_inline_text_bytes : max_bytes;
   Bytes bytes;
   for (;;) {
     auto read = co_await stream.ReadAsync(std::min<std::size_t>(32 * 1024, budget - bytes.size() + 1));
     if (!read.Succeeded()) co_return Fail<Entry>(kit::ErrorCode::ProviderFailure, "Could not read the selected file.");
     if (read.Value().empty()) break;
     if (read.Value().size() > budget - bytes.size()) {
-      co_return Fail<Entry>(kit::ErrorCode::BudgetExceeded, text_file
+      co_return Fail<Entry>(kit::ErrorCode::BudgetExceeded, extract_pdf
+          ? "PDF documents for text extraction may use up to 16 MB."
+          : text_file
           ? "Text attachments may use up to 256 KB."
           : "The selected file exceeds the Preview attachment budget.");
     }
     bytes.insert(bytes.end(), read.Value().begin(), read.Value().end());
   }
   if (bytes.empty()) co_return Fail<Entry>(kit::ErrorCode::InvalidArgument, "The selected file is empty.");
-  if (text_file) {
+
+  std::string detail;
+  std::optional<ImageAsset> preview;
+  if (extract_pdf) {
+    auto extracted = co_await RunWorker(ExtractPdfDocument, std::string(source.Name()), std::move(bytes),
+        static_cast<std::size_t>(200 * 1024));
+    if (!extracted.Succeeded()) co_return kit::AgentResult<Entry>::Failure(extracted.Error());
+    const auto& md = extracted.Value().markdown;
+    bytes.assign(reinterpret_cast<const std::byte*>(md.data()),
+                 reinterpret_cast<const std::byte*>(md.data() + md.size()));
+    media_type = "text/markdown";
+    detail = std::move(extracted.Value().summary_detail);
+  } else if (text_file) {
     std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
     if (!ValidUtf8Text(text)) {
       co_return Fail<Entry>(kit::ErrorCode::InvalidArgument, "The selected text file is not valid UTF-8.");
     }
-  }
-  auto preview = text_file ? std::nullopt : TryMakeImagePreview(media_type, bytes);
-  std::string detail = FormatByteSize(bytes.size());
-  if (preview && preview->PixelWidth() > 0 && preview->PixelHeight() > 0) {
-    detail = std::to_string(preview->PixelWidth()) + "x" + std::to_string(preview->PixelHeight()) + " \xC2\xB7 " + detail;
+    detail = FormatByteSize(bytes.size());
+  } else {
+    preview = TryMakeImagePreview(media_type, bytes);
+    detail = FormatByteSize(bytes.size());
+    if (preview && preview->PixelWidth() > 0 && preview->PixelHeight() > 0) {
+      detail = std::to_string(preview->PixelWidth()) + "x" + std::to_string(preview->PixelHeight()) + " \xC2\xB7 " + detail;
+    }
   }
   auto selection = std::make_shared<Selection>(Selection{
       kit::AgentChatAttachment{
@@ -335,8 +357,10 @@ kit::AgentChatAttachmentImport MakeComposerAttachmentImport(
             continue;
           }
           if (!binary_type.empty()) {
-            has_image |= binary_type.starts_with("image/");
-            has_binary_file |= !binary_type.starts_with("image/");
+            const bool is_image = binary_type.starts_with("image/");
+            const bool is_native_pdf = binary_type == "application/pdf" && accepted.file_input;
+            has_image |= is_image;
+            has_binary_file |= !is_image && is_native_pdf;
           }
           staged_items.push_back(std::move(staged).Value());
         }
@@ -393,8 +417,10 @@ View ComposerAddMenu(std::shared_ptr<AttachmentImports> imports, State<kit::Agen
         filter.extensions.emplace_back(ext);
         if (std::ranges::find(filter.content_types, mime) == filter.content_types.end()) filter.content_types.emplace_back(mime);
       }
-      for (const auto ext : {"txt", "md", "csv", "json", "log", "xml", "yaml", "yml"}) {
-        filter.extensions.emplace_back(ext);
+      for (const auto ext : {"pdf", "txt", "md", "csv", "json", "log", "xml", "yaml", "yml"}) {
+        if (std::ranges::find(filter.extensions, ext) == filter.extensions.end()) {
+          filter.extensions.emplace_back(ext);
+        }
       }
       auto selected = co_await picker->OpenFilesAsync(std::move(filter));
       if (!selected.empty() && importer.import_files) {

@@ -227,6 +227,7 @@ endif ()
 
 if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HUXERUI_AGENTKIT_BUILD_VIEWS)
     include(examples/preview/cmake/Archive.cmake)
+    include(examples/preview/cmake/Pdf.cmake)
     include(cmake/HostTerminal.cmake)
     include(examples/preview/cmake/Skills.cmake)
     add_executable(huxerui_agentkit_preview_tests
@@ -234,6 +235,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
             tests/project_instructions_test.cpp
             examples/preview/src/app.cpp
             examples/preview/src/attachment_imports.cpp
+            examples/preview/src/pdf_documents.cpp
             examples/preview/src/imported_skills.cpp
             examples/preview/src/mcp_connections.cpp
             examples/preview/src/mcp_stdio.cpp
@@ -311,6 +313,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
     agentkit_preview_link_markdown_images(huxerui_agentkit_preview_tests)
     agentkit_host_use_sqlite_session_store(huxerui_agentkit_preview_tests)
     agentkit_preview_link_archive(huxerui_agentkit_preview_tests)
+    agentkit_preview_link_pdf(huxerui_agentkit_preview_tests)
     agentkit_host_link_terminal(huxerui_agentkit_preview_tests)
     include(examples/preview/cmake/CodeEditor.cmake)
     agentkit_preview_link_code_editor(huxerui_agentkit_preview_tests)
@@ -380,6 +383,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
     add_test(NAME huxerui_agentkit_release_skill_tests COMMAND huxerui_agentkit_preview_tests --release-skill)
     add_test(NAME huxerui_agentkit_run_settings_tests COMMAND huxerui_agentkit_preview_tests --run-settings)
     add_test(NAME huxerui_agentkit_settings_transfer_tests COMMAND huxerui_agentkit_preview_tests --settings-transfer)
+    add_test(NAME huxerui_agentkit_pdf_documents_tests COMMAND huxerui_agentkit_preview_tests --pdf-documents)
     find_package(Git QUIET)
     if (Git_FOUND AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
         add_test(NAME huxerui_agentkit_worktree_tests COMMAND huxerui_agentkit_preview_tests --worktree)
