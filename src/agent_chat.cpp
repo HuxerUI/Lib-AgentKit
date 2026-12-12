@@ -1429,6 +1429,16 @@ View ChatToolStep(ToolCallSnapshot call, std::string label, std::shared_ptr<cons
   }
   std::vector<View> body {std::move(heading).Key(key)};
   if (approval) body.push_back(std::move(*approval));
+  const bool live_streaming = !expanded && call.state == ToolCallState::Executing && !call.progress.empty();
+  if (live_streaming) {
+    const auto mono_font = Font::System(12.0F);
+    auto live_log = Text(call.progress).Style({mono_font, colors.on_surface_variant});
+    body.push_back(ScrollView(std::move(live_log).With(Padding(EdgeInsets::Symmetric(8.0F, 6.0F))))
+        .With(Frame{.max_height = 140.0F}, ScrollBar(), CornerRadius(6.0F),
+            Border{colors.outline}, Background(colors.surface_container_low))
+        .With(Padding(EdgeInsets{.bottom = 4.0F, .left = 22.0F}))
+        .Key("chat-tool-live/" + call.id.value));
+  }
   if (expanded) {
     std::vector<View> details;
     auto custom = render ? render(output ? *output : *anchor, ContentBlock{{call.id.value}, ToolBlock{call.id}}, conversation)
@@ -1451,8 +1461,16 @@ View ChatToolStep(ToolCallSnapshot call, std::string label, std::shared_ptr<cons
     if (call.reason && (!summary || call.reason->message != summary->text))
       details.push_back(Text(call.reason->message, TextRole::Label).Style({label_font,
           call.reconciliation ? colors.on_surface_variant : colors.error}));
-    else if (!call.progress.empty())
-      details.push_back(Text(call.progress, TextRole::Label).Style({label_font, colors.on_surface_variant}));
+    else if (!call.progress.empty()) {
+      auto progress_text = Text(call.progress, TextRole::Label).Style({label_font, colors.on_surface_variant});
+      if (call.progress.find('\n') != std::string::npos || call.progress.size() > 240) {
+        details.push_back(ScrollView(std::move(progress_text).With(Padding(EdgeInsets::Symmetric(8.0F, 6.0F))))
+            .With(Frame{.max_height = 160.0F}, ScrollBar(), CornerRadius(6.0F),
+                Border{colors.outline}, Background(colors.surface_container_low)));
+      } else {
+        details.push_back(std::move(progress_text));
+      }
+    }
     if (!details.empty()) body.push_back(Column(std::move(details)).With(Spacing(6.0F),
         Padding(EdgeInsets{.bottom = 6.0F, .left = 22.0F}), CrossAlign(CrossAxisAlignment::Stretch)));
   }
