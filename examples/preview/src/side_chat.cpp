@@ -3,6 +3,7 @@
 #include "chat_chrome.h"
 #include "preview_json.h"
 #include "preview_theme.h"
+#include "workbench_panel.h"
 #include "workspace_evidence.h"
 
 #include <app_resources.h>
@@ -148,7 +149,7 @@ std::optional<kit::AgentChatCitation> LatestReply(const kit::SessionSnapshot& sn
 
 [[huxerui::composable]]
 View SideChatPane(std::shared_ptr<const SideChatRequest> request, ViewHandle focus, std::function<void()> close,
-                  std::function<void()> restore) {
+                  std::function<void()> restore, bool embedded_in_workbench = false) {
   const auto service = UseService<PreviewSideChats>();
   const auto tasks = UseTaskScope();
   const auto background = UseApplicationTaskScope();
@@ -253,6 +254,7 @@ View SideChatPane(std::shared_ptr<const SideChatRequest> request, ViewHandle foc
           .attachment_import = std::move(attachment_import),
       }).Key("side-chat-input"));
     } else {
+      body.push_back(Spacer().With(Grow()));
       if (draft->pending.Get()) body.push_back(Text(::app::strings::ui_sending_message, TextRole::Label).Key("chat-sending-message"));
       const auto can_send = [draft] {
         return !draft->pending.Get() && !draft->question->composition &&
@@ -298,7 +300,7 @@ View SideChatPane(std::shared_ptr<const SideChatRequest> request, ViewHandle foc
           .editing = !draft->pending.Get(),
           .send_available = can_send,
           .submit = submit,
-          .dense = true,
+          .dense = false,
           .sources = draft->sources,
           .attachment_import = std::move(attachment_import),
           .on_import_error = [draft](std::string msg) { draft->error = std::move(msg); },
@@ -308,10 +310,16 @@ View SideChatPane(std::shared_ptr<const SideChatRequest> request, ViewHandle foc
   } else {
     body.push_back(Text(::app::strings::ui_selection_access_changed_close_this_side_chat));
   }
+  const bool compact = UseViewportClass() == ViewportClass::Compact;
+  auto body_col = Column(std::move(body)).With(Grow(), Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch),
+      Padding(EdgeInsets{.top = 12.0F, .right = 14.0F, .bottom = compact ? 14.0F : 20.0F, .left = 14.0F}));
+  if (embedded_in_workbench) {
+    return std::move(body_col).With(Background(colors.surface));
+  }
   return Column{
       PreviewPaneHeader(::app::images::chat, ::app::strings::ui_side_chat, ::app::strings::ui_close, "side-chat-close", close, theme),
-      ProvideEnvironment(DividerStyle{colors.outline}, Divider()),
-      Column(std::move(body)).With(Grow(), Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(14.0F)),
+      ProvideEnvironment(DividerStyle{PreviewHairline(colors)}, Divider()),
+      std::move(body_col),
   }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch), Background(colors.surface)).Key("side-chat-pane");
 }
 
@@ -550,9 +558,12 @@ View PreviewDraftComposer(PreviewDraftComposerOptions options) {
         .With(Enabled(can_send), Background(can_send ? colors.primary : colors.surface_container_high),
               CornerRadius(11.0F), Tooltip(::app::strings::ui_send)).Key("chat-send/Send")),
   }.With(CrossAlign(CrossAxisAlignment::Center)).Key("agent-chat-toolbar"));
-  View panel = Column(std::move(content)).With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(10.0F),
-      CornerRadius(12.0F), Background(colors.surface_container),
-      Border{drop_hover.Get() || options.focused.Get() ? colors.primary : colors.outline}, Enabled(options.editing))
+  const auto focused_border = PreviewTint(colors.outline, colors.primary, 0.32F);
+  View panel = Column(std::move(content)).With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(11.0F),
+      CornerRadius(14.0F), Background(colors.surface_container),
+      Shadow{.color = Color::Rgb(0, 0, 0, 0.08F), .blur_radius = 14.0F, .spread = -4.0F},
+      Border{drop_hover.Get() ? colors.primary : options.focused.Get() ? focused_border : colors.outline,
+             drop_hover.Get() ? 1.5F : 1.0F}, Enabled(options.editing))
       .Key("agent-chat-composer");
   if (options.editing && options.sources && options.attachment_import && options.attachment_import->import_files) {
     auto import_files = options.attachment_import->import_files;
@@ -583,12 +594,14 @@ View PreviewDraftComposer(PreviewDraftComposerOptions options) {
 View PreviewSideChatWorkspace(View content, std::shared_ptr<kit::Conversation> conversation,
     kit::AgentChatTextSelection::Binding selection, State<kit::AgentChatDraftSources> draft, ViewHandle composer) {
   const auto service = UseService<PreviewSideChats>();
+  const auto workbench = UseEnvironment<WorkbenchHost>();
   using Active = std::shared_ptr<const SideChatRequest>;
   const auto active = UseState(Active{});
   const auto focus = UseViewHandle();
   const auto restore_focus = UseState(false);
+  const auto generation = UseState(std::uint64_t{0});
   const auto open = UseState(std::make_shared<const std::function<void(SideChatRequest, const kit::AgentChatCitation&)>>(
-      [active, service](SideChatRequest request, const kit::AgentChatCitation& citation) {
+      [active, service, workbench, focus, generation](SideChatRequest request, const kit::AgentChatCitation& citation) {
         if (!service || !service->runtime || !request.HasAccess()) return;
         const auto source = request.source->Snapshot()->summary.id;
         auto slices = citation.additional_sources;
@@ -601,20 +614,60 @@ View PreviewSideChatWorkspace(View content, std::shared_ptr<kit::Conversation> c
           found = std::prev(service->drafts.end());
         }
         request.draft = *found;
-        request.generation = active.Get() ? active.Get()->generation + 1 : 1;
-        active = std::make_shared<const SideChatRequest>(std::move(request));
+        const auto next_gen = generation.Get() + 1;
+        generation = next_gen;
+        request.generation = next_gen;
+        auto req_ptr = std::make_shared<const SideChatRequest>(std::move(request));
+        active = req_ptr;
+        if (workbench.open_side_chat) {
+          std::string tab_key = source.value + "#" + std::to_string(reinterpret_cast<std::uintptr_t>(found->get()));
+          std::string snippet;
+          if (!req_ptr->passages.empty()) {
+            snippet = req_ptr->passages.front();
+            for (char& ch : snippet) {
+              if (ch == '\n' || ch == '\r' || ch == '\t') ch = ' ';
+            }
+            if (snippet.size() > 24) {
+              std::size_t cut = 24;
+              while (cut > 0 && (static_cast<unsigned char>(snippet[cut]) & 0xC0) == 0x80) --cut;
+              snippet.resize(cut);
+              snippet += "\xe2\x80\xa6";
+            }
+          }
+          auto payload = std::make_shared<SideChatTabPayload>(SideChatTabPayload{
+              .key = std::move(tab_key),
+              .title = std::move(snippet),
+              .generation = next_gen,
+              .render = [req_ptr, focus, active](std::function<void()> close_tab) -> View {
+                return SideChatPane(req_ptr, focus,
+                    [active, req_ptr, close_tab] {
+                      if (active.Get() == req_ptr) active = Active{};
+                      if (close_tab) close_tab();
+                    },
+                    [active, req_ptr] {
+                      if (active.Get() == req_ptr) active = Active{};
+                      if (!active.Get() && req_ptr->restore) req_ptr->restore();
+                    }, true);
+              },
+          });
+          (*workbench.open_side_chat)(std::move(payload));
+        }
       }));
+  const auto request = active.Get();
+  View source_view = ProvideEnvironment(SideChatHost{open.Get()},
+      Stack{View(content).With(Grow()), SelectionMenu(conversation, selection, draft, composer, restore_focus, bool(request))
+          .With(Frame{.width = 0.0F, .height = 0.0F})}
+          .With(Grow(), Align(HorizontalAlignment::Stretch, VerticalAlignment::Center)));
+  if (workbench.open_side_chat) {
+    return source_view;
+  }
   const auto split_tree = UseState(DockTree::Split(Axis::Horizontal, {
       DockTree::Tabs({"source"}).With(Frame{.min_width = 316.0F}, Grow()),
       DockTree::Tabs({"side-chat"}).With(Frame{.width = 336.0F, .min_width = 276.0F, .max_width = 520.0F}, Grow(0.0F)),
   }));
-  const auto request = active.Get();
   const bool split = request && UseViewportClass() == ViewportClass::Expanded;
   std::vector<DockItem> panes;
-  panes.push_back(DockItem("source", ::app::strings::ui_back_to_conversation, ProvideEnvironment(SideChatHost{open.Get()},
-      Stack{View(content).With(Grow()), SelectionMenu(conversation, selection, draft, composer, restore_focus, bool(request))
-          .With(Frame{.width = 0.0F, .height = 0.0F})}
-          .With(Grow(), Align(HorizontalAlignment::Stretch, VerticalAlignment::Center)))).Closable(false));
+  panes.push_back(DockItem("source", ::app::strings::ui_back_to_conversation, std::move(source_view)).Closable(false));
   if (request) {
     panes.push_back(DockItem("side-chat", ::app::strings::ui_side_chat, SideChatPane(request, focus, [active, request] {
       if (active.Get() == request) active = Active{};

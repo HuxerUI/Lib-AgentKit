@@ -209,10 +209,10 @@ public:
   static LayoutResult Measure(LayoutContext& context, ViewNode& node, Constraints constraints) {
     auto& label = node.ChildAt(0);
     auto& control = node.ChildAt(1);
-    const float lane = std::min(constraints.max_width, 820.0F);
-    const float gap = std::min(20.0F, lane * 0.05F);
-    const float control_width = std::min(282.0F, lane * 0.45F);
-    const float label_width = lane - control_width - gap;
+    const float lane = constraints.max_width;
+    const float gap = std::min(20.0F, lane * 0.04F);
+    const float control_width = std::min(260.0F, lane * 0.44F);
+    const float label_width = std::max(0.0F, lane - control_width - gap);
     const auto label_size = context.Measure(label, constraints.Loose().TightWidth(label_width));
     const auto control_size = context.Measure(control, constraints.Loose().TightWidth(control_width));
     const auto size = constraints.Constrain({lane, std::max(label_size.height, control_size.height)});
@@ -225,20 +225,60 @@ public:
 View SettingsRow(StringVariant label, StringVariant help, View control, bool stacked, const ColorScheme& colors) {
   auto copy = Column{
       Text(label).Style({Font::System(14.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
-      Text(help).Style({Font::System(13.0F), colors.on_surface_variant}),
-  }.With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch));
-  if (stacked) return Column{std::move(copy), std::move(control)}.With(Padding(EdgeInsets::Symmetric(0.0F, 14.0F)), Spacing(9.0F),
-      CrossAlign(CrossAxisAlignment::Stretch));
-  return SettingsFieldRow{std::move(copy), std::move(control)}.With(Padding(EdgeInsets::Symmetric(0.0F, 15.0F)));
+      Text(help).Style({Font::System(12.5F), colors.on_surface_variant}),
+  }.With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch));
+  if (stacked) return Column{std::move(copy), std::move(control)}.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch));
+  return SettingsFieldRow{std::move(copy), std::move(control)};
 }
+
+View SettingsActionRow(StringVariant label, StringVariant help, View control, bool stacked, const ColorScheme& colors) {
+  auto copy = Column{
+      Text(label).Style({Font::System(14.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
+      Text(help).Style({Font::System(12.5F), colors.on_surface_variant}),
+  }.With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch));
+  if (stacked) return Column{std::move(copy), std::move(control)}.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Start));
+  return Row{std::move(copy).With(Grow()), std::move(control)}
+      .With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Center));
+}
+
+View SettingsToggleRow(StringVariant label, View toggle, const ColorScheme& colors) {
+  return Row{
+      Text(label).Style({Font::System(13.5F), colors.on_surface}).With(Grow()),
+      std::move(toggle),
+  }.With(Spacing(16.0F), CrossAlign(CrossAxisAlignment::Center));
+}
+
+class CenteredSettingsLane final : public Layout<CenteredSettingsLane> {
+public:
+  using Layout::Layout;
+
+  static LayoutResult Measure(LayoutContext& context, ViewNode& node, Constraints constraints) {
+    auto& child = node.ChildAt(0);
+    const float available = std::isfinite(constraints.max_width) ? constraints.max_width : 860.0F;
+    const float width = std::min(available, 860.0F);
+    auto child_constraints = constraints;
+    child_constraints.min_width = width;
+    child_constraints.max_width = width;
+    const auto child_size = context.Measure(child, child_constraints);
+    const auto size = constraints.Constrain({available, child_size.height});
+    const float x = std::max(0.0F, (size.width - child_size.width) * 0.5F);
+    return LayoutResult{}.SetSize(size).Place(child, {x, 0.0F});
+  }
+};
 
 View SettingsPanel(std::vector<View> rows, const ColorScheme& colors) {
   std::vector<View> content;
-  for (auto& row : rows) {
-    content.push_back(ProvideEnvironment(DividerStyle{colors.outline}, Divider()));
-    content.push_back(std::move(row));
+  for (std::size_t i = 0; i < rows.size(); ++i) {
+    if (i > 0) {
+      content.push_back(ProvideEnvironment(DividerStyle{PreviewHairline(colors)},
+          Divider().With(Padding(EdgeInsets::Symmetric(18.0F, 0.0F)))));
+    }
+    content.push_back(Column{std::move(rows[i])}
+        .With(Padding(EdgeInsets::Symmetric(18.0F, 14.0F)), CrossAlign(CrossAxisAlignment::Stretch)));
   }
-  return Column(std::move(content)).With(CrossAlign(CrossAxisAlignment::Stretch));
+  return Column(std::move(content))
+      .With(CrossAlign(CrossAxisAlignment::Stretch), Background(colors.surface_container),
+          Border{PreviewHairline(colors), 1.0F}, CornerRadius(12.0F), ClipChildren{});
 }
 
 [[huxerui::composable]]
@@ -343,20 +383,18 @@ View SettingsCategoryLink(SettingsCategory category, State<SettingsSection> acti
   const auto& colors = theme.colors;
   const auto select = [active, section = category.section] { active = section; };
   const bool selected = active.Get() == category.section;
-  return Column{
+  return Row{
       Text(category.title).Style({Font::System(13.0F).WithWeight(selected ? FontWeight::SemiBold : FontWeight::Medium),
-          selected ? colors.on_surface : colors.on_surface_variant})
-          .With(Padding(EdgeInsets::Symmetric(9.0F, 8.0F))),
-      Column{}.With(Frame{.height = 2.0F}, CornerRadius(1.0F),
-          Background(selected ? colors.primary : Color::Transparent())),
+          selected ? colors.on_primary_container : colors.on_surface_variant}),
   }
       .OnClick(select).On<ViewEvents::KeyDown>([select](const KeyEvent& event) {
         if (event.key != Key::Enter && event.key != Key::Space) return false;
         select();
         return true;
       })
-      .With(Focusable{}, CrossAlign(CrossAxisAlignment::Stretch),
-          Indication{.focus = theme.interactions.indication.focus},
+      .With(Padding(EdgeInsets::Symmetric(11.0F, 6.0F)), CornerRadius(8.0F),
+          Background(selected ? colors.primary_container : Color::Transparent()),
+          Focusable{}, PreviewRowIndication(theme, 8.0F),
           PointerCursor(PointerCursorKind::Hand),
           Semantics{.role = SemanticRole::Button, .label = category.title, .selected = selected});
 }
@@ -661,7 +699,10 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
   const auto memory_scope_index = UseState(std::size_t{0});
   const auto memory_busy = UseState(false);
 #ifdef _WIN32
-  const auto assoc_registered = UseState(IsWindowsGanWorkFileAssociationRegistered());
+  const auto assoc_registered = UseState(false);
+  Lifecycle([assoc_registered] {
+    assoc_registered = IsWindowsGanWorkFileAssociationRegistered();
+  });
 #endif
   const auto error = UseState(std::string{});
   const auto extensions_changed = UseState(std::size_t{0});
@@ -693,6 +734,7 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
   auto fields = UseEnvironment<TextFieldStyle>();
   fields.show_label = false;
   const auto secondary = PreviewSecondaryButton(UseEnvironment<ButtonStyle>(), colors);
+  const auto danger = PreviewDangerButton(UseEnvironment<ButtonStyle>(), colors);
   const auto save = [current, draft, file, tasks, error, busy, apply_file_access, apply_web_search, mcp, models] {
     if (busy.Get()) return;
     busy = true;
@@ -784,17 +826,17 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
       std::vector<View> row{std::move(details)};
       if (edit_model && model.editable) row.push_back(ProvideEnvironment(secondary, Button(::app::strings::ui_edit_model)
           .OnClick([dialog, model, edit_model] { ShowEditModel(dialog, model, edit_model); }).Key("settings-edit-model/" + model.ref.id.value)));
-      if (remove_model && model.editable) row.push_back(ProvideEnvironment(secondary, Button(::app::strings::ui_remove_model)
+      if (remove_model && model.editable) row.push_back(ProvideEnvironment(danger, Button(::app::strings::ui_remove_model)
           .OnClick([dialog, model, remove_model] {
             ShowPreviewDialog(dialog, DialogFactory{[model, remove_model](DialogContext context) {
               return RemoveModelDialog(std::move(context), model, remove_model);
             }});
           }).With(Enabled(!busy.Get())).Key("settings-remove-model/" + model.ref.id.value)));
-      catalog.push_back(Row(std::move(row)).With(Padding(EdgeInsets::Symmetric(0.0F, 10.0F)),
-          Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center)).Key(model.ref.id.value));
+      catalog.push_back(Row(std::move(row)).With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)).Key(model.ref.id.value));
     }
     content.push_back(SettingsPanel(std::move(catalog), colors).Key("settings-model-list"));
-    content.push_back(Text(::app::strings::ui_model_roles).Style({Font::System(15.0F).WithWeight(FontWeight::SemiBold), colors.on_surface}));
+    content.push_back(Text(::app::strings::ui_model_roles).Style({Font::System(14.5F).WithWeight(FontWeight::SemiBold), colors.on_surface})
+        .With(Padding(EdgeInsets{.top = 6.0F})));
     content.push_back(SettingsPanel({
         SettingsRow(::app::strings::ui_daily_model, ::app::strings::ui_default_for_new_conversations,
             ModelRoleField(::app::strings::ui_daily_model, choices, ::app::strings::ui_automatic, draft, &PreviewSettings::daily_model).Key("settings-daily-model"),
@@ -831,17 +873,17 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
                   value.instructions = text.text;
                   draft = std::move(value);
                 }).Key("settings-instructions")),
-        }.With(Padding(EdgeInsets::Symmetric(0.0F, 15.0F)), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+        }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)),
     }, colors));
     break;
   case SettingsSection::Memory: {
     (void)memory_rev.Get();
     std::vector<View> memory_rows;
     memory_rows.push_back(Text(::app::strings::ui_memory_help, TextRole::Label)
-        .With(Foreground(colors.on_surface_variant), Padding(EdgeInsets::Symmetric(0.0F, 10.0F))));
+        .With(Foreground(colors.on_surface_variant)));
     if (!memories) {
       memory_rows.push_back(Text(::app::strings::ui_memory_unavailable, TextRole::Label)
-          .With(Foreground(colors.on_surface_variant), Padding(EdgeInsets::Symmetric(0.0F, 10.0F))));
+          .With(Foreground(colors.on_surface_variant)));
     } else {
       struct ScopeOption {
         std::optional<kit::WorkspaceId> workspace;
@@ -894,18 +936,18 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
       };
 
       memory_rows.push_back(Column{
-          Flow{
+          Row{
               Select(cat_choices, cat_idx, [](const auto& c) { return Text(c.second); })
                   .Label(::app::strings::ui_memory_category)
                   .OnChanged([memory_category, cat_choices](std::size_t idx) {
                     if (idx < cat_choices.size()) memory_category = cat_choices[idx].first;
-                  }).With(Frame{.width = 160.0F}, Enabled(!memory_busy.Get())).Key("settings-memory-category"),
+                  }).With(Grow(), Enabled(!memory_busy.Get())).Key("settings-memory-category"),
               Select(scopes, clamped_scope, [](const ScopeOption& opt) {
                 return Text(opt.label).LineLimit(1).Overflow(TextOverflow::Ellipsis);
               }).Label(::app::strings::ui_memory_scope)
                   .OnChanged([memory_scope_index](std::size_t idx) { memory_scope_index = idx; })
-                  .With(Frame{.width = 210.0F}, Enabled(!memory_busy.Get())).Key("settings-memory-scope"),
-          }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+                  .With(Grow(), Enabled(!memory_busy.Get())).Key("settings-memory-scope"),
+          }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
           ProvideEnvironment(fields, Row{
               TextField(memory_text).Label(::app::strings::ui_memory_add_placeholder)
                   .Variant(TextFieldVariant::Outlined)
@@ -917,22 +959,30 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
                       memory_text->text.find_first_not_of(" \t\r\n") != std::string::npos))
                   .Key("settings-memory-add")),
           }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center))),
-      }.With(Padding(EdgeInsets::Symmetric(0.0F, 12.0F)), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+      }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)));
 
       const auto items = memories->List();
       if (items.empty()) {
         memory_rows.push_back(Text(::app::strings::ui_memory_empty, TextRole::Label)
-            .With(Foreground(colors.on_surface_variant), Padding(EdgeInsets::Symmetric(0.0F, 12.0F))));
+            .With(Foreground(colors.on_surface_variant)));
       } else {
         for (const auto& item : items) {
-          std::string tag = "[" + std::string(MemoryCategoryId(item.category));
+          std::string tag = std::string(MemoryCategoryId(item.category));
           if (item.workspace) {
             const auto found = ws_names.find(*item.workspace);
-            tag += " · " + (found != ws_names.end() ? found->second : item.workspace->value);
+            tag += " \xc2\xb7 " + (found != ws_names.end() ? found->second : item.workspace->value);
           }
-          tag += "]";
           memory_rows.push_back(Row{
-              Checkbox("", item.enabled).OnChanged([memories, tasks, id = item.id, memory_busy, memory_rev, error](bool on) {
+              Column{
+                  Row{
+                      Text(tag, TextRole::Label)
+                          .Style({Font::System(11.0F).WithWeight(FontWeight::Medium), colors.on_primary_container})
+                          .With(Padding(EdgeInsets::Symmetric(7.0F, 2.0F)), CornerRadius(99.0F),
+                              Background(colors.primary_container)),
+                  },
+                  Text(item.content).Style({Font::System(13.0F), item.enabled ? colors.on_surface : colors.on_surface_variant}),
+              }.With(Spacing(5.0F), Grow(), CrossAlign(CrossAxisAlignment::Start)),
+              Switch(item.enabled).OnChanged([memories, tasks, id = item.id, memory_busy, memory_rev, error](bool on) {
                 if (memory_busy.Get()) return;
                 memory_busy = true;
                 tasks.Launch([memories, id, on, memory_busy, memory_rev, error]() -> Task<void> {
@@ -942,11 +992,7 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
                   else error = res.Error().message;
                 });
               }).With(Enabled(!memory_busy.Get())).Key("memory-toggle-" + item.id),
-              Column{
-                  Text(tag, TextRole::Label).Style({Font::System(11.0F).WithWeight(FontWeight::Medium), colors.primary}),
-                  Text(item.content).Style({Font::System(13.0F), item.enabled ? colors.on_surface : colors.on_surface_variant}),
-              }.With(Spacing(2.0F), Grow(), CrossAlign(CrossAxisAlignment::Stretch)),
-              ProvideEnvironment(secondary, Button(::app::strings::ui_memory_delete)
+              ProvideEnvironment(danger, Button(::app::strings::ui_memory_delete)
                   .OnClick([memories, tasks, id = item.id, memory_busy, memory_rev, error] {
                     if (memory_busy.Get()) return;
                     memory_busy = true;
@@ -957,12 +1003,12 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
                       else error = res.Error().message;
                     });
                   }).With(Enabled(!memory_busy.Get())).Key("memory-delete-" + item.id)),
-          }.With(Padding(EdgeInsets::Symmetric(0.0F, 10.0F)), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center))
+          }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center))
               .Key("memory-row-" + item.id));
         }
         memory_rows.push_back(Row{
             Spacer(),
-            ProvideEnvironment(secondary, Button(::app::strings::ui_memory_clear_all)
+            ProvideEnvironment(danger, Button(::app::strings::ui_memory_clear_all)
                 .OnClick([memories, tasks, memory_busy, memory_rev, error] {
                   if (memory_busy.Get()) return;
                   memory_busy = true;
@@ -973,7 +1019,7 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
                     else error = res.Error().message;
                   });
                 }).With(Enabled(!memory_busy.Get())).Key("settings-memory-clear")),
-        }.With(Padding(EdgeInsets::Symmetric(0.0F, 10.0F))));
+        });
       }
     }
     content.push_back(SettingsPanel(std::move(memory_rows), colors));
@@ -1051,52 +1097,57 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
     std::vector<View> rows{SettingsRow(::app::strings::ui_execution_mode, ::app::strings::ui_execution_mode_help,
         std::move(access), stack_fields, colors)};
     if (draft->file_access.mode != PermissionMode::FullAccess) {
-      rows.push_back(SettingsRow(::app::strings::ui_authorized_directories, ::app::strings::ui_authorized_directories_help,
-          Row{ProvideEnvironment(secondary, Button(::app::strings::ui_add_directory).OnClick(add_directory)
-              .With(Enabled(!busy.Get() && draft->file_access.directories.size() < 64)).Key("settings-add-authorized-directory"))},
+      rows.push_back(SettingsActionRow(::app::strings::ui_authorized_directories, ::app::strings::ui_authorized_directories_help,
+          ProvideEnvironment(secondary, Button(::app::strings::ui_add_directory).OnClick(add_directory)
+              .With(Enabled(!busy.Get() && draft->file_access.directories.size() < 64)).Key("settings-add-authorized-directory")),
           stack_fields, colors));
       for (const auto& directory : draft->file_access.directories) {
-        rows.push_back(Row{Text(directory).LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow(), Tooltip(directory)),
-            ProvideEnvironment(secondary, Button(::app::strings::ui_revoke_directory).OnClick([draft, directory] {
+        rows.push_back(Row{Text(directory).Style({Font::Monospace(12.5F), colors.on_surface})
+                .LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow(), Tooltip(directory)),
+            ProvideEnvironment(danger, Button(::app::strings::ui_revoke_directory).OnClick([draft, directory] {
               auto value = draft.Get();
               std::erase(value.file_access.directories, directory);
               draft = std::move(value);
             }).With(Enabled(!busy.Get())))}
-            .With(Padding(EdgeInsets::Symmetric(0.0F, 8.0F)), Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)).Key(directory));
+            .With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)).Key(directory));
       }
       rows.push_back(Column{
-          Text(::app::strings::ui_command_allowlist_title)
-              .Style({Font::System(14.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
-          Text(::app::strings::ui_command_allowlist_help)
-              .Style({Font::System(13.0F), colors.on_surface_variant}),
-          Checkbox(::app::strings::ui_command_allowlist_git,
-              draft->file_access.command_allowlist.allow_readonly_git)
-              .OnChanged([draft](bool on) {
-                auto value = draft.Get();
-                value.file_access.command_allowlist.allow_readonly_git = on;
-                draft = std::move(value);
-              }).With(Enabled(!busy.Get())).Key("settings-allowlist-git"),
-          Checkbox(::app::strings::ui_command_allowlist_build,
-              draft->file_access.command_allowlist.allow_build_and_test)
-              .OnChanged([draft](bool on) {
-                auto value = draft.Get();
-                value.file_access.command_allowlist.allow_build_and_test = on;
-                draft = std::move(value);
-              }).With(Enabled(!busy.Get())).Key("settings-allowlist-build"),
-          Text(::app::strings::ui_command_allowlist_custom_label)
-              .Style({Font::System(13.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
-          ProvideEnvironment(fields, TextField(allowlist_prefixes)
-              .Label(::app::strings::ui_command_allowlist_custom_label)
-              .Variant(TextFieldVariant::Outlined)
-              .Placeholder(::app::strings::ui_command_allowlist_custom_placeholder)
-              .LineLimits(TextFieldLineLimits::MultiLine(3, 6))
-              .OnChanged([draft, allowlist_prefixes](const TextEditingValue& next) {
-                allowlist_prefixes = next;
-                auto value = draft.Get();
-                value.file_access.command_allowlist.custom_prefixes = SplitAllowlistLines(next.text);
-                draft = std::move(value);
-              }).With(Enabled(!busy.Get())).Key("settings-allowlist-custom")),
-      }.With(Padding(EdgeInsets::Symmetric(0.0F, 14.0F)), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch))
+          Column{
+              Text(::app::strings::ui_command_allowlist_title)
+                  .Style({Font::System(14.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
+              Text(::app::strings::ui_command_allowlist_help)
+                  .Style({Font::System(12.5F), colors.on_surface_variant}),
+          }.With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+          SettingsToggleRow(::app::strings::ui_command_allowlist_git,
+              Switch(draft->file_access.command_allowlist.allow_readonly_git)
+                  .OnChanged([draft](bool on) {
+                    auto value = draft.Get();
+                    value.file_access.command_allowlist.allow_readonly_git = on;
+                    draft = std::move(value);
+                  }).With(Enabled(!busy.Get())).Key("settings-allowlist-git"), colors),
+          SettingsToggleRow(::app::strings::ui_command_allowlist_build,
+              Switch(draft->file_access.command_allowlist.allow_build_and_test)
+                  .OnChanged([draft](bool on) {
+                    auto value = draft.Get();
+                    value.file_access.command_allowlist.allow_build_and_test = on;
+                    draft = std::move(value);
+                  }).With(Enabled(!busy.Get())).Key("settings-allowlist-build"), colors),
+          Column{
+              Text(::app::strings::ui_command_allowlist_custom_label)
+                  .Style({Font::System(13.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
+              ProvideEnvironment(fields, TextField(allowlist_prefixes)
+                  .Label(::app::strings::ui_command_allowlist_custom_label)
+                  .Variant(TextFieldVariant::Outlined)
+                  .Placeholder(::app::strings::ui_command_allowlist_custom_placeholder)
+                  .LineLimits(TextFieldLineLimits::MultiLine(3, 6))
+                  .OnChanged([draft, allowlist_prefixes](const TextEditingValue& next) {
+                    allowlist_prefixes = next;
+                    auto value = draft.Get();
+                    value.file_access.command_allowlist.custom_prefixes = SplitAllowlistLines(next.text);
+                    draft = std::move(value);
+                  }).With(Enabled(!busy.Get())).Key("settings-allowlist-custom")),
+          }.With(Spacing(6.0F), Padding(EdgeInsets{.top = 4.0F}), CrossAlign(CrossAxisAlignment::Stretch)),
+      }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch))
           .Key("settings-command-allowlist"));
     }
     content.push_back(SettingsPanel(std::move(rows), colors).Key("settings-file-access"));
@@ -1122,19 +1173,21 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
       });
     };
     content.push_back(SettingsPanel({
-        SettingsRow(::app::strings::ui_skills, ::app::strings::ui_skill_import_help,
+        SettingsActionRow(::app::strings::ui_skills, ::app::strings::ui_skill_import_help,
             ProvideEnvironment(secondary, Button(::app::strings::ui_skill_import).OnClick(import)
-                .With(Enabled(imported_skills && picker && picker->CanOpenDirectories() && !busy.Get()))).Key("settings-import-skill"),
+                .With(Enabled(imported_skills && picker && picker->CanOpenDirectories() && !busy.Get())))
+                .Key("settings-import-skill"),
             stack_fields, colors),
-        Column{Text(::app::strings::ui_release_presentation), Text(::app::strings::ui_skill_builtin, TextRole::Label)
+        Column{Text(::app::strings::ui_release_presentation).Style({Font::System(14.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
+            Text(::app::strings::ui_skill_builtin, TextRole::Label)
             .With(Foreground(colors.on_surface_variant))}
-            .With(Padding(EdgeInsets::Symmetric(0.0F, 12.0F)), Spacing(4.0F)),
+            .With(Spacing(3.0F)),
     }, colors));
     if (!imported_skills) break;
     std::vector<View> rows;
     for (const auto& entry : imported_skills->Entries()) {
-      rows.push_back(SettingsRow(entry.summary.name, entry.summary.description,
-          Checkbox(::app::strings::ui_extension_enabled, entry.enabled)
+      rows.push_back(SettingsActionRow(entry.summary.name, entry.summary.description,
+          Switch(entry.enabled)
               .OnChanged([imported_skills, runtime, id = entry.summary.ref.id, tasks, busy, error, extensions_changed](bool on) {
                 if (busy.Get()) return;
                 busy = true;
@@ -1158,7 +1211,7 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
         return McpServerDialog(std::move(context), server, draft);
       }});
     };
-    std::vector<View> rows{SettingsRow(::app::strings::ui_mcp, ::app::strings::ui_mcp_help,
+    std::vector<View> rows{SettingsActionRow(::app::strings::ui_mcp, ::app::strings::ui_mcp_help,
         ProvideEnvironment(secondary, Button(::app::strings::ui_mcp_add).OnClick([open] {
           open({.id = kit::NewCommandId().value});
         }).With(Enabled(mcp && !busy.Get() && draft->mcp_servers.size() < 12))).Key("settings-add-mcp"),
@@ -1172,11 +1225,21 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
         }
       }
     }
+    auto tpl_chip_style = UseEnvironment<ChipStyle>();
+    tpl_chip_style.background = colors.surface_container_high;
+    tpl_chip_style.border = Border{PreviewHairline(colors), 1.0F};
+    tpl_chip_style.label_style = {Font::System(12.5F).WithWeight(FontWeight::Medium), colors.on_surface};
+    tpl_chip_style.corner_radii = CornerRadii{8.0F};
+    tpl_chip_style.minimum_height = 30.0F;
+    tpl_chip_style.padding = EdgeInsets::Symmetric(10.0F, 4.0F);
+    tpl_chip_style.icon_size = 13.0F;
+    tpl_chip_style.icon_spacing = 5.0F;
+    tpl_chip_style.indication = PreviewRowIndication(theme, 8.0F);
     std::vector<View> template_buttons;
     for (const auto& tpl : BuiltinMcpTemplates()) {
       const std::string tip = std::string(tpl.description) + "\n" + std::string(tpl.setup_hint);
-      template_buttons.push_back(ProvideEnvironment(secondary,
-          Button(std::string(tpl.name))
+      template_buttons.push_back(ProvideEnvironment(tpl_chip_style,
+          Chip(::app::images::add, std::string(tpl.name))
               .OnClick([open, id = std::string(tpl.id), default_workspace_dir] {
                 open(InstantiateMcpTemplate(id, kit::NewCommandId().value, default_workspace_dir));
               })
@@ -1188,8 +1251,8 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
             .Style({Font::System(13.5F).WithWeight(FontWeight::Medium), colors.on_surface}),
         Text(::app::strings::ui_mcp_templates_help)
             .Style({Font::System(12.5F), colors.on_surface_variant}),
-        Flow(std::move(template_buttons)).With(Spacing(8.0F)),
-    }.With(Padding(EdgeInsets::Symmetric(0.0F, 12.0F)), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch))
+        Flow(std::move(template_buttons)).With(Spacing(6.0F)),
+    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch))
         .Key("settings-mcp-templates"));
     for (const auto& server : draft->mcp_servers) {
       const auto status = mcp ? mcp->ConnectionStatus(server) : std::nullopt;
@@ -1208,10 +1271,9 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
         else value.mcp_servers.erase(found);
         draft = std::move(value);
       };
-      std::vector<View> mcp_actions{
-          Checkbox(::app::strings::ui_extension_enabled, server.enabled).OnChanged([change](bool enabled) { change(enabled); }),
-          Button(::app::strings::ui_mcp_edit).OnClick([open, server] { open(server); }),
-          Button(::app::strings::ui_mcp_refresh).OnClick([mcp, id = server.id, tasks, busy, error, extensions_changed] {
+      std::vector<View> mcp_left_actions{
+          ProvideEnvironment(secondary, Button(::app::strings::ui_mcp_edit).OnClick([open, server] { open(server); })),
+          ProvideEnvironment(secondary, Button(::app::strings::ui_mcp_refresh).OnClick([mcp, id = server.id, tasks, busy, error, extensions_changed] {
             if (!mcp || busy.Get()) return;
             busy = true;
             error = "";
@@ -1221,11 +1283,11 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
               extensions_changed = extensions_changed.Get() + 1;
               busy = false;
             });
-          }).With(Enabled(status.has_value() && server.enabled)),
+          }).With(Enabled(status.has_value() && server.enabled))),
       };
 #ifdef _WIN32
       if (!server.oauth_client_id.empty()) {
-        mcp_actions.push_back(Button(::app::strings::ui_mcp_sign_in).OnClick([mcp, id = server.id, tasks, busy, error, extensions_changed] {
+        mcp_left_actions.push_back(ProvideEnvironment(secondary, Button(::app::strings::ui_mcp_sign_in).OnClick([mcp, id = server.id, tasks, busy, error, extensions_changed] {
           if (!mcp || busy.Get()) return;
           busy = true;
           error = "";
@@ -1235,17 +1297,27 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
             extensions_changed = extensions_changed.Get() + 1;
             busy = false;
           });
-        }).With(Enabled(status.has_value() && server.enabled)));
+        }).With(Enabled(status.has_value() && server.enabled))));
       }
 #endif
-      mcp_actions.push_back(Button(::app::strings::ui_mcp_remove).OnClick([change] { change({}); }));
-      auto buttons = Flow(std::move(mcp_actions)).With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center), Enabled(!busy.Get()));
       rows.push_back(Column{
-          Text(server.name).Style({Font::System(14.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
-          Text(server.program ? server.program->executable : server.url, TextRole::Label).LineLimit(1).Overflow(TextOverflow::Ellipsis),
-          Text(status_text, TextRole::Label).With(Foreground(status && !status->error.empty() ? colors.error : colors.on_surface_variant)),
-          ProvideEnvironment(secondary, std::move(buttons)),
-      }.With(Spacing(4.0F), Padding(EdgeInsets::Symmetric(0.0F, 12.0F)), CrossAlign(CrossAxisAlignment::Stretch)).Key(server.id));
+          Row{
+              Column{
+                  Text(server.name).Style({Font::System(14.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
+                  Text(server.program ? server.program->executable : server.url, TextRole::Label)
+                      .Style({Font::Monospace(12.0F), colors.on_surface_variant})
+                      .LineLimit(1).Overflow(TextOverflow::Ellipsis),
+                  Text(status_text, TextRole::Label)
+                      .With(Foreground(status && !status->error.empty() ? colors.error : colors.on_surface_variant)),
+              }.With(Spacing(3.0F), Grow(), CrossAlign(CrossAxisAlignment::Stretch)),
+              Switch(server.enabled).OnChanged([change](bool enabled) { change(enabled); })
+                  .With(Enabled(!busy.Get())),
+          }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Start)),
+          Row{
+              Flow(std::move(mcp_left_actions)).With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)).With(Grow()),
+              ProvideEnvironment(danger, Button(::app::strings::ui_mcp_remove).OnClick([change] { change({}); })),
+          }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center), Enabled(!busy.Get())),
+      }.With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch)).Key(server.id));
     }
     content.push_back(SettingsPanel(std::move(rows), colors).Key("settings-mcp-servers"));
     break;
@@ -1298,8 +1370,8 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
     std::vector<View> storage_rows{
         Column{
             Text(::app::strings::ui_preview_data_folder).Style({Font::System(14.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
-            Text(file.ParentPath().value_or(std::string{})).With(Foreground(colors.on_surface_variant)),
-        }.With(Padding(EdgeInsets::Symmetric(0.0F, 15.0F)), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch)),
+            Text(file.ParentPath().value_or(std::string{})).Style({Font::Monospace(12.5F), colors.on_surface_variant}),
+        }.With(Spacing(5.0F), CrossAlign(CrossAxisAlignment::Stretch)),
     };
     if (transfer.export_bundle || transfer.apply_bundle) {
       const auto exported_text = UseString(::app::strings::ui_config_exported);
@@ -1386,12 +1458,13 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
             .Key("settings-import-config"));
       }
       std::vector<View> transfer_block{
-          SettingsRow(::app::strings::ui_config_transfer, ::app::strings::ui_config_transfer_help,
-              ProvideEnvironment(secondary, Flow(std::move(transfer_controls)).With(Spacing(8.0F))),
+          SettingsActionRow(::app::strings::ui_config_transfer, ::app::strings::ui_config_transfer_help,
+              ProvideEnvironment(secondary, Row(std::move(transfer_controls)).With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center))),
               stack_fields, colors),
-          Checkbox(::app::strings::ui_config_include_secrets, include_secrets.Get())
-              .OnChanged([include_secrets](bool checked) { include_secrets = checked; })
-              .With(Enabled(!transfer_busy.Get() && !busy.Get())).Key("settings-export-include-secrets"),
+          SettingsToggleRow(::app::strings::ui_config_include_secrets,
+              Switch(include_secrets.Get())
+                  .OnChanged([include_secrets](bool checked) { include_secrets = checked; })
+                  .With(Enabled(!transfer_busy.Get() && !busy.Get())).Key("settings-export-include-secrets"), colors),
       };
       if (include_secrets.Get()) {
         transfer_block.push_back(Text(::app::strings::ui_config_secrets_warning, TextRole::Label)
@@ -1402,7 +1475,7 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
             .With(Foreground(colors.on_surface_variant)).Key("settings-transfer-result"));
       }
       storage_rows.push_back(Column(std::move(transfer_block))
-          .With(Spacing(8.0F), Padding(EdgeInsets{.bottom = 12.0F}), CrossAlign(CrossAxisAlignment::Stretch)));
+          .With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Stretch)));
     }
 #ifdef _WIN32
     {
@@ -1417,7 +1490,7 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
           error = result.Error().message;
         }
       };
-      storage_rows.push_back(SettingsRow(::app::strings::ui_config_file_assoc, ::app::strings::ui_config_file_assoc_help,
+      storage_rows.push_back(SettingsActionRow(::app::strings::ui_config_file_assoc, ::app::strings::ui_config_file_assoc_help,
           ProvideEnvironment(secondary, Button(assoc_registered.Get()
                   ? ::app::strings::ui_config_file_assoc_registered
                   : ::app::strings::ui_config_file_assoc_register)
@@ -1440,14 +1513,14 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
           diagnostics_busy = false;
         });
       };
-      storage_rows.push_back(SettingsRow(::app::strings::ui_diagnostics, ::app::strings::ui_diagnostics_help,
+      storage_rows.push_back(SettingsActionRow(::app::strings::ui_diagnostics, ::app::strings::ui_diagnostics_help,
           ProvideEnvironment(secondary, Button(diagnostics_busy.Get()
                   ? ::app::strings::ui_exporting_diagnostics : ::app::strings::ui_export_diagnostics)
               .OnClick(run_export).With(Enabled(!diagnostics_busy.Get() && !busy.Get())).Key("settings-export-diagnostics")),
           stack_fields, colors));
       if (!diagnostics_exported->empty()) {
         storage_rows.push_back(Text(StringVariant::Format(::app::strings::ui_diagnostics_exported_0, diagnostics_exported.Get()),
-                TextRole::Label).With(Foreground(colors.on_surface_variant), Padding(EdgeInsets::Symmetric(0.0F, 8.0F)))
+                TextRole::Label).With(Foreground(colors.on_surface_variant))
             .Key("settings-diagnostics-result"));
       }
     }
@@ -1461,29 +1534,32 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
     return Row{Column{std::move(view)}.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch))}
         .With(Padding(EdgeInsets::Symmetric(gutter, 0.0F)), CrossAlign(CrossAxisAlignment::Stretch));
   };
-  auto content_area = ScrollView(settings_lane(Column(std::move(content)).With(Spacing(14.0F),
-      CrossAlign(CrossAxisAlignment::Stretch), Padding(EdgeInsets{.top = 18.0F, .bottom = 20.0F})).Key("settings-content")))
-      .With(Grow(), ScrollBar()).Key("settings-scroll");
+  auto content_area = ScrollView(settings_lane(Column(std::move(content)).With(Spacing(16.0F),
+      CrossAlign(CrossAxisAlignment::Stretch), Padding(EdgeInsets{.top = 20.0F, .bottom = 28.0F})).Key("settings-content")))
+      .FillViewport().With(Grow(), ScrollBar()).Key("settings-scroll");
   const auto primary = PreviewPrimaryButton(UseEnvironment<ButtonStyle>(), colors);
   auto status = !error->empty() ? Text(error.Get()).With(Foreground(colors.error)).With(Grow())
       : pending_restart ? Text(::app::strings::ui_restart_preview_to_apply_model_roles_and, TextRole::Label)
           .With(Foreground(colors.on_surface_variant)).With(Grow()) : View(Spacer().With(Grow()));
-  return Column{
-      settings_lane(Column{
-          Row{PreviewBackAction(::app::strings::ui_back_to_conversations, std::move(close), theme).Key("close-settings"),
-              Text(::app::strings::ui_settings, TextRole::Title)
-                  .Style({Font::System(20.0F).WithWeight(FontWeight::SemiBold), colors.on_surface}).With(Grow()).Key("settings-title"),
-          }.With(Padding(EdgeInsets::Symmetric(0.0F, 10.0F)), Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
-          Flow(std::move(links)).With(Spacing(9.0F)),
-      }.With(CrossAlign(CrossAxisAlignment::Stretch))),
-      ProvideEnvironment(DividerStyle{colors.outline}, Divider()),
-      std::move(content_area),
-      ProvideEnvironment(DividerStyle{colors.outline}, Divider()),
-      settings_lane(Row{std::move(status), ProvideEnvironment(primary, Button(busy.Get() ? ::app::strings::ui_saving : ::app::strings::ui_save_settings)
-              .OnClick(save).With(Enabled(!busy.Get() && draft.Get() != current.Get()))).Key("settings-save"),
-      }.With(Padding(EdgeInsets::Symmetric(0.0F, 10.0F)), Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)))
-          .With(Background(colors.surface_container_low)),
-  }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch)).Key("preview-settings");
+  return CenteredSettingsLane{
+      Column{
+          settings_lane(Column{
+              Row{PreviewBackAction(::app::strings::ui_back_to_conversations, std::move(close), theme).Key("close-settings"),
+                  Text(::app::strings::ui_settings, TextRole::Title)
+                      .Style({Font::System(20.0F).WithWeight(FontWeight::SemiBold), colors.on_surface}).With(Grow()).Key("settings-title"),
+              }.With(Padding(EdgeInsets{.top = 18.0F, .bottom = 12.0F}), Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)),
+              Flow(std::move(links)).With(Spacing(6.0F), Padding(EdgeInsets{.bottom = 14.0F})),
+          }.With(CrossAlign(CrossAxisAlignment::Stretch))),
+          ProvideEnvironment(DividerStyle{PreviewHairline(colors)},
+              Divider().With(Padding(EdgeInsets::Symmetric(gutter, 0.0F)))),
+          std::move(content_area),
+          ProvideEnvironment(DividerStyle{PreviewHairline(colors)},
+              Divider().With(Padding(EdgeInsets::Symmetric(gutter, 0.0F)))),
+          settings_lane(Row{std::move(status), ProvideEnvironment(primary, Button(busy.Get() ? ::app::strings::ui_saving : ::app::strings::ui_save_settings)
+                  .OnClick(save).With(Enabled(!busy.Get() && draft.Get() != current.Get()))).Key("settings-save"),
+          }.With(Padding(EdgeInsets::Symmetric(0.0F, 14.0F)), Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center))),
+      }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch)),
+  }.With(Grow(), Background(colors.surface)).Key("preview-settings");
 }
 
 } // namespace agentkit_preview

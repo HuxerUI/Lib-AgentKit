@@ -33,6 +33,7 @@
 #include "../examples/preview/src/report_document.h"
 #include "../examples/preview/src/presentation_export.h"
 #include "../examples/preview/src/settings_transfer.h"
+#include "../examples/preview/src/workbench_panel.h"
 #include "../examples/preview/src/user_memory.h"
 #include "../examples/preview/src/workspace_index.h"
 #if defined(AGENTKIT_PREVIEW_HAS_PDF) && AGENTKIT_PREVIEW_HAS_PDF
@@ -12515,6 +12516,216 @@ void VerifyMenuBar() {
   }
 }
 
+void VerifyWorkbenchPanels() {
+  using namespace agentkit_preview;
+  // 1. File type classification
+  if (ClassifyWorkbenchFile("hero.PNG") != WorkbenchFileKind::Image ||
+      ClassifyWorkbenchFile("dir/photo.jpg") != WorkbenchFileKind::Image ||
+      ClassifyWorkbenchFile("demo.mp4") != WorkbenchFileKind::Video ||
+      ClassifyWorkbenchFile("clip.WEBM") != WorkbenchFileKind::Video ||
+      ClassifyWorkbenchFile("voice.mp3") != WorkbenchFileKind::Audio ||
+      ClassifyWorkbenchFile("track.wav") != WorkbenchFileKind::Audio ||
+      ClassifyWorkbenchFile("spec.pdf") != WorkbenchFileKind::Pdf ||
+      ClassifyWorkbenchFile("README.md") != WorkbenchFileKind::Markdown ||
+      ClassifyWorkbenchFile("src/main.cpp") != WorkbenchFileKind::Code ||
+      ClassifyWorkbenchFile("Makefile") != WorkbenchFileKind::Code) {
+    throw std::runtime_error("ClassifyWorkbenchFile returned unexpected kind");
+  }
+
+  // 2. Git status porcelain parser
+  const auto changes = ParseGitStatusPorcelain(
+      " M src/app.cpp\n"
+      "A  include/new.h\n"
+      " D old.txt\n"
+      "?? notes/todo.md\n"
+      "R  a.cpp -> b.cpp\n"
+      "?? \"dir with space/pic.png\"\n");
+  if (changes.size() != 6 ||
+      changes[0].status != "M" || changes[0].path != "src/app.cpp" ||
+      changes[1].status != "A" || changes[1].path != "include/new.h" ||
+      changes[2].status != "D" || changes[2].path != "old.txt" ||
+      changes[3].status != "??" || changes[3].path != "notes/todo.md" ||
+      changes[4].status != "R" || changes[4].old_path != "a.cpp" || changes[4].path != "b.cpp" ||
+      changes[5].status != "??" || changes[5].path != "dir with space/pic.png") {
+    throw std::runtime_error("ParseGitStatusPorcelain parsed entries incorrectly");
+  }
+
+  // 3. Multi-tab state transitions
+  WorkbenchState st;
+  OpenFilesTab(st);
+  OpenFilesTab(st); // deduplicated
+  OpenChangesTab(st);
+  OpenTerminalTab(st, "D:/work");
+  OpenTerminalTab(st, "D:/work"); // second independent terminal
+  OpenFilePreviewTab(st, "D:/work/README.md");
+  OpenFilePreviewTab(st, "D:/work/README.md"); // deduplicated same file
+  OpenFilePreviewTab(st, "D:/work/demo.mp4");  // second distinct media preview tab
+  OpenSideChatTab(st, std::make_shared<SideChatTabPayload>(SideChatTabPayload{.key = "s1|0:5", .title = "First", .generation = 1}));
+  OpenSideChatTab(st, std::make_shared<SideChatTabPayload>(SideChatTabPayload{.key = "s1|10:5", .title = "Second", .generation = 2}));
+  OpenSideChatTab(st, std::make_shared<SideChatTabPayload>(SideChatTabPayload{.key = "s1|0:5", .title = "First", .generation = 3})); // deduplicated same selection
+  if (st.tabs.size() != 8 || st.active_tab_id != "side-chat-1") {
+    throw std::runtime_error("WorkbenchState multi-instance tab opening/deduplication mismatch");
+  }
+  CloseSideChatTab(st, 3);
+  if (st.tabs.size() != 7 || !HasWorkbenchTabKind(st, WorkbenchTabKind::SideChat)) {
+    throw std::runtime_error("CloseSideChatTab(gen) did not keep second independent side-chat tab open");
+  }
+  CloseSideChatTab(st, 0);
+  if (st.tabs.size() != 6 || HasWorkbenchTabKind(st, WorkbenchTabKind::SideChat)) {
+    throw std::runtime_error("CloseSideChatTab(0) did not close all side-chat tabs");
+  }
+  SelectWorkbenchTab(st, "terminal-1");
+  if (st.active_tab_id != "terminal-1") throw std::runtime_error("SelectWorkbenchTab failed");
+  CloseWorkbenchTab(st, "terminal-1");
+  if (st.tabs.size() != 5 || st.active_tab_id != "terminal-2") {
+    throw std::runtime_error("CloseWorkbenchTab did not fall back to neighbor tab");
+  }
+  CloseAllWorkbenchTabs(st);
+  if (!st.tabs.empty() || !st.active_tab_id.empty()) {
+    throw std::runtime_error("CloseAllWorkbenchTabs did not clear tabs");
+  }
+
+  // 4. End-to-end UI verification with a temporary workspace
+  const auto root_path = std::filesystem::temp_directory_path() /
+      ("agentkit-workbench-" + agentkit::NewCommandId().value);
+  const auto workspace_path = root_path / "workspace";
+  std::filesystem::create_directories(workspace_path / "src");
+  {
+    const auto ws = File(workspace_path.u8string());
+    static_cast<void>(ws.Child("README.md").WriteString("# Workbench Demo\n\nHello from GanWork.\n"));
+    static_cast<void>(ws.Child("hello.cpp").WriteString("int main() { return 0; }\n"));
+    static_cast<void>(ws.Child("src").Child("nested.cpp").WriteString("int nested() { return 42; }\n"));
+  }
+  const auto root = File(root_path.u8string());
+  const auto cleanup = [&] {
+    std::error_code ec;
+    std::filesystem::remove_all(root_path, ec);
+  };
+  try {
+    Application application{App, {.application_hooks = {MakeRunSettingsTestInstaller(
+        root.Child("sessions.sqlite3"), File(workspace_path.u8string()), {},
+        [](auto, auto, auto) -> Task<void> { co_return; })}}};
+    UiTest ui(application, {.viewport = {1200.0F, 820.0F},
+        .resource_provider = std::make_shared<PreviewTestResources>()});
+    auto dock_files = ui.Find(UiSelector::Key("studio-dock-files"));
+    Wait(ui, [&] { return dock_files.Exists() && dock_files.One().in_viewport; },
+        "Right-edge Studio Dock Files button did not appear");
+    ClickPreviewMouse(ui, dock_files.One().visible_bounds);
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("workbench-panel")).Exists() &&
+        ui.Find(UiSelector::Key("workbench-files-view")).Exists() &&
+        ui.Find(UiSelector::Key("workbench-file/README.md")).Exists(); },
+        "Files tab did not open and list workspace README.md");
+
+    // Expand `src` subfolder in TreeView and verify nested child loads without hanging
+    auto src_row = ui.Find(UiSelector::Key("workbench-file/src"));
+    Wait(ui, [&] { return src_row.Exists() && src_row.One().in_viewport; },
+        "Files TreeView did not list workspace src directory");
+    src_row.Tap();
+    ui.PressKey(Key::ArrowRight);
+    auto nested_row = ui.Find(UiSelector::Key("workbench-file/src/nested.cpp"));
+    Wait(ui, [&] { return nested_row.Exists() && nested_row.One().in_viewport; },
+        "Expanding src folder in TreeView did not reveal nested.cpp");
+
+    // Open README.md preview tab from Files explorer
+    ui.Find(UiSelector::Key("workbench-file/README.md")).Tap();
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("workbench-text-preview")).Exists(); },
+        "Clicking README.md did not open markdown preview tab");
+
+    // Open Changes tab via Studio Dock
+    auto dock_changes = ui.Find(UiSelector::Key("studio-dock-changes"));
+    ClickPreviewMouse(ui, dock_changes.One().visible_bounds);
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("workbench-changes-view")).Exists(); },
+        "Changes tab did not open");
+
+    // Open Terminal tab via Studio Dock
+    auto dock_term = ui.Find(UiSelector::Key("studio-dock-terminal"));
+    ClickPreviewMouse(ui, dock_term.One().visible_bounds);
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("workbench-terminal-view")).Exists(); },
+        "Terminal tab did not open");
+
+    // Toggle wide review split via expand button
+    auto expand_btn = ui.Find(UiSelector::Key("workbench-expand"));
+    const float normal_w = ui.Find(UiSelector::Key("workbench-panel")).One().bounds.width;
+    ClickPreviewMouse(ui, expand_btn.One().visible_bounds);
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("workbench-panel")).One().bounds.width > normal_w + 80.0F; },
+        "Expand button did not widen the right Studio Sheet");
+
+    // Switch back to Files tab and open a second file preview tab (hello.cpp)
+    ui.Find(UiSelector::Key("workbench-tab/files")).Tap();
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("workbench-files-view")).Exists() &&
+        ui.Find(UiSelector::Key("workbench-file/hello.cpp")).Exists(); },
+        "Switching back to Files tab failed");
+    ui.Find(UiSelector::Key("workbench-file/hello.cpp")).Tap();
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("workbench-code-editor")).Exists(); },
+        "Opening second file preview tab (hello.cpp) failed");
+
+    // Quick-collapse right workbench sidebar without closing tabs, then restore via Studio Dock
+    auto collapse_btn = ui.Find(UiSelector::Key("workbench-collapse"));
+    Wait(ui, [&] { return collapse_btn.Exists() && collapse_btn.One().in_viewport; },
+        "Workbench collapse button did not appear");
+    ClickPreviewMouse(ui, collapse_btn.One().visible_bounds);
+    Wait(ui, [&] { return !ui.Find(UiSelector::Key("workbench-panel")).Exists(); },
+        "Workbench collapse button did not hide the right sidebar");
+    ClickPreviewMouse(ui, dock_files.One().visible_bounds);
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("workbench-panel")).Exists() &&
+        ui.Find(UiSelector::Key("workbench-files-view")).Exists(); },
+        "Studio Dock did not restore collapsed workbench panel");
+
+    // Quick-collapse left sidebar via title bar toggle button, then restore it
+    auto toggle_left = ui.Find(UiSelector::Key("toggle-sidebar"));
+    Wait(ui, [&] { return toggle_left.Exists() && toggle_left.One().in_viewport; },
+        "Title bar sidebar toggle button did not appear");
+    ClickPreviewMouse(ui, toggle_left.One().visible_bounds);
+    Wait(ui, [&] { return !ui.Find(UiSelector::Key("workbench-navigation")).Exists() &&
+        ui.Find(UiSelector::Key("restore-sidebar")).Exists(); },
+        "Title bar toggle button did not collapse left sidebar");
+    ClickPreviewMouse(ui, ui.Find(UiSelector::Key("restore-sidebar")).One().visible_bounds);
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("workbench-navigation")).Exists(); },
+        "Title bar restore button did not restore left sidebar");
+
+    // Close tabs via their individual tab close icons until workbench closes cleanly
+    const auto normalize_key = [](std::string p) {
+      std::replace(p.begin(), p.end(), '\\', '/');
+      return "workbench-tab-close/file:" + p;
+    };
+    const auto ws_u8 = workspace_path.u8string();
+    const std::string ws_str(reinterpret_cast<const char*>(ws_u8.data()), ws_u8.size());
+    for (const std::string close_key : {
+             std::string("workbench-tab-close/files"),
+             std::string("workbench-tab-close/changes"),
+             std::string("workbench-tab-close/terminal-1"),
+             normalize_key(ws_str + "/README.md"),
+             normalize_key(ws_str + "/hello.cpp"),
+         }) {
+      auto close_tab = ui.Find(UiSelector::Key(close_key));
+      Wait(ui, [&] { return close_tab.Exists() && close_tab.One().in_viewport; }, close_key.c_str());
+      ClickPreviewMouse(ui, close_tab.One().visible_bounds);
+      Wait(ui, [&] { return !close_tab.Exists(); }, ("Tab close did not remove " + close_key).c_str());
+    }
+    Wait(ui, [&] { return !ui.Find(UiSelector::Key("workbench-panel")).Exists(); },
+        "Closing all workbench tabs did not hide the panel");
+
+    // Open Command Palette via top-center pill and launch Files tab from it
+    auto cmd_pill = ui.Find(UiSelector::Key("command-palette-trigger"));
+    Wait(ui, [&] { return cmd_pill.Exists() && cmd_pill.One().in_viewport; },
+        "Command Palette trigger pill did not appear in title bar");
+    ClickPreviewMouse(ui, cmd_pill.One().visible_bounds);
+    auto cmd_files = ui.Find(UiSelector::Key("cmd-item/files"));
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("command-palette-dialog")).Exists() &&
+        cmd_files.Exists() && cmd_files.One().in_viewport; },
+        "Command Palette dialog did not open");
+    ui.Pump(250ms);
+    ClickPreviewMouse(ui, cmd_files.One().visible_bounds);
+    Wait(ui, [&] { return !ui.Find(UiSelector::Key("command-palette-dialog")).Exists() &&
+        ui.Find(UiSelector::Key("workbench-files-view")).Exists(); },
+        "Selecting Files from Command Palette did not open Files tab");
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -12557,6 +12768,13 @@ int main(int argc, char** argv) {
     try {
       VerifyMenuBar();
       std::cout << "Preview MenuBar, sidebar toggle, and shortcuts dialog checks passed\n";
+      return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--workbench-panels") {
+    try {
+      VerifyWorkbenchPanels();
+      std::cout << "Preview multi-tab workbench panel checks passed\n";
       return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
   }

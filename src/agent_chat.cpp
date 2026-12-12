@@ -51,6 +51,24 @@ std::vector<std::shared_ptr<SideChatDraft>>& SideChatDraftsFor(const std::shared
 } // namespace detail
 namespace {
 
+class CenteredEditorialLane final : public Layout<CenteredEditorialLane> {
+public:
+  using Layout::Layout;
+
+  static LayoutResult Measure(LayoutContext& context, ViewNode& node, Constraints constraints) {
+    auto& child = node.ChildAt(0);
+    const float available = std::isfinite(constraints.max_width) ? constraints.max_width : 820.0F;
+    const float width = std::min(available, 820.0F);
+    auto child_constraints = constraints;
+    child_constraints.min_width = width;
+    child_constraints.max_width = width;
+    const auto child_size = context.Measure(child, child_constraints);
+    const auto size = constraints.Constrain({available, child_size.height});
+    const float x = std::max(0.0F, (size.width - child_size.width) * 0.5F);
+    return LayoutResult{}.SetSize(size).Place(child, {x, 0.0F});
+  }
+};
+
 struct SelectionToolbarAnchor {
   ViewHandle view;
   std::optional<Rect> caret;
@@ -344,7 +362,7 @@ View ChatComposerInput(State<TextEditingValue> draft, ViewHandle focus, State<bo
   auto style = ChatFieldStyle(UseEnvironment<TextFieldStyle>(), ChatBodyStyle(theme, bubbles), theme.colors.on_surface_variant);
   return ProvideEnvironment(style, Row{
       TextField(draft).Placeholder(std::move(placeholder)).Label(huxerui_agentkit::strings::ui_message)
-          .LineLimits(TextFieldLineLimits::MultiLine(dense ? 1 : 2, 5)).Variant(TextFieldVariant::Standard)
+          .LineLimits(TextFieldLineLimits::MultiLine((dense && !bubbles) ? 1 : 2, 5)).Variant(TextFieldVariant::Standard)
           .OnChanged([draft](const TextEditingValue& value) { draft = value; })
           .On<ViewEvents::FocusChanged>([focused](bool value) { focused = value; })
           .On<ViewEvents::KeyIntercept>([draft, submit, enabled, clipboard, tasks,
@@ -358,7 +376,7 @@ View ChatComposerInput(State<TextEditingValue> draft, ViewHandle focus, State<bo
             return SubmitOnEnter(event, draft.Get(), submit);
           })
           .OnSubmitted(submit).With(focus, Grow(), Enabled(enabled)).Key(key),
-  }.With(Frame{.min_height = dense ? 38.0F : bubbles ? 46.0F : 59.0F},
+  }.With(Frame{.min_height = (dense && !bubbles) ? 38.0F : bubbles ? 46.0F : 59.0F},
          Padding(EdgeInsets{.top = 4.0F, .right = 4.0F, .left = 4.0F})).Key("message-input"));
 }
 
@@ -376,11 +394,18 @@ View ChatComposerPanel(std::vector<View> content, State<bool> focused, bool bubb
             .Key("composer-drop-hint"));
   }
   for (const auto& child : content) items.push_back(child);
-  return Column(std::move(items)).With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch),
-      Padding(bubbles ? 10.0F : 8.0F), CornerRadius(bubbles ? 12.0F : 11.0F),
+  const auto focused_border = Color{
+      std::lerp(colors.outline.red, colors.primary.red, 0.32F),
+      std::lerp(colors.outline.green, colors.primary.green, 0.32F),
+      std::lerp(colors.outline.blue, colors.primary.blue, 0.32F),
+      1.0F,
+  };
+  return Column(std::move(items)).With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Stretch),
+      Padding(bubbles ? 11.0F : 8.0F), CornerRadius(bubbles ? 14.0F : 11.0F),
       Background(bubbles ? colors.surface_container : colors.surface),
-      Shadow{.color = Color::Rgb(0, 0, 0, 0.10F), .blur_radius = 9.0F, .spread = -5.0F},
-      Border{drop_active || focused.Get() ? colors.primary : colors.outline}).Key("agent-chat-composer");
+      Shadow{.color = Color::Rgb(0, 0, 0, 0.08F), .blur_radius = 14.0F, .spread = -4.0F},
+      Border{drop_active ? colors.primary : focused.Get() ? focused_border : colors.outline,
+             drop_active ? 1.5F : 1.0F}).Key("agent-chat-composer");
 }
 
 std::optional<ModelContextUsage> ComposerContextUsage(const SessionSnapshot& snapshot,
@@ -1210,10 +1235,13 @@ View MessageView(const Message& message, const std::shared_ptr<Conversation>& co
   View body = Column(std::move(content)).With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
   if (bubbles) body = std::move(body).Key("message-body");
   if (bubble) {
+    auto soft_outline = colors.on_surface;
+    soft_outline.alpha = 0.085F;
     auto tile = user
-        ? std::move(body).With(Padding(EdgeInsets::Symmetric(14.0F, 9.0F)),
-            CornerRadius(11.0F), Background(colors.surface_container_high)).Key("chat-user-bubble")
-        : std::move(body).With(Padding(EdgeInsets{.top = 2.0F, .bottom = 3.0F})).Key("chat-agent-bubble");
+        ? std::move(body).With(Padding(EdgeInsets::Symmetric(16.0F, 11.0F)),
+            CornerRadius(14.0F), Background(colors.surface_container),
+            Border{soft_outline, 1.0F}).Key("chat-user-bubble")
+        : std::move(body).With(Padding(EdgeInsets{.top = 3.0F, .bottom = 4.0F})).Key("chat-agent-bubble");
     if (user) return Row{std::move(tile), ChatAvatar(message.author, agent, colors)}
         .With(MainAlign(MainAxisAlignment::End), Spacing(chat_avatar_gap), Padding(EdgeInsets{.left = narrow ? 30.0F : 64.0F}));
     return AssistantChatLine(std::move(tile), std::move(assistant_avatar), narrow);
@@ -3117,15 +3145,29 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
     else if (failure.provider_code == "stream_interrupted" ||
         (failure.code == ErrorCode::ProviderFailure && failure.message == "Model response body could not be read"))
       message = ui_model_stream_interrupted;
-    notices.push_back(Text(std::move(message), TextRole::Label)
-        .Style({Font::System(12.0F), theme.colors.error}).Key("agent-chat-run-error"));
+    auto err_bg = theme.colors.error;
+    err_bg.alpha = 0.09F;
+    auto err_border = theme.colors.error;
+    err_border.alpha = 0.24F;
     const auto trigger = last_root->trigger;
     const bool retryable = trigger == RunTrigger::UserInput || trigger == RunTrigger::Retry || trigger == RunTrigger::Regenerate;
+    std::vector<View> alert_row{
+        Text(std::move(message), TextRole::Label)
+            .Style({Font::System(12.5F), theme.colors.error})
+            .With(Grow())
+            .Key("agent-chat-run-error"),
+    };
     if (last_root->state == RunState::Failed && retryable && current->summary.lifecycle == SessionLifecycle::Open) {
       if (const auto blocked = detail::RestartToolError(current->tools, last_run_tree)) {
-        notices.push_back(Text(blocked->message, TextRole::Label).Key("agent-chat-retry-blocked"));
+        alert_row.push_back(Text(blocked->message, TextRole::Label).Key("agent-chat-retry-blocked"));
       } else {
-        notices.push_back(ProvideEnvironment(action_style, Row{
+        auto retry_style = action_style;
+        retry_style.background = theme.colors.surface_container;
+        retry_style.label_style = {Font::System(12.0F).WithWeight(FontWeight::Medium), theme.colors.on_surface};
+        retry_style.padding = EdgeInsets::Symmetric(12.0F, 5.0F);
+        retry_style.minimum_height = 28.0F;
+        retry_style.corner_radii = CornerRadii{8.0F};
+        alert_row.push_back(ProvideEnvironment(retry_style,
             Button(huxerui_agentkit::strings::ui_retry).OnClick([conversation, tasks, error, sending, history_owner, source = last_root->id] {
               if (sending.Get()) return;
               sending = true;
@@ -3136,11 +3178,13 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
                 sending = false;
                 if (history_owner.Get() == conversation && !result.Succeeded()) error = result.Error().message;
               });
-            }).With(Enabled(!sending.Get() && current->summary.queued_inputs == 0)).Key("agent-chat-retry"),
-            Spacer(),
-        }));
+            }).With(Enabled(!sending.Get() && current->summary.queued_inputs == 0)).Key("agent-chat-retry")));
       }
     }
+    notices.push_back(Row(std::move(alert_row))
+        .With(Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center),
+            Padding(EdgeInsets::Symmetric(13.0F, 9.0F)), CornerRadius(12.0F),
+            Background(err_bg), Border{err_border, 1.0F}));
   }
   const auto last_change = std::ranges::find_if(current->queue.rbegin(), current->queue.rend(), [](const auto& item) {
     return std::holds_alternative<CommandId>(item.input);
@@ -3374,12 +3418,15 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   if (has_notices) composer_panel = std::move(composer_panel).With(LayoutPriority(3.0F));
   content.push_back(std::move(composer_panel));
   View lane = Column(std::move(content)).With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch));
-  if (layout_style.content_width > 0.0F)
+  if (layout_style.content_width > 0.0F) {
     lane = Row{Spacer(), std::move(lane).With(Frame{.width = layout_style.content_width}), Spacer()}
         .With(CrossAlign(CrossAxisAlignment::Stretch));
+  } else if (!side_chat && layout_style.chat_bubbles) {
+    lane = CenteredEditorialLane{std::move(lane)};
+  }
   View chat = attach_drop(std::move(lane).With(Grow(),
       Padding(side_chat ? EdgeInsets{} : EdgeInsets{.top = layout_style.chat_bubbles ? 10.0F : compact ? 20.0F : 28.0F, .right = gutter,
-          .bottom = compact ? 14.0F : 25.0F, .left = gutter})));
+          .bottom = compact ? 14.0F : 20.0F, .left = gutter})));
   if (layout_style.chat_bubbles && !side_chat) {
     chat = std::move(chat).On<ViewEvents::PointerIntercept>([selection](const PointerEvent& event) {
       if (event.type == PointerEventType::Down && !event.modifiers.shift && selection.Get()) selection = std::nullopt;
