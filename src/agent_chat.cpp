@@ -1,4 +1,6 @@
 #include <huxerui/agentkit.h>
+#include <huxerui/clipboard.h>
+#include <huxerui/file_drop.h>
 #include <huxerui/huxerui.h>
 #include <huxerui/markdown.h>
 
@@ -263,31 +265,112 @@ bool SubmitOnEnter(const KeyEvent& event, const TextEditingValue& draft, const s
   return true;
 }
 
+void AppendImportedAttachments(State<AgentChatDraftSources> sources,
+                               std::vector<std::shared_ptr<const AgentChatAttachment>> items) {
+  if (items.empty()) return;
+  auto next = sources.Get();
+  bool changed = false;
+  for (auto& item : items) {
+    if (!item) continue;
+    const bool duplicate = std::ranges::any_of(next.attachments, [&](const auto& existing) {
+      return existing && existing->id == item->id;
+    });
+    if (duplicate) continue;
+    next.attachments.push_back(std::move(item));
+    changed = true;
+  }
+  if (changed) sources = std::move(next);
+}
+
+bool TryHandleComposerPaste(const KeyEvent& event, const std::shared_ptr<Clipboard>& clipboard,
+                            const AgentChatAttachmentImport& importer, State<AgentChatDraftSources> draft_sources,
+                            TaskScope tasks, std::function<void(std::string)> on_error) {
+  if (!clipboard || (!importer.import_files && !importer.import_image)) return false;
+  if (event.type != KeyEventType::Down || event.repeat || event.key != Key::V ||
+      event.modifiers.alt || event.modifiers.shift) return false;
+  const bool shortcut = (event.modifiers.control && !event.modifiers.meta) ||
+                        (event.modifiers.meta && !event.modifiers.control);
+  if (!shortcut) return false;
+  if (!clipboard->SupportsSynchronousText()) return false;
+  // Let TextField handle normal text pasting immediately whenever plain text is on the clipboard.
+  if (const auto text = clipboard->ReadText(); text && !text->empty()) return false;
+  tasks.Launch([clipboard, importer, draft_sources, on_error = std::move(on_error)]() -> Task<void> {
+    if (importer.import_files) {
+      auto files = co_await clipboard->ReadFilesAsync();
+      if (files.Succeeded() && !files.Value().empty()) {
+        auto imported = co_await importer.import_files(std::move(files).Value());
+        if (imported.Succeeded()) AppendImportedAttachments(draft_sources, std::move(imported).Value());
+        else if (on_error) on_error(imported.Error().message);
+        co_return;
+      }
+    }
+    if (importer.import_image) {
+      auto image = co_await clipboard->ReadImageAsync();
+      if (image.Succeeded() && image.Value().HasValue()) {
+        auto imported = co_await importer.import_image(std::move(image).Value());
+        if (imported.Succeeded()) {
+          if (auto item = std::move(imported).Value()) AppendImportedAttachments(draft_sources, {std::move(item)});
+        } else if (on_error) {
+          on_error(imported.Error().message);
+        }
+        co_return;
+      }
+    }
+  });
+  return true;
+}
+
 [[huxerui::composable]]
 View ChatComposerInput(State<TextEditingValue> draft, ViewHandle focus, State<bool> focused,
                        StringVariant placeholder, const char* key, std::function<void()> submit,
-                       bool enabled = true, bool dense = false) {
+                       bool enabled = true, bool dense = false,
+                       std::optional<AgentChatAttachmentImport> attachment_import = {},
+                       std::optional<State<AgentChatDraftSources>> draft_sources = {},
+                       std::function<void(std::string)> on_import_error = {}) {
   const auto bubbles = UseEnvironment<AgentChatLayoutStyle>().chat_bubbles;
   const auto theme = UseTheme();
+  const auto clipboard = UseApplication().Clipboard();
+  const auto tasks = UseTaskScope();
   auto style = ChatFieldStyle(UseEnvironment<TextFieldStyle>(), ChatBodyStyle(theme, bubbles), theme.colors.on_surface_variant);
   return ProvideEnvironment(style, Row{
       TextField(draft).Placeholder(std::move(placeholder)).Label(huxerui_agentkit::strings::ui_message)
           .LineLimits(TextFieldLineLimits::MultiLine(dense ? 1 : 2, 5)).Variant(TextFieldVariant::Standard)
           .OnChanged([draft](const TextEditingValue& value) { draft = value; })
           .On<ViewEvents::FocusChanged>([focused](bool value) { focused = value; })
-          .On<ViewEvents::KeyIntercept>([draft, submit](const KeyEvent& event) { return SubmitOnEnter(event, draft.Get(), submit); })
+          .On<ViewEvents::KeyIntercept>([draft, submit, enabled, clipboard, tasks,
+                                         attachment_import = std::move(attachment_import),
+                                         draft_sources = std::move(draft_sources),
+                                         on_import_error = std::move(on_import_error)](const KeyEvent& event) {
+            if (enabled && attachment_import && draft_sources &&
+                TryHandleComposerPaste(event, clipboard, *attachment_import, *draft_sources, tasks, on_import_error)) {
+              return true;
+            }
+            return SubmitOnEnter(event, draft.Get(), submit);
+          })
           .OnSubmitted(submit).With(focus, Grow(), Enabled(enabled)).Key(key),
   }.With(Frame{.min_height = dense ? 38.0F : bubbles ? 46.0F : 59.0F},
          Padding(EdgeInsets{.top = 4.0F, .right = 4.0F, .left = 4.0F})).Key("message-input"));
 }
 
 [[huxerui::composable]]
-View ChatComposerPanel(std::vector<View> content, State<bool> focused, bool bubbles, const ColorScheme& colors) {
-  return Column(std::move(content)).With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch),
+View ChatComposerPanel(std::vector<View> content, State<bool> focused, bool bubbles, const ColorScheme& colors,
+                       bool drop_active = false) {
+  std::vector<View> items;
+  items.reserve(content.size() + (drop_active ? 1U : 0U));
+  if (drop_active) {
+    items.push_back(
+        Text(huxerui_agentkit::strings::ui_drop_files_to_attach, TextRole::Label)
+            .Style({Font::System(12.0F).WithWeight(FontWeight::Medium), colors.on_primary_container})
+            .With(Padding(EdgeInsets::Symmetric(10.0F, 6.0F)), CornerRadius(7.0F),
+                  Background(colors.primary_container))
+            .Key("composer-drop-hint"));
+  }
+  for (const auto& child : content) items.push_back(child);
+  return Column(std::move(items)).With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch),
       Padding(bubbles ? 10.0F : 8.0F), CornerRadius(bubbles ? 12.0F : 11.0F),
       Background(bubbles ? colors.surface_container : colors.surface),
       Shadow{.color = Color::Rgb(0, 0, 0, 0.10F), .blur_radius = 9.0F, .spread = -5.0F},
-      Border{focused.Get() ? colors.primary : colors.outline}).Key("agent-chat-composer");
+      Border{drop_active || focused.Get() ? colors.primary : colors.outline}).Key("agent-chat-composer");
 }
 
 std::optional<ModelContextUsage> ComposerContextUsage(const SessionSnapshot& snapshot,
@@ -1848,17 +1931,40 @@ View AgentChatAttachmentChips(State<AgentChatDraftSources> draft) {
   const auto action_style = ChatActionStyle(UseEnvironment<ButtonStyle>(), theme);
   std::vector<View> chips;
   for (const auto& item : draft->attachments) {
-    chips.push_back(Row{
-        Text(item->name, TextRole::Label).LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow()),
-        ProvideEnvironment(action_style, Button(huxerui_agentkit::strings::ui_remove).OnClick([draft, item] {
+    const bool has_preview = item->preview && item->preview->HasValue();
+    std::vector<View> label_lines{
+        Text(item->name, TextRole::Label)
+            .Style({Font::System(12.5F).WithWeight(FontWeight::Medium), theme.colors.on_surface})
+            .LineLimit(1).Overflow(TextOverflow::Ellipsis),
+    };
+    if (!item->detail.empty()) {
+      label_lines.push_back(Text(item->detail, TextRole::Label)
+          .Style({Font::System(11.0F), theme.colors.on_surface_variant})
+          .LineLimit(1).Overflow(TextOverflow::Ellipsis));
+    }
+    std::vector<View> row_items;
+    if (has_preview) {
+      row_items.push_back(Column{Image(*item->preview).Fit(ImageFit::Cover).With(Grow())}
+          .With(Frame{.width = 34.0F, .height = 34.0F}, CornerRadius(5.0F), ClipChildren{},
+                Background(theme.colors.surface_container_highest))
+          .Key("attachment-thumb/" + item->id.value));
+    }
+    row_items.push_back(Column(std::move(label_lines))
+        .With(Spacing(1.0F), Frame{.max_width = 180.0F}));
+    row_items.push_back(ProvideEnvironment(action_style, Button(huxerui_agentkit::strings::ui_remove).OnClick([draft, item] {
           auto editing = draft.Get();
           std::erase(editing.attachments, item);
           draft = std::move(editing);
-        }).With(Semantics{.label = StringVariant::Format(huxerui_agentkit::strings::ui_remove_0, item->name)}).Key("remove-attachment/" + item->id.value)),
-    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center), Padding(EdgeInsets::Symmetric(8.0F, 0.0F)),
-           Background(theme.colors.surface_container_high), CornerRadius(6.0F)).Key(item->id.value));
+        }).With(Semantics{.label = StringVariant::Format(huxerui_agentkit::strings::ui_remove_0, item->name)})
+        .Key("remove-attachment/" + item->id.value)));
+    chips.push_back(Row(std::move(row_items))
+        .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center),
+              Padding(EdgeInsets::Symmetric(8.0F, has_preview ? 5.0F : 2.0F)),
+              Background(theme.colors.surface_container_high), CornerRadius(8.0F),
+              Border{theme.colors.outline})
+        .Key(item->id.value));
   }
-  return Column(std::move(chips)).With(Spacing(4.0F));
+  return Flow(std::move(chips)).With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center));
 }
 
 [[huxerui::composable]]
@@ -2172,6 +2278,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   const auto send_menu = UseMenu();
   const auto send_mode = UseViewHandle();
   const auto composer_focused = UseState(false);
+  const auto drop_hover = UseState(false);
   const auto theme = UseTheme();
   const auto layout_style = UseEnvironment<AgentChatLayoutStyle>();
   const auto avatar_for = layout_style.chat_bubbles ? OptionalChatService<AgentChatModelAvatar>() : nullptr;
@@ -3084,7 +3191,8 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   }
   composer.push_back(ChatComposerInput(draft, composer_focus, composer_focused,
       side_chat ? huxerui_agentkit::strings::ui_ask_a_follow_up : huxerui_agentkit::strings::ui_send_a_message,
-      side_chat ? "side-chat-composer" : "composer", send, true, side_chat)
+      side_chat ? "side-chat-composer" : "composer", send, true, side_chat,
+      options.attachment_import, draft_sources, [error](std::string msg) { error = std::move(msg); })
       .Key("chat-composer-editor"));
   std::optional<View> run_controls;
   const bool stable_toolbar = layout_style.chat_bubbles && !side_chat;
@@ -3209,9 +3317,33 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   if (unanchored_summary) content.push_back(std::move(*unanchored_summary));
   if (has_notices) content.push_back(Column(std::move(notices))
       .With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch), LayoutPriority(2.0F)));
-  auto composer_panel = ChatComposerPanel(std::move(composer), composer_focused, layout_style.chat_bubbles, theme.colors)
+  auto composer_panel = ChatComposerPanel(std::move(composer), composer_focused, layout_style.chat_bubbles, theme.colors,
+      drop_hover.Get())
       .With(composer_anchor);
+  const auto attach_drop = [&](View target) -> View {
+    if (!options.attachment_import || !options.attachment_import->import_files) return target;
+    auto import_files = options.attachment_import->import_files;
+    return std::move(target)
+        .With(FileDropTarget::Accepts({.allows_multiple = true}))
+        .On<FileDropEvents::Entered>([drop_hover](const FileDropOffer&, const FileDropEvent&) { drop_hover = true; })
+        .On<FileDropEvents::Exited>([drop_hover](const FileDropOffer&, const FileDropEvent&) { drop_hover = false; })
+        .On<FileDropEvents::Failed>([drop_hover, error](const IoError& err, const FileDropEvent&) {
+          drop_hover = false;
+          if (!err.message.empty()) error = err.message;
+        })
+        .On<FileDropEvents::Dropped>([drop_hover, tasks, import_files = std::move(import_files), draft_sources, error](
+            const std::vector<FileReference>& files, const FileDropEvent&) {
+          drop_hover = false;
+          if (files.empty()) return;
+          tasks.Launch([import_files, files, draft_sources, error]() -> Task<void> {
+            auto imported = co_await import_files(files);
+            if (imported.Succeeded()) AppendImportedAttachments(draft_sources, std::move(imported).Value());
+            else error = imported.Error().message;
+          });
+        });
+  };
   if (part == ChatPart::Composer) {
+    composer_panel = attach_drop(std::move(composer_panel));
     if (has_notices) return Column{std::move(content.back()), std::move(composer_panel)}
         .With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch));
     return composer_panel;
@@ -3222,9 +3354,9 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   if (layout_style.content_width > 0.0F)
     lane = Row{Spacer(), std::move(lane).With(Frame{.width = layout_style.content_width}), Spacer()}
         .With(CrossAlign(CrossAxisAlignment::Stretch));
-  View chat = std::move(lane).With(Grow(),
+  View chat = attach_drop(std::move(lane).With(Grow(),
       Padding(side_chat ? EdgeInsets{} : EdgeInsets{.top = layout_style.chat_bubbles ? 10.0F : compact ? 20.0F : 28.0F, .right = gutter,
-          .bottom = compact ? 14.0F : 25.0F, .left = gutter}));
+          .bottom = compact ? 14.0F : 25.0F, .left = gutter})));
   if (layout_style.chat_bubbles && !side_chat) {
     chat = std::move(chat).On<ViewEvents::PointerIntercept>([selection](const PointerEvent& event) {
       if (event.type == PointerEventType::Down && !event.modifiers.shift && selection.Get()) selection = std::nullopt;
@@ -3276,9 +3408,11 @@ View AgentChatMessages(std::shared_ptr<Conversation> conversation, std::optional
 
 View AgentChatComposer(std::shared_ptr<Conversation> conversation, State<TextEditingValue> draft,
                        std::optional<State<AgentChatDraftSources>> sources, std::optional<ViewHandle> focus,
-                       std::optional<AgentChatRunControls> run_controls) {
+                       std::optional<AgentChatRunControls> run_controls,
+                       std::optional<AgentChatAttachmentImport> attachment_import) {
   return ConversationChatView(std::move(conversation), {.draft_sources = std::move(sources), .draft = draft,
-      .run_controls = std::move(run_controls), .composer_focus = std::move(focus)}, ChatPart::Composer);
+      .run_controls = std::move(run_controls), .composer_focus = std::move(focus),
+      .attachment_import = std::move(attachment_import)}, ChatPart::Composer);
 }
 
 } // namespace huxerui::agentkit

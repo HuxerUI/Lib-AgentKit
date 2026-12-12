@@ -8,6 +8,7 @@
 #include <huxerui/agentkit/runtime.h>
 #include <huxerui/agentkit/providers.h>
 #include <huxerui/agentkit/web.h>
+#include <huxerui/file.h>
 #include <huxerui/view.h>
 
 namespace huxerui::agentkit {
@@ -133,6 +134,18 @@ struct AgentChatAttachment {
   ArtifactId id;
   /// Visible attachment name.
   std::string name;
+  /// Optional raster thumbnail preview for image attachments.
+  std::optional<ImageAsset> preview = {};
+  /// Optional short metadata label (e.g. dimensions or formatted size).
+  std::string detail = {};
+};
+
+/// @brief Optional host handler for files or clipboard images pasted or dropped into the composer.
+struct AgentChatAttachmentImport {
+  /// Imports one or more files from clipboard paste or drag-and-drop into staged attachments.
+  std::function<Async<std::vector<std::shared_ptr<const AgentChatAttachment>>>(std::vector<FileReference>)> import_files;
+  /// Imports an encoded raster image pasted from the clipboard (e.g. a screenshot) into a staged attachment.
+  std::function<Async<std::shared_ptr<const AgentChatAttachment>>(ImageAsset)> import_image;
 };
 
 /// @brief References and composer intent held until the user explicitly sends or queues input.
@@ -304,6 +317,8 @@ struct AgentChatOptions {
   std::function<std::string(const ToolRef&)> tool_label;
   /// When bound, reports selections for host-supplied controls in place of the default selection menu.
   std::optional<AgentChatTextSelection::Binding> selection;
+  /// Optional handler enabling Ctrl+V / Cmd+V image & file paste and native file drag-and-drop onto the composer.
+  std::optional<AgentChatAttachmentImport> attachment_import;
 };
 
 /// @brief Builds the default conversation view with history, interactions, selection and a composer.
@@ -327,7 +342,8 @@ View AgentChatMessages(std::shared_ptr<Conversation> conversation,
 /// @param run_controls Optional host controls for the next model and execution profile.
 View AgentChatComposer(std::shared_ptr<Conversation> conversation, State<TextEditingValue> draft,
                        std::optional<State<AgentChatDraftSources>> sources = {}, std::optional<ViewHandle> focus = {},
-                       std::optional<AgentChatRunControls> run_controls = {});
+                       std::optional<AgentChatRunControls> run_controls = {},
+                       std::optional<AgentChatAttachmentImport> attachment_import = {});
 
 /// @brief Builds quotation and side-chat actions for a selected artifact source.
 /// @param conversation Open conversation whose permissions apply to the source read.

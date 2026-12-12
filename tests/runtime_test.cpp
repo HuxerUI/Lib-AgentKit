@@ -2137,6 +2137,94 @@ Task<void> VerifyWebToolsAndLiveStatus() {
   Take(co_await runtime->CloseAsync());
 }
 
+Task<void> VerifyTextAttachmentExpansion() {
+  struct TextOnlyInspectorModel final : public ModelProvider {
+    ModelCapabilities Capabilities() const override { return {.text_stream = true}; }
+
+    Async<std::unique_ptr<ModelTurnStream>> StartTurnAsync(ModelTurnRequest request) override {
+      Check(request.attachments.empty(), "text attachments must be expanded inline instead of sent as binary ModelAttachment");
+      for (const auto& item : request.items) {
+        if (const auto* content = std::get_if<ModelContent>(&item)) {
+          if (const auto* text = std::get_if<std::string>(&content->body)) {
+            received_texts.push_back(*text);
+          }
+        }
+      }
+      std::vector<ModelEvent> events{
+          ModelTextDelta{"Read CSV successfully."},
+          ModelFinished{ModelFinishReason::Completed, {}},
+      };
+      co_return AgentResult<std::unique_ptr<ModelTurnStream>>::Success(std::make_unique<ScriptStream>(std::move(events)));
+    }
+
+    std::vector<std::string> received_texts;
+  };
+
+  auto model = std::make_shared<TextOnlyInspectorModel>();
+  const std::string csv_payload = "month,revenue\nJan,100\n```note```\n";
+  auto runtime = Take(AgentRuntime::Create({
+      .tasks = UseApplicationTaskScope(),
+      .principal = [] { return AgentResult<PrincipalId>::Success({"operator"}); },
+      .access = [](PolicyRequest) -> Async<PolicyDecision> {
+        co_return AgentResult<PolicyDecision>::Success({AccessDecision::Allow, {}});
+      },
+      .artifact_store = {
+          .open = [csv_payload](ArtifactResolveRequest) -> Async<AsyncInputStream> {
+            co_return AgentResult<AsyncInputStream>::Success(AsyncInputStream::FromReader(
+                [bytes = csv_payload, offset = std::size_t{0}](std::stop_token, std::size_t limit) mutable -> Task<IoResult<Bytes>> {
+                  const auto slice = std::string_view(bytes).substr(offset, limit);
+                  offset += slice.size();
+                  const auto span = std::as_bytes(std::span(slice));
+                  co_return IoResult<Bytes>::Success(Bytes(span.begin(), span.end()));
+                }));
+          },
+          .resolve_staged_attachment = [size = csv_payload.size()](ActionParty, SessionId, ArtifactId id) -> Async<ArtifactDraft> {
+            co_return AgentResult<ArtifactDraft>::Success({
+                .id = std::move(id),
+                .type = "text/csv",
+                .name = "sales.csv",
+                .storage_handle = "csv-1",
+                .size_bytes = size,
+            });
+          },
+      },
+  }));
+  Take(runtime->RegisterModel({{{"text-only-csv"}, 1}, {"test", "text-only", "script", {}}, model}));
+  Take(runtime->RegisterAgent({.definition = {
+      .ref = {{"csv-reader"}, 1},
+      .display_name = "CSV Reader",
+      .model = {"text-only-csv"},
+      .requires_model = {.text_stream = true},
+  }}));
+  Take(co_await runtime->StartAsync());
+
+  auto created = Take(co_await runtime->Sessions().CreateAsync(NewCommandId(), {
+      .options = {.agent = {"csv-reader"}, .retention = SessionRetention::Ephemeral},
+      .initial = SendInput{.text = "Summarize this", .staged_attachments = {{"staged-csv-1"}}},
+  }));
+  auto conv = Take(co_await runtime->Sessions().OpenAsync(std::get<SessionCreated>(created.outcome).session));
+  co_await WaitUntil([conv] { return !conv->Snapshot()->summary.active_run; }, "Text attachment run did not finish");
+
+  const auto snap = conv->Snapshot();
+  Check(snap && snap->runs.back().state == RunState::Succeeded, "text/csv attachment must succeed on text-only model");
+  // Transcript keeps a clean ArtifactBlock rather than raw CSV dumped into user text.
+  bool saw_artifact_block = false;
+  for (const auto& block : snap->messages.front().blocks) {
+    if (const auto* art = std::get_if<ArtifactBlock>(&block.body); art && art->name == "sales.csv") {
+      saw_artifact_block = true;
+    }
+    if (const auto* txt = std::get_if<TextBlock>(&block.body)) {
+      Check(txt->text.find("month,revenue") == std::string::npos, "raw CSV must not pollute user message text block");
+    }
+  }
+  Check(saw_artifact_block, "user transcript must keep sales.csv as an ArtifactBlock");
+  const bool model_saw_fenced_csv = std::ranges::any_of(model->received_texts, [](const std::string& text) {
+    return text.find("[Attached file: sales.csv]\n````csv\nmonth,revenue\nJan,100\n```note```\n````") != std::string::npos;
+  });
+  Check(model_saw_fenced_csv, "runtime must expand text/csv artifact into a fenced text block with widened fence");
+  Take(co_await runtime->CloseAsync());
+}
+
 int main(int argc, char** argv) {
 #if defined(AGENTKIT_TEST_MCP_TRANSPORTS)
   const bool mcp_http = argc == 3 && std::string_view(argv[1]) == "--mcp-http";
@@ -2186,6 +2274,7 @@ int main(int argc, char** argv) {
             co_await VerifyHostResourceContext();
             co_await VerifyModelAttachments();
             co_await VerifyWebToolsAndLiveStatus();
+            co_await VerifyTextAttachmentExpansion();
           } catch (...) { error = std::current_exception(); }
           complete = true;
         });

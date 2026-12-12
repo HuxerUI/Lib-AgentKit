@@ -47,13 +47,58 @@ struct ImpactStep {
 
 using ArtifactKey = std::pair<ArtifactId, Revision>;
 
+bool IsInlineTextMediaType(std::string_view type) {
+  return type.starts_with("text/") || type == "application/json" || type == "application/xml";
+}
+
+std::string AttachmentFenceLanguage(std::string_view name, std::string_view media_type) {
+  const auto dot = name.find_last_of('.');
+  if (dot != std::string_view::npos && dot + 1 < name.size()) {
+    std::string ext(name.substr(dot + 1));
+    for (char& ch : ext) {
+      if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+    }
+    if (ext == "txt" || ext == "log") return {};
+    if (ext == "yml") return "yaml";
+    if (ext == "h" || ext == "hpp" || ext == "cc" || ext == "cxx") return "cpp";
+    if (ext == "py") return "python";
+    if (ext == "js") return "javascript";
+    if (ext == "ts" || ext == "tsx") return "typescript";
+    if (ext == "md") return "markdown";
+    if (ext == "ps1") return "powershell";
+    if (ext == "sh") return "bash";
+    if (ext.size() <= 12 && std::ranges::all_of(ext, [](unsigned char ch) {
+          return (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9');
+        })) {
+      return ext;
+    }
+  }
+  if (media_type == "application/json") return "json";
+  if (media_type == "application/xml" || media_type == "text/xml") return "xml";
+  if (media_type == "text/csv") return "csv";
+  if (media_type == "text/markdown") return "markdown";
+  return {};
+}
+
+std::string FormatInlineTextAttachment(std::string_view name, std::string_view media_type, std::string_view content) {
+  const auto lang = AttachmentFenceLanguage(name, media_type);
+  std::string fence = "```";
+  while (content.find(fence) != std::string_view::npos) fence += '`';
+  std::string formatted = "[Attached file: " + std::string(name) + "]\n" + fence + lang + "\n";
+  formatted.append(content);
+  if (!content.ends_with('\n')) formatted += '\n';
+  formatted += fence;
+  return formatted;
+}
+
 bool SupportsAttachment(ModelCapabilities caps, std::string_view type) {
   const auto slash = type.find('/');
   if (slash == type.npos || slash + 1 == type.size() ||
       type.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789!#$&^_.+-", slash + 1) != type.npos) return false;
+  if (IsInlineTextMediaType(type)) return true;
   const auto category = type.substr(0, slash);
   return category == "image" ? caps.image_input :
-      caps.file_input && (category == "application" || category == "text" || category == "audio" || category == "video");
+      caps.file_input && (category == "application" || category == "audio" || category == "video");
 }
 
 AgentResult<void> CheckSourceChange(const SourceChange& change) {
@@ -206,8 +251,6 @@ Async<std::vector<StoredArtifact>> RuntimeState::PrepareInputAttachments(const S
   if (!provider)
     co_return Fail<std::vector<StoredArtifact>>(ErrorCode::Conflict, "The attachment recipient model changed");
   const auto caps = provider->provider->Capabilities();
-  if (!caps.image_input && !caps.file_input)
-    co_return Fail<std::vector<StoredArtifact>>(ErrorCode::Unsupported, "The selected model does not accept attachments");
   const auto epoch = access_revision;
   auto read = Request(user, Capability::ReadContext, &session);
   for (const auto& id : input.staged_attachments) read.sources.push_back({ArtifactRef{id, 1}});
@@ -275,6 +318,7 @@ Async<void> RuntimeState::PrepareModelAttachments(const SessionData& session, co
   const auto stop = run.stop.get_token();
   auto attachments = co_await ResolveModelAttachments(session, actor, refs, request.provider);
   if (!attachments.Succeeded()) co_return AgentResult<void>::Failure(attachments.Error());
+  std::map<ArtifactKey, std::string> inline_texts;
   for (const auto& artifact : attachments.Value()) {
     const auto& meta = artifact.record.metadata;
     const auto copies = uses.at({meta.ref.id, meta.ref.version});
@@ -301,6 +345,14 @@ Async<void> RuntimeState::PrepareModelAttachments(const SessionData& session, co
     if (data->empty()) co_return Fail<void>(ErrorCode::InvalidArgument, "The attachment is empty");
     if (meta.size_bytes && data->size() != *meta.size_bytes)
       co_return Fail<void>(ErrorCode::Conflict, "The attachment size changed while reading its version");
+    if (IsInlineTextMediaType(meta.type)) {
+      std::string_view raw(reinterpret_cast<const char*>(data->data()), data->size());
+      if (raw.starts_with("\xEF\xBB\xBF")) raw.remove_prefix(3);
+      if (!ValidUtf8(raw)) co_return Fail<void>(ErrorCode::InvalidArgument, "The text attachment is not valid UTF-8");
+      inline_texts.emplace(ArtifactKey{meta.ref.id, meta.ref.version},
+          FormatInlineTextAttachment(meta.name, meta.type, raw));
+      continue;
+    }
     request.attachments.push_back({meta.ref, meta.type,
       [state = weak_from_this(), epoch, stop, payload = std::shared_ptr<const Bytes>(std::move(data))]() -> Async<AsyncInputStream> {
         const auto current = state.lock();
@@ -322,6 +374,16 @@ Async<void> RuntimeState::PrepareModelAttachments(const SessionData& session, co
   if (!checked.Succeeded()) co_return AgentResult<void>::Failure(checked.Error());
   if (epoch != access_revision) co_return Fail<void>(ErrorCode::Conflict, "Attachment authorization changed");
   if (stop.stop_requested()) co_return Fail<void>(ErrorCode::AlreadyClosed, "Attachment read was cancelled");
+  if (!inline_texts.empty()) {
+    for (auto& item : request.items) {
+      auto* content = std::get_if<ModelContent>(&item);
+      auto* ref = content ? std::get_if<ArtifactRef>(&content->body) : nullptr;
+      if (!ref) continue;
+      if (const auto found = inline_texts.find({ref->id, ref->version}); found != inline_texts.end()) {
+        content->body = found->second;
+      }
+    }
+  }
   co_return AgentResult<void>::Success();
 }
 
