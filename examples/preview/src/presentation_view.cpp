@@ -5,6 +5,7 @@
 #include "presentation_view.h"
 
 #include "general_workflow.h"
+#include "presentation_export.h"
 #include "presentation_tools.h"
 #include "presentation_workflow.h"
 #include "preview_theme.h"
@@ -566,6 +567,95 @@ SlideScene FitSlideText(SlideScene scene, TextMeasurer& measurer) {
   return scene;
 }
 
+void PaintSlideScene(PaintContext& context, Size size, const SlideScene& scene,
+    const std::optional<PresentationChart>& chart, const PresentationPalette& palette,
+    const std::shared_ptr<const ImageAsset>& asset,
+    const std::optional<ImageAsset>& inline_screenshot = {}) {
+  if (size.width <= 0 || size.height <= 0) return;
+  const auto scale = size.width / 1280;
+  context.DrawRect({0, 0, size.width, size.height}, SlideColor(scene.background));
+  if (scene.image) {
+    const auto destination = ScaledBounds(*scene.image, scale);
+    if (asset) {
+      const auto width = static_cast<float>(asset->PixelWidth());
+      const auto height = static_cast<float>(asset->PixelHeight());
+      const auto ratio = destination.width / std::max(1.0F, destination.height);
+      const auto w = std::min(width, height * ratio);
+      const auto h = std::min(height, width / ratio);
+      context.DrawImageRect(*asset, {(width - w) / 2, (height - h) / 2, w, h}, destination);
+    } else {
+      context.DrawRect(destination, SlideColor(palette.surface));
+    }
+  }
+  if (scene.screenshot && inline_screenshot && inline_screenshot->HasValue()) {
+    const auto destination = ScaledBounds(*scene.screenshot, scale);
+    const auto width = static_cast<float>(inline_screenshot->PixelWidth());
+    const auto height = static_cast<float>(inline_screenshot->PixelHeight());
+    if (width > 0 && height > 0) {
+      const auto fit = std::min(destination.width / width, destination.height / height);
+      const float dw = width * fit;
+      const float dh = height * fit;
+      context.DrawImageRect(*inline_screenshot, {0, 0, width, height},
+          {destination.x + (destination.width - dw) * 0.5F, destination.y + (destination.height - dh) * 0.5F, dw, dh});
+    }
+  }
+  if (scene.chart && chart) DrawSlideChart(context, *scene.chart, *chart, scale, palette, scene.background);
+  if (scene.table_area && scene.table) DrawSlideTable(context, *scene.table_area, *scene.table, scale, palette, scene.body_font);
+  for (const auto& element : scene.elements) {
+    const auto bounds = ScaledBounds(element.bounds, scale);
+    const auto color = SlideColor(element.color);
+    switch (element.shape) {
+    case SlideShape::Text: {
+      const std::string& face = !element.font_family.empty() ? element.font_family
+          : (element.excerpt && *element.excerpt == 0) ? scene.heading_font : scene.body_font;
+      auto style = TextStyle{Font::Named(face, element.size * scale).WithWeight(element.bold ? FontWeight::Bold : FontWeight::Regular), color};
+      const auto align = element.centered ? TextAlign::Center : TextAlign::Leading;
+      if (element.subtext.empty()) {
+        auto options = TextLayoutOptions{.align = align,
+            .vertical_align = element.vertically_centered ? TextVerticalAlign::Center : TextVerticalAlign::Top};
+        context.DrawText(bounds, element.text, style, options);
+      } else {
+        const float head_h = std::min(bounds.height * 0.56F, std::max(element.size * scale * 1.45F, 24 * scale));
+        const float gap = 6 * scale;
+        const float sub_h = std::max(12 * scale, bounds.height - head_h - gap);
+        const float start_y = element.vertically_centered ? bounds.y + std::max(0.0F, (bounds.height - (head_h + gap + std::min(sub_h, element.sub_size * scale * 3.0F))) * 0.35F) : bounds.y;
+        context.DrawText({bounds.x, start_y, bounds.width, head_h}, element.text, style,
+            {.align = align, .vertical_align = TextVerticalAlign::Top});
+        const auto sub_color = SlideColor(element.sub_color ? element.sub_color : element.color);
+        const float sub_sz = (element.sub_size > 0 ? element.sub_size : element.size) * scale;
+        auto sub_style = TextStyle{Font::Named(scene.body_font, sub_sz), sub_color};
+        context.DrawText({bounds.x, start_y + head_h + gap, bounds.width, std::max(10 * scale, bounds.y + bounds.height - (start_y + head_h + gap))},
+            element.subtext, sub_style, {.align = align, .vertical_align = TextVerticalAlign::Top});
+      }
+      break;
+    }
+    case SlideShape::Rectangle:
+      context.DrawRect(bounds, color, CornerRadii{element.corner_radius * scale});
+      break;
+    case SlideShape::Circle:
+      context.DrawCircle({bounds.x + bounds.width / 2, bounds.y + bounds.height / 2}, bounds.width / 2, color);
+      break;
+    default:
+      DrawConnector(context, bounds, element.shape, color);
+      break;
+    }
+  }
+}
+
+[[huxerui::composable]]
+View ExportSlideSurface(PresentationOutline outline, std::size_t page_index,
+    std::optional<ImageAsset> illustration, std::optional<ImageAsset> screenshot) {
+  const bool has_screenshot = screenshot.has_value();
+  const auto scene = FitSlideText(ComposeSlide(outline, page_index, has_screenshot), UseTextMeasurer());
+  const auto* chart = ChartFor(outline, outline.slides[page_index]);
+  const auto palette = ResolveDeckPalette(outline, false);
+  auto asset = illustration ? std::make_shared<const ImageAsset>(std::move(*illustration)) : std::shared_ptr<const ImageAsset>{};
+  return Canvas([scene, chart = chart ? std::optional{*chart} : std::nullopt, palette, asset, screenshot](
+                    PaintContext& context, Size size) {
+    PaintSlideScene(context, size, scene, chart, palette, asset, screenshot);
+  }).With(Frame{.width = 1280.0F, .height = 720.0F});
+}
+
 [[huxerui::composable]]
 View VisualPresentationSlide(SlideScene scene, std::optional<PresentationChart> chart,
     std::shared_ptr<kit::AgentRuntime> runtime, std::optional<kit::ArtifactRef> artifact, std::size_t page,
@@ -591,63 +681,7 @@ View VisualPresentationSlide(SlideScene scene, std::optional<PresentationChart> 
   }, runtime, artifact, page, illustrated);
   std::vector<View> elements;
   elements.push_back(Canvas([scene = fitted_scene, chart, palette, asset = image.Get()](PaintContext& context, Size size) {
-    if (size.width <= 0 || size.height <= 0) return;
-    const auto scale = size.width / 1280;
-    context.DrawRect({0, 0, size.width, size.height}, SlideColor(scene.background));
-    if (scene.image) {
-      const auto destination = ScaledBounds(*scene.image, scale);
-      if (asset) {
-        const auto width = static_cast<float>(asset->PixelWidth());
-        const auto height = static_cast<float>(asset->PixelHeight());
-        const auto ratio = destination.width / std::max(1.0F, destination.height);
-        const auto w = std::min(width, height * ratio);
-        const auto h = std::min(height, width / ratio);
-        context.DrawImageRect(*asset, {(width - w) / 2, (height - h) / 2, w, h}, destination);
-      } else {
-        context.DrawRect(destination, SlideColor(palette.surface));
-      }
-    }
-    if (scene.chart && chart) DrawSlideChart(context, *scene.chart, *chart, scale, palette, scene.background);
-    if (scene.table_area && scene.table) DrawSlideTable(context, *scene.table_area, *scene.table, scale, palette, scene.body_font);
-    for (const auto& element : scene.elements) {
-      const auto bounds = ScaledBounds(element.bounds, scale);
-      const auto color = SlideColor(element.color);
-      switch (element.shape) {
-      case SlideShape::Text: {
-        const std::string& face = !element.font_family.empty() ? element.font_family
-            : (element.excerpt && *element.excerpt == 0) ? scene.heading_font : scene.body_font;
-        auto style = TextStyle{Font::Named(face, element.size * scale).WithWeight(element.bold ? FontWeight::Bold : FontWeight::Regular), color};
-        const auto align = element.centered ? TextAlign::Center : TextAlign::Leading;
-        if (element.subtext.empty()) {
-          auto options = TextLayoutOptions{.align = align,
-              .vertical_align = element.vertically_centered ? TextVerticalAlign::Center : TextVerticalAlign::Top};
-          context.DrawText(bounds, element.text, style, options);
-        } else {
-          const float head_h = std::min(bounds.height * 0.56F, std::max(element.size * scale * 1.45F, 24 * scale));
-          const float gap = 6 * scale;
-          const float sub_h = std::max(12 * scale, bounds.height - head_h - gap);
-          const float start_y = element.vertically_centered ? bounds.y + std::max(0.0F, (bounds.height - (head_h + gap + std::min(sub_h, element.sub_size * scale * 3.0F))) * 0.35F) : bounds.y;
-          context.DrawText({bounds.x, start_y, bounds.width, head_h}, element.text, style,
-              {.align = align, .vertical_align = TextVerticalAlign::Top});
-          const auto sub_color = SlideColor(element.sub_color ? element.sub_color : element.color);
-          const float sub_sz = (element.sub_size > 0 ? element.sub_size : element.size) * scale;
-          auto sub_style = TextStyle{Font::Named(scene.body_font, sub_sz), sub_color};
-          context.DrawText({bounds.x, start_y + head_h + gap, bounds.width, std::max(10 * scale, bounds.y + bounds.height - (start_y + head_h + gap))},
-              element.subtext, sub_style, {.align = align, .vertical_align = TextVerticalAlign::Top});
-        }
-        break;
-      }
-      case SlideShape::Rectangle:
-        context.DrawRect(bounds, color, CornerRadii{element.corner_radius * scale});
-        break;
-      case SlideShape::Circle:
-        context.DrawCircle({bounds.x + bounds.width / 2, bounds.y + bounds.height / 2}, bounds.width / 2, color);
-        break;
-      default:
-        DrawConnector(context, bounds, element.shape, color);
-        break;
-      }
-    }
+    PaintSlideScene(context, size, scene, chart, palette, asset);
   }).Key("presentation-diagram"));
   for (const auto& element : scene.elements) {
     if (!element.excerpt) continue;
@@ -1267,13 +1301,161 @@ View PresentationSlideStrip(const PresentationOutline& outline, std::size_t acti
       .With(Frame{.max_height = 68.0F}, ScrollBar()).Key("presentation-review-strip");
 }
 
+void TagEmbeddedIllustrationPages(PresentationOutline& outline) {
+  for (std::size_t i = 0; i < outline.slides.size(); ++i) {
+    auto& slide = outline.slides[i];
+    if (slide.media && slide.media->starts_with("embedded") && slide.media->find(':') == std::string::npos) {
+      slide.media = "embedded:" + std::to_string(i + 1);
+    }
+  }
+}
+
+struct LayoutOption {
+  SlideLayout layout;
+  std::string_view label;
+  bool operator==(const LayoutOption&) const = default;
+};
+
+constexpr std::array<LayoutOption, 15> kSlideLayoutOptions{{
+    {SlideLayout::Cover, "Cover"},
+    {SlideLayout::Section, "Section"},
+    {SlideLayout::Editorial, "Editorial"},
+    {SlideLayout::List, "List"},
+    {SlideLayout::Cards, "Cards"},
+    {SlideLayout::Metrics, "Metrics"},
+    {SlideLayout::Comparison, "Comparison"},
+    {SlideLayout::Flow, "Flow"},
+    {SlideLayout::Timeline, "Timeline"},
+    {SlideLayout::Relationship, "Relationship"},
+    {SlideLayout::Table, "Table"},
+    {SlideLayout::Chart, "Chart"},
+    {SlideLayout::Quote, "Quote"},
+    {SlideLayout::Code, "Code"},
+    {SlideLayout::Image, "Image"},
+}};
+
+[[huxerui::composable]]
+View PresentationDirectEditDrawer(PresentationOutline outline, std::size_t slide_index, kit::ArtifactRef artifact,
+                                  std::shared_ptr<kit::Conversation> conversation, std::function<void()> close,
+                                  std::string key_prefix) {
+  const auto tasks = UseTaskScope();
+  const auto& initial = outline.slides[slide_index];
+  std::string initial_bullets;
+  for (const auto& b : initial.bullets) {
+    if (!initial_bullets.empty()) initial_bullets += '\n';
+    initial_bullets += b;
+  }
+  const auto title = UseState(TextEditingValue::FromText(initial.title));
+  const auto bullets = UseState(TextEditingValue::FromText(initial_bullets));
+  const auto layout = UseState(ResolveSlideLayout(outline, slide_index, false));
+  const auto busy = UseState(false);
+  const auto error = UseState(std::string{});
+  Lifecycle([title, bullets, layout, error, initial_title = initial.title, initial_bullets,
+             initial_layout = ResolveSlideLayout(outline, slide_index, false)] {
+    title = TextEditingValue::FromText(initial_title);
+    bullets = TextEditingValue::FromText(initial_bullets);
+    layout = initial_layout;
+    error = "";
+  }, artifact, slide_index);
+
+  const auto colors = UseTheme().colors;
+  const auto buttons = UseEnvironment<ButtonStyle>();
+  const auto field_style = PreviewFormFieldStyle(UseEnvironment<TextFieldStyle>(), colors);
+  const auto nav = PresentationNavigationStyle(buttons, colors.on_surface_variant);
+
+  const auto save = [tasks, outline, slide_index, artifact, conversation, title, bullets, layout, busy, error, close] {
+    if (busy.Get()) return;
+    if (title->text.find_first_not_of(" \t\r\n") == std::string::npos) {
+      error = "Slide title cannot be empty.";
+      return;
+    }
+    auto next_deck = outline;
+    TagEmbeddedIllustrationPages(next_deck);
+    auto& target = next_deck.slides[slide_index];
+    target.title = title->text;
+    target.layout = layout.Get();
+    target.bullets.clear();
+    std::istringstream stream(bullets->text);
+    for (std::string line; std::getline(stream, line);) {
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      if (line.find_first_not_of(" \t") != std::string::npos) {
+        target.bullets.push_back(std::move(line));
+        if (target.bullets.size() >= 6) break;
+      }
+    }
+    busy = true;
+    error = "";
+    tasks.Launch([conversation, artifact, next_deck = std::move(next_deck), slide_index, busy, error, close]() -> Task<void> {
+      kit::ArtifactAction action{artifact, std::string(UpdatePresentationOutline),
+          JsonValue{JsonValue::Object{
+              {"outline", WritePresentationOutline(next_deck)},
+              {"summary", JsonValue{"Edited slide " + std::to_string(slide_index + 1)}},
+          }}};
+      auto result = co_await conversation->DispatchArtifactActionAsync(kit::NewCommandId(), std::move(action));
+      busy = false;
+      if (result.Succeeded()) close();
+      else error = result.Error().message;
+    });
+  };
+
+  std::vector<LayoutOption> layout_opts(kSlideLayoutOptions.begin(), kSlideLayoutOptions.end());
+  std::size_t selected_layout = 0;
+  for (std::size_t i = 0; i < layout_opts.size(); ++i) {
+    if (layout_opts[i].layout == layout.Get()) { selected_layout = i; break; }
+  }
+
+  std::vector<View> rows{
+      Row{
+          Text(::app::strings::ui_ppt_direct_edit_heading, TextRole::Label)
+              .Style({Font::System(12.0F).WithWeight(FontWeight::SemiBold), colors.on_surface}),
+          Spacer(),
+          ProvideEnvironment(nav, Button(::app::strings::ui_cancel).OnClick(close).With(Enabled(!busy.Get()))),
+      }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)),
+      ProvideEnvironment(field_style, Row{
+          TextField(title).Label(::app::strings::ui_slide_title).Variant(TextFieldVariant::Outlined)
+              .OnChanged([title, error](const TextEditingValue& v) { title = v; error = ""; })
+              .With(Enabled(!busy.Get()), Grow()).Key(key_prefix + "-title"),
+          Select(layout_opts, selected_layout, [](const LayoutOption& opt) {
+            return Text(std::string(opt.label)).LineLimit(1).Overflow(TextOverflow::Ellipsis);
+          }).Label(::app::strings::ui_ppt_layout).OnChanged([layout, layout_opts](std::size_t chosen) {
+            if (chosen < layout_opts.size()) layout = layout_opts[chosen].layout;
+          }).With(Frame{.width = 148.0F}, Enabled(!busy.Get())).Key(key_prefix + "-layout"),
+      }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center))),
+      ProvideEnvironment(field_style, TextField(bullets).Label(::app::strings::ui_bullets_one_per_line)
+          .Variant(TextFieldVariant::Outlined)
+          .LineLimits(TextFieldLineLimits::MultiLine(3, 6))
+          .OnChanged([bullets, error](const TextEditingValue& v) { bullets = v; error = ""; })
+          .With(Enabled(!busy.Get())).Key(key_prefix + "-bullets")),
+      Row{
+          Spacer(),
+          ProvideEnvironment(PreviewPrimaryButton(buttons, colors),
+              Button(::app::strings::ui_ppt_save_direct_edit).OnClick(save)
+                  .With(Enabled(!busy.Get() && title->text.find_first_not_of(" \t\r\n") != std::string::npos))
+                  .Key(key_prefix + "-save")),
+      }.With(Spacing(8.0F)),
+  };
+  if (!error->empty()) rows.push_back(Text(error.Get(), TextRole::Label).Style({Font::System(12.0F), colors.error}));
+  return Column(std::move(rows)).With(Padding(10.0F), Spacing(8.0F), CornerRadius(8.0F),
+      Border{colors.outline}, Background(colors.surface_container_low), CrossAlign(CrossAxisAlignment::Stretch))
+      .Key(key_prefix + "-drawer");
+}
+
 [[huxerui::composable]]
 View StagedPresentationReview(PresentationOutline outline, std::optional<std::size_t> screenshot_page, kit::ArtifactRef artifact,
                               std::shared_ptr<kit::Conversation> conversation, std::shared_ptr<kit::AgentRuntime> runtime,
                               State<kit::AgentChatDraftSources> draft,
                               State<PresentationReviewPages> pages, std::shared_ptr<CodeWorkspaces> workspaces) {
+  const auto tasks = UseTaskScope();
+  const auto application = UseApplication();
+  const auto picker = UseService<FilePicker>();
+  const auto theme = UseTheme();
   const auto selection = UseState(std::optional<kit::SourceSlice>{});
   const auto revising = UseState(false);
+  const auto editing = UseState(false);
+  const auto mutating = UseState(false);
+  const auto export_busy = UseState(false);
+  const auto export_status = UseState(std::string{});
+  const auto export_error = UseState(std::string{});
   const auto dialogs = UseDialog();
   const auto version = std::pair{artifact.id, artifact.version};
   const auto& saved = pages.Get();
@@ -1295,7 +1477,7 @@ View StagedPresentationReview(PresentationOutline outline, std::optional<std::si
   const auto select_field = [selection, artifact, part](std::size_t offset, std::size_t size) {
     selection = kit::SourceSlice{artifact, {}, kit::SourceTextRange{part, offset, offset + size}};
   };
-  const auto colors = UseTheme().colors;
+  const auto& colors = theme.colors;
   const auto navigation = PresentationNavigationStyle(UseEnvironment<ButtonStyle>(), colors.on_surface_variant);
   std::optional<View> screenshot;
   if (screenshot_page == index + 1) {
@@ -1306,7 +1488,79 @@ View StagedPresentationReview(PresentationOutline outline, std::optional<std::si
   }
   const auto current = conversation->Snapshot();
   const bool owns_deck = current && std::ranges::find(current->artifacts, artifact) != current->artifacts.end();
+  const bool run_active = current && current->summary.active_run.has_value();
   const bool can_modify = owns_deck && (current->summary.agent.id == PptAgent || current->summary.agent.id == GeneralAgent);
+  const auto untitled_slide = UseString(::app::strings::ui_untitled_slide);
+
+  const auto apply_deck_mutation = [tasks, conversation, artifact, pages, mutating, export_error](
+      PresentationOutline next_deck, std::size_t next_index, std::string summary) {
+    if (mutating.Get()) return;
+    mutating = true;
+    export_error = "";
+    tasks.Launch([conversation, artifact, pages, next_deck = std::move(next_deck), next_index,
+                  summary = std::move(summary), mutating, export_error]() -> Task<void> {
+      kit::ArtifactAction action{artifact, std::string(UpdatePresentationOutline),
+          JsonValue{JsonValue::Object{
+              {"outline", WritePresentationOutline(next_deck)},
+              {"summary", JsonValue{summary}},
+          }}};
+      auto result = co_await conversation->DispatchArtifactActionAsync(kit::NewCommandId(), std::move(action));
+      mutating = false;
+      if (!result.Succeeded()) {
+        export_error = result.Error().message;
+        co_return;
+      }
+      auto updated = pages.Get();
+      updated.insert_or_assign({artifact.id, artifact.version + 1}, SlidePart(next_index));
+      pages = std::move(updated);
+    });
+  };
+
+  const auto make_export_view = [outline](std::size_t p, std::optional<ImageAsset> illus,
+                                          std::optional<ImageAsset> shot) -> View {
+    return ExportSlideSurface(outline, p, std::move(illus), std::move(shot));
+  };
+  const auto exporting_label = UseString(::app::strings::ui_ppt_exporting_progress);
+  const auto pdf_done_label = UseString(::app::strings::ui_ppt_exported_pdf);
+  const auto png_done_label = UseString(::app::strings::ui_ppt_exported_pngs);
+  const auto temporary = PictureReviewDirectory(application);
+  const auto start_media_export = [tasks, application, picker, theme, runtime, artifact, outline, screenshot_page,
+                                   temporary, make_export_view, export_busy, export_status, export_error,
+                                   exporting_label, pdf_done_label, png_done_label](bool as_pdf) {
+    if (export_busy.Get()) return;
+    if (!temporary) {
+      export_error = "Temporary directory is unavailable for export.";
+      return;
+    }
+    export_busy = true;
+    export_error = "";
+    export_status = exporting_label;
+    tasks.Launch([application, picker, theme, runtime, artifact, outline, screenshot_page, temporary = *temporary,
+                  make_export_view, as_pdf, export_busy, export_status, export_error,
+                  exporting_label, pdf_done_label, png_done_label]() -> Task<void> {
+      auto on_progress = [export_status, exporting_label](std::size_t done, std::size_t total) {
+        export_status = exporting_label + " (" + std::to_string(done) + " / " + std::to_string(total) + ")";
+      };
+      auto result = co_await (as_pdf
+          ? ExportPresentationPdfAsync(application, picker, theme, runtime, artifact, outline,
+                screenshot_page, temporary, make_export_view, on_progress)
+          : ExportPresentationPngsAsync(application, picker, theme, runtime, artifact, outline,
+                screenshot_page, temporary, make_export_view, on_progress));
+      export_busy = false;
+      if (!result.Succeeded()) {
+        export_status = "";
+        export_error = result.Error().message;
+        co_return;
+      }
+      if (result.Value().cancelled) {
+        export_status = "";
+        co_return;
+      }
+      export_status = as_pdf ? pdf_done_label
+          : (png_done_label + " (" + std::to_string(result.Value().exported_pages) + ")");
+    });
+  };
+
   std::vector<View> actions{
       ProvideEnvironment(navigation, Button(::app::strings::ui_select_slide)
           .OnClick([selection, artifact, part] { selection = kit::SourceSlice{artifact, {part}}; })),
@@ -1322,8 +1576,17 @@ View StagedPresentationReview(PresentationOutline outline, std::optional<std::si
   if (can_modify) {
     actions.push_back(PresentationThemePicker(outline, artifact, conversation, "presentation-review-theme"));
     actions.push_back(ProvideEnvironment(navigation,
-        Button(::app::strings::ui_ppt_revise_slide).OnClick([revising] { revising = !revising.Get(); })
-            .Key("presentation-review-revise")));
+        Button(::app::strings::ui_ppt_direct_edit).OnClick([editing, revising] {
+          const bool next = !editing.Get();
+          editing = next;
+          if (next) revising = false;
+        }).With(Enabled(!mutating.Get() && !run_active)).Key("presentation-review-direct-edit")));
+    actions.push_back(ProvideEnvironment(navigation,
+        Button(::app::strings::ui_ppt_revise_slide).OnClick([revising, editing] {
+          const bool next = !revising.Get();
+          revising = next;
+          if (next) editing = false;
+        }).With(Enabled(!mutating.Get() && !run_active)).Key("presentation-review-revise")));
     actions.push_back(ProvideEnvironment(PreviewSecondaryButton(UseEnvironment<ButtonStyle>(), colors),
         Button(::app::strings::ui_export_powerpoint).OnClick([dialogs, conversation, artifact, deck_title = outline.title] {
       ShowPreviewDialog(dialogs, DialogFactory{[conversation, artifact, deck_title](DialogContext dialog) {
@@ -1331,6 +1594,62 @@ View StagedPresentationReview(PresentationOutline outline, std::optional<std::si
       }});
     })));
   }
+  if (picker && picker->CanSaveFiles()) {
+    actions.push_back(ProvideEnvironment(navigation,
+        Button(::app::strings::ui_ppt_export_pdf).OnClick([start_media_export] { start_media_export(true); })
+            .With(Enabled(!export_busy.Get())).Key("presentation-review-export-pdf")));
+  }
+  if (picker && picker->CanOpenDirectories(true)) {
+    actions.push_back(ProvideEnvironment(navigation,
+        Button(::app::strings::ui_ppt_export_png).OnClick([start_media_export] { start_media_export(false); })
+            .With(Enabled(!export_busy.Get())).Key("presentation-review-export-png")));
+  }
+
+  std::optional<View> page_ops;
+  if (can_modify) {
+    const bool ops_enabled = !mutating.Get() && !run_active;
+    page_ops = ProvideEnvironment(navigation, Flow{
+        Button(::app::strings::ui_ppt_move_left).OnClick([apply_deck_mutation, outline, index] {
+          if (index == 0) return;
+          auto next = outline;
+          TagEmbeddedIllustrationPages(next);
+          std::swap(next.slides[index - 1], next.slides[index]);
+          apply_deck_mutation(std::move(next), index - 1, "Moved slide " + std::to_string(index + 1) + " left");
+        }).With(Enabled(ops_enabled && index > 0)).Key("presentation-move-left"),
+        Button(::app::strings::ui_ppt_move_right).OnClick([apply_deck_mutation, outline, index] {
+          if (index + 1 >= outline.slides.size()) return;
+          auto next = outline;
+          TagEmbeddedIllustrationPages(next);
+          std::swap(next.slides[index], next.slides[index + 1]);
+          apply_deck_mutation(std::move(next), index + 1, "Moved slide " + std::to_string(index + 1) + " right");
+        }).With(Enabled(ops_enabled && index + 1 < outline.slides.size())).Key("presentation-move-right"),
+        Button(::app::strings::ui_ppt_duplicate_slide).OnClick([apply_deck_mutation, outline, index] {
+          if (outline.slides.size() >= 30) return;
+          auto next = outline;
+          TagEmbeddedIllustrationPages(next);
+          auto copy = next.slides[index];
+          next.slides.insert(next.slides.begin() + static_cast<std::ptrdiff_t>(index + 1), std::move(copy));
+          apply_deck_mutation(std::move(next), index + 1, "Duplicated slide " + std::to_string(index + 1));
+        }).With(Enabled(ops_enabled && outline.slides.size() < 30)).Key("presentation-duplicate-slide"),
+        Button(::app::strings::ui_ppt_insert_slide).OnClick([apply_deck_mutation, outline, index, untitled_slide] {
+          if (outline.slides.size() >= 30) return;
+          auto next = outline;
+          TagEmbeddedIllustrationPages(next);
+          SlideOutline blank{.title = untitled_slide, .layout = SlideLayout::List};
+          next.slides.insert(next.slides.begin() + static_cast<std::ptrdiff_t>(index + 1), std::move(blank));
+          apply_deck_mutation(std::move(next), index + 1, "Inserted slide " + std::to_string(index + 2));
+        }).With(Enabled(ops_enabled && outline.slides.size() < 30)).Key("presentation-insert-slide"),
+        Button(::app::strings::ui_ppt_delete_slide).OnClick([apply_deck_mutation, outline, index] {
+          if (outline.slides.size() <= 1) return;
+          auto next = outline;
+          TagEmbeddedIllustrationPages(next);
+          next.slides.erase(next.slides.begin() + static_cast<std::ptrdiff_t>(index));
+          const std::size_t target = std::min(index, next.slides.size() - 1);
+          apply_deck_mutation(std::move(next), target, "Deleted slide " + std::to_string(index + 1));
+        }).With(Enabled(ops_enabled && outline.slides.size() > 1)).Key("presentation-delete-slide"),
+    }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)).Key("presentation-page-ops"));
+  }
+
   const auto* chart = ChartFor(outline, slide);
   const auto palette = ResolveDeckPalette(outline, false);
   auto slide_view = VisualPresentationSlide(ComposeSlide(outline, index, screenshot_page == index + 1),
@@ -1345,8 +1664,21 @@ View StagedPresentationReview(PresentationOutline outline, std::optional<std::si
       std::move(slide_view),
   };
   if (outline.slides.size() > 1) content.push_back(PresentationSlideStrip(outline, index, select_page, colors));
+  if (page_ops) content.push_back(std::move(*page_ops));
   content.push_back(Divider());
   content.push_back(Flow(std::move(actions)).With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
+  if (!export_status->empty()) {
+    content.push_back(Text(export_status.Get(), TextRole::Label)
+        .Style({Font::System(12.0F), colors.on_surface_variant}).Key("presentation-export-status"));
+  }
+  if (!export_error->empty()) {
+    content.push_back(Text(export_error.Get(), TextRole::Label)
+        .Style({Font::System(12.0F), colors.error}).Key("presentation-export-error"));
+  }
+  if (can_modify && editing.Get()) {
+    content.push_back(PresentationDirectEditDrawer(outline, index, artifact, conversation,
+        [editing] { editing = false; }, "presentation-review-direct-edit"));
+  }
   if (can_modify && revising.Get()) {
     content.push_back(PresentationReviseDrawer(artifact, index + 1, conversation,
         [revising] { revising = false; }, "presentation-review-revise"));
@@ -1357,8 +1689,8 @@ View StagedPresentationReview(PresentationOutline outline, std::optional<std::si
     content.push_back(PreviewSourceActions(conversation, *selected, draft).Key(key));
   }
   const auto count = outline.slides.size();
-  return Column(std::move(content)).On<ViewEvents::KeyDown>([revising, select_page, index, count](const KeyEvent& event) {
-    if (revising.Get()) return false;
+  return Column(std::move(content)).On<ViewEvents::KeyDown>([revising, editing, select_page, index, count](const KeyEvent& event) {
+    if (revising.Get() || editing.Get()) return false;
     if (event.key == Key::ArrowLeft && index > 0) { select_page(index - 1); return true; }
     if (event.key == Key::ArrowRight && index + 1 < count) { select_page(index + 1); return true; }
     return false;

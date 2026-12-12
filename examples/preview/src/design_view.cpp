@@ -4,6 +4,7 @@
 
 #include "design.h"
 #include "design_surface.h"
+#include "design_to_code.h"
 #include "code_tools.h"
 #include "code_workflow.h"
 #include "presentation_view.h"
@@ -144,10 +145,167 @@ View DesignImpactButton(StringVariant label, std::function<void(ViewHandle)> ope
 }
 
 [[huxerui::composable]]
-View InlineDesign(kit::ArtifactRef ref, std::shared_ptr<kit::Conversation> conversation, kit::Revision access,
-    bool latest, std::function<void(ViewHandle)> open) {
+View ImplementDesignDialog(DialogContext dialog, std::shared_ptr<const DesignBoard> board,
+    std::optional<kit::ArtifactRef> artifact, std::shared_ptr<const DesignCodeHandoff> handoff) {
   using namespace ::app::strings;
   const auto tasks = UseTaskScope();
+  const auto clipboard = UseService<Clipboard>();
+  const auto theme = UseTheme();
+  const auto& colors = theme.colors;
+  const auto buttons = UseEnvironment<ButtonStyle>();
+  const auto quiet = PreviewSecondaryButton(buttons, colors);
+  const auto field_style = PreviewFormFieldStyle(UseEnvironment<TextFieldStyle>(), colors);
+
+  const auto workspaces = UseState(handoff && handoff->list_workspaces ? handoff->list_workspaces()
+      : std::vector<DesignCodeWorkspaceOption>{});
+  const auto workspace_index = UseState(std::size_t{0});
+  const auto target = UseState(DesignCodeTarget::HuxerUICpp);
+  const auto output_path = UseState(TextEditingValue::FromText(
+      SuggestDesignCodePath(board->title, DesignCodeTarget::HuxerUICpp)));
+  const auto custom_path = UseState(false);
+  const auto notes = UseState(TextEditingValue{});
+  const auto busy = UseState(false);
+  const auto copied = UseState(false);
+  const auto error = UseState(std::string{});
+
+  const auto current_workspaces = workspaces.Get();
+  const bool code_ready = handoff && (!handoff->code_available || handoff->code_available());
+  const bool can_launch = handoff && handoff->Available() && code_ready && !current_workspaces.empty() &&
+      workspace_index.Get() < current_workspaces.size() && !busy.Get();
+
+  const auto pick_folder = [tasks, handoff, workspaces, workspace_index, busy, error] {
+    if (!handoff || !handoff->open_workspace_folder || busy.Get()) return;
+    busy = true;
+    error = "";
+    tasks.Launch([handoff, workspaces, workspace_index, busy, error]() -> Task<void> {
+      auto added = co_await handoff->open_workspace_folder();
+      busy = false;
+      if (!added.Succeeded()) { error = added.Error().message; co_return; }
+      if (!added.Value()) co_return;
+      auto list = handoff->list_workspaces ? handoff->list_workspaces() : std::vector<DesignCodeWorkspaceOption>{};
+      std::size_t next_index = 0;
+      for (std::size_t i = 0; i < list.size(); ++i) {
+        if (list[i].id == added.Value()->id) { next_index = i; break; }
+      }
+      workspaces = std::move(list);
+      workspace_index = next_index;
+    });
+  };
+
+  const auto copy_scaffold = [clipboard, board, copied, error] {
+    if (!clipboard) { error = "Clipboard is unavailable."; return; }
+    const bool ok = clipboard->WriteText(BuildDesignHuxerUIScaffold(*board));
+    if (ok) { copied = true; error = ""; }
+    else error = "Could not copy scaffold to clipboard.";
+  };
+
+  const auto submit = [tasks, dialog, board, artifact, handoff, workspaces, workspace_index, target,
+                       output_path, notes, busy, error, can_launch] {
+    if (!can_launch) return;
+    const auto list = workspaces.Get();
+    const auto idx = workspace_index.Get();
+    if (idx >= list.size()) return;
+    busy = true;
+    error = "";
+    DesignToCodeRequest req{
+        .workspace = list[idx].id,
+        .output_path = output_path->text,
+        .target = target.Get(),
+        .notes = notes->text,
+        .design_artifact = artifact,
+    };
+    tasks.Launch([dialog, board, handoff, req = std::move(req), busy, error]() mutable -> Task<void> {
+      auto created = co_await handoff->start_code_session(*board, std::move(req));
+      busy = false;
+      if (created.Succeeded()) dialog.Dismiss();
+      else error = created.Error().message;
+    });
+  };
+
+  std::vector<View> body{
+      Text(ui_design_implement_title, TextRole::Title),
+      Text(ui_design_implement_help, TextRole::Label)
+          .Style({Font::System(12.0F), colors.on_surface_variant}),
+  };
+
+  if (current_workspaces.empty()) {
+    body.push_back(Text(ui_design_implement_no_workspace, TextRole::Label)
+        .Style({Font::System(12.0F), colors.on_surface_variant}));
+  } else {
+    const auto clamped = std::min(workspace_index.Get(), current_workspaces.size() - 1);
+    body.push_back(Select(current_workspaces, clamped, [](const DesignCodeWorkspaceOption& ws) {
+      return Text(ws.label).LineLimit(1).Overflow(TextOverflow::Ellipsis);
+    }).Label(ui_workspace).OnChanged([workspace_index](std::size_t chosen) {
+      workspace_index = chosen;
+    }).With(Enabled(!busy.Get())).Key("design-code-workspace"));
+  }
+
+  if (handoff && handoff->open_workspace_folder) {
+    body.push_back(ProvideEnvironment(quiet, Button(ui_open_folder).OnClick(pick_folder)
+        .With(Enabled(!busy.Get())).Key("design-code-open-folder")));
+  }
+
+  const std::vector<std::pair<DesignCodeTarget, StringVariant>> stacks{
+      {DesignCodeTarget::HuxerUICpp, ui_design_code_stack_huxerui},
+      {DesignCodeTarget::ReactTsx, ui_design_code_stack_react},
+  };
+  const std::size_t stack_index = target.Get() == DesignCodeTarget::ReactTsx ? 1U : 0U;
+  body.push_back(Select(stacks, stack_index, [](const auto& item) { return Text(item.second); })
+      .Label(ui_design_code_stack).OnChanged([target, output_path, custom_path, title = board->title](std::size_t idx) {
+        const auto next = idx == 1U ? DesignCodeTarget::ReactTsx : DesignCodeTarget::HuxerUICpp;
+        target = next;
+        if (!custom_path.Get()) {
+          output_path = TextEditingValue::FromText(SuggestDesignCodePath(title, next));
+        }
+      }).With(Enabled(!busy.Get())).Key("design-code-stack"));
+
+  body.push_back(ProvideEnvironment(field_style, TextField(output_path)
+      .Label(ui_design_code_output_path).Variant(TextFieldVariant::Outlined)
+      .OnChanged([output_path, custom_path](const TextEditingValue& v) {
+        output_path = v;
+        custom_path = true;
+      }).With(Enabled(!busy.Get())).Key("design-code-path")));
+
+  body.push_back(ProvideEnvironment(field_style, TextField(notes)
+      .Label(ui_design_code_notes).Variant(TextFieldVariant::Outlined)
+      .LineLimits(TextFieldLineLimits::MultiLine(2, 4))
+      .OnChanged([notes](const TextEditingValue& v) { notes = v; })
+      .With(Enabled(!busy.Get())).Key("design-code-notes")));
+
+  if (!code_ready) {
+    body.push_back(Text(ui_add_a_model_to_use_the_code, TextRole::Label)
+        .Style({Font::System(12.0F), colors.error}));
+  }
+  if (copied.Get()) {
+    body.push_back(Text(ui_design_code_scaffold_copied, TextRole::Label)
+        .Style({Font::System(12.0F), colors.primary}));
+  }
+  if (!error->empty()) {
+    body.push_back(Text(error.Get(), TextRole::Label).Style({Font::System(12.0F), colors.error}));
+  }
+
+  std::vector<View> footer{
+      ProvideEnvironment(quiet, Button(ui_design_copy_cpp_scaffold).OnClick(copy_scaffold)
+          .With(Enabled(!busy.Get())).Key("design-code-copy-scaffold")),
+      Spacer(),
+      ProvideEnvironment(quiet, Button(ui_cancel).OnClick([dialog] { dialog.Dismiss(); })
+          .With(Enabled(!busy.Get()))),
+      ProvideEnvironment(PreviewPrimaryButton(buttons, colors),
+          Button(ui_design_implement_launch).OnClick(submit).With(Enabled(can_launch))
+              .Key("design-code-launch")),
+  };
+  body.push_back(Row(std::move(footer)).With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)));
+
+  return Column(std::move(body)).With(Frame{.width = 480.0F}, Padding(20.0F), Spacing(10.0F),
+      CrossAlign(CrossAxisAlignment::Stretch)).Key("design-implement-dialog");
+}
+
+[[huxerui::composable]]
+View InlineDesign(kit::ArtifactRef ref, std::shared_ptr<kit::Conversation> conversation, kit::Revision access,
+    bool latest, std::function<void(ViewHandle)> open, std::shared_ptr<const DesignCodeHandoff> code_handoff) {
+  using namespace ::app::strings;
+  const auto tasks = UseTaskScope();
+  const auto dialogs = UseDialog();
   const auto origin = UseViewHandle();
   const auto theme = UseTheme();
   const auto& colors = theme.colors;
@@ -209,6 +367,13 @@ View InlineDesign(kit::ArtifactRef ref, std::shared_ptr<kit::Conversation> conve
     const auto details_key = "artifact-review-action/Review artifact v" + std::to_string(ref.version);
     actions.push_back(Button(ui_design_open).OnClick([open, origin] { open(origin); })
         .With(Semantics{.identifier = details_key}).Key(details_key));
+    if (code_handoff && code_handoff->Available()) {
+      actions.push_back(Button(ui_design_implement_in_workspace).OnClick([dialogs, board, ref, code_handoff] {
+        ShowPreviewDialog(dialogs, DialogFactory{[board, ref, code_handoff](DialogContext dialog) {
+          return ImplementDesignDialog(dialog, board, ref, code_handoff);
+        }});
+      }).Key("design-inline-implement"));
+    }
     children.push_back(ProvideEnvironment(quiet, Flow(std::move(actions)).With(Spacing(8.0F))));
     if (latest && feedback.Get()) {
       std::vector<std::pair<std::string, StringVariant>> scopes{{"", ui_design_whole}};
@@ -264,7 +429,8 @@ View DesignDetails(const ReviewedDesign& design, const std::vector<kit::Artifact
                    const std::function<void(kit::ArtifactRef)>& open,
                    const std::function<void(bool)>& decide, bool pending, bool busy, std::string error,
                    std::function<void()> inspect, std::function<void()> restore, std::vector<View> impact,
-                   std::optional<View> source_actions, bool detached, std::function<void()> detach) {
+                   std::optional<View> source_actions, bool detached, std::function<void()> detach,
+                   std::function<void()> implement_in_code) {
   if (!design.board) return Spacer();
   const auto& board = *design.board;
   const auto theme = UseTheme();
@@ -351,6 +517,12 @@ View DesignDetails(const ReviewedDesign& design, const std::vector<kit::Artifact
   }
   if (source_actions) inspector.push_back(ProvideEnvironment(quiet, std::move(*source_actions)));
   if (inspect) inspector.push_back(ProvideEnvironment(quiet, Button(::app::strings::ui_inspect_impact).OnClick(std::move(inspect))));
+  if (implement_in_code) {
+    inspector.push_back(Divider());
+    inspector.push_back(ProvideEnvironment(PreviewPrimaryButton(UseEnvironment<ButtonStyle>(), colors),
+        Button(::app::strings::ui_design_implement_in_workspace).OnClick(std::move(implement_in_code))
+            .Key("design-review-implement")));
+  }
   details.push_back(DesignReviewColumns{
       RenderDesignSurface(design.board, selected, std::nullopt, select).With(Padding(14.0F), CornerRadius(10.0F),
           Border{colors.outline}, Background(colors.surface_container_low)).Key("design-review-artboard"),
@@ -381,8 +553,9 @@ View DesignDetails(const ReviewedDesign& design, const std::vector<kit::Artifact
 [[huxerui::composable]]
 View DesignChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr<kit::AgentRuntime> runtime,
                 kit::AgentChatOptions base_options, std::optional<DesignReviewLocation> window_review,
-                std::optional<File> evidence) {
+                std::optional<File> evidence, std::shared_ptr<const DesignCodeHandoff> code_handoff) {
   const auto tasks = UseTaskScope();
+  const auto dialogs = UseDialog();
   const auto application = UseApplication();
   const auto window = UseWindow();
   const auto snapshot = UseState(conversation->Snapshot());
@@ -592,7 +765,7 @@ View DesignChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr
     return fallback ? fallback(item, std::move(session), draft) : std::nullopt;
   };
   if (options.navigation.review_only) return PreviewChat(conversation, std::move(options));
-  options.renderers.block = [snapshot, open, source_focus, fallback = base_options.renderers.block](const kit::Message& message,
+  options.renderers.block = [snapshot, open, source_focus, code_handoff, fallback = base_options.renderers.block](const kit::Message& message,
       const kit::ContentBlock& block, std::shared_ptr<kit::Conversation> session) -> std::optional<View> {
     const auto* artifact = std::get_if<kit::ArtifactBlock>(&block.body);
     if (!artifact || !artifact->artifact.id.value.starts_with(DesignArtifactPrefix) || message.author == kit::MessageAuthor::User)
@@ -606,7 +779,7 @@ View DesignChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr
         [open, source_focus, ref = artifact->artifact](ViewHandle origin) {
           source_focus = origin;
           open(ref);
-        }).Key("design-inline/" + artifact->artifact.id.value + "/" + std::to_string(artifact->artifact.version));
+        }, code_handoff).Key("design-inline/" + artifact->artifact.id.value + "/" + std::to_string(artifact->artifact.version));
   };
   options.navigation.open_artifact_review = [show_published, source_focus, request_id, impact, impact_message,
       fallback = base_options.navigation.open_artifact_review](const kit::ArtifactPreview& item, std::optional<ViewHandle> origin) {
@@ -701,16 +874,24 @@ View DesignChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr
     if (review->artifact) location.source = *review->artifact;
     else location.source = *review->review;
     location.node = selected.Get();
-    detach = [application, conversation, runtime, location, draft_sources, evidence, error, title = review->board->title] {
+    detach = [application, conversation, runtime, location, draft_sources, evidence, code_handoff, error, title = review->board->title] {
       try {
-        OpenPreviewDesignReview(application, conversation, runtime, location, title, draft_sources, evidence);
+        OpenPreviewDesignReview(application, conversation, runtime, location, title, draft_sources, evidence, code_handoff);
       } catch (const std::exception& failure) { error = failure.what(); }
+    };
+  }
+  std::function<void()> implement_in_code;
+  if (visible && code_handoff && code_handoff->Available()) {
+    implement_in_code = [dialogs, board = review->board, artifact = review->artifact, code_handoff] {
+      ShowPreviewDialog(dialogs, DialogFactory{[board, artifact, code_handoff](DialogContext dialog) {
+        return ImplementDesignDialog(dialog, board, artifact, code_handoff);
+      }});
     };
   }
   auto details = visible ? DesignDetails(review.Get(), window_review ? std::vector<kit::ArtifactRef>{} : versions,
       selected.Get(), select, close, open, decide, pending, busy.Get(), error.Get(), std::move(inspect),
       window_review ? std::function<void()>{} : std::move(restore), std::move(affected), std::move(source_actions),
-      window_review.has_value(), std::move(detach)) : View{Spacer()};
+      window_review.has_value(), std::move(detach), std::move(implement_in_code)) : View{Spacer()};
   if (visible) {
     const auto target = linked_impact.Get();
     auto impact_review = target ? ReviewDesignImpact(runtime, target, [linked_impact, restore_impact_focus] {
@@ -737,10 +918,10 @@ View DesignChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr
 huxerui::WindowHandle OpenPreviewDesignReview(const huxerui::ApplicationHandle& app,
     std::shared_ptr<kit::Conversation> conversation, std::shared_ptr<kit::AgentRuntime> runtime,
     DesignReviewLocation location, std::string title, std::optional<State<kit::AgentChatDraftSources>> draft_sources,
-    std::optional<File> evidence) {
+    std::optional<File> evidence, std::shared_ptr<const DesignCodeHandoff> code_handoff) {
   return app.OpenWindow([conversation = std::move(conversation), runtime = std::move(runtime), location = std::move(location),
-                         draft_sources, evidence] {
-    return DesignChat(conversation, runtime, {.composer = {.sources = draft_sources}}, location, evidence);
+                         draft_sources, evidence, code_handoff = std::move(code_handoff)] {
+    return DesignChat(conversation, runtime, {.composer = {.sources = draft_sources}}, location, evidence, code_handoff);
   }, {.title = std::move(title) + " - Design review", .initial_size = {900.0F, 760.0F}});
 }
 

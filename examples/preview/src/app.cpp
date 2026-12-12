@@ -10,6 +10,7 @@
 #include "conversation_collaboration.h"
 #include "design.h"
 #include "design_surface.h"
+#include "design_to_code.h"
 #include "fork_review_view.h"
 #include "goal_view.h"
 #include "general_workflow.h"
@@ -2552,7 +2553,8 @@ View PendingRequests(std::shared_ptr<kit::AgentRuntime> runtime, State<std::shar
 View PreviewConversation(kit::AgentId agent, std::shared_ptr<kit::Conversation> conversation,
                          std::shared_ptr<kit::AgentRuntime> runtime, kit::AgentChatOptions base_options,
                          std::optional<agentkit_preview::CodeWorkspace> workspace = {}, std::optional<File> evidence = {},
-                         kit::AgentChatReviewHeader review_header = {}) {
+                         kit::AgentChatReviewHeader review_header = {},
+                         std::shared_ptr<const agentkit_preview::DesignCodeHandoff> design_code_handoff = {}) {
   const auto selection = UseState(std::shared_ptr<const kit::AgentChatTextSelection>{});
   const auto local_draft = UseState(kit::AgentChatDraftSources{});
   const auto draft = base_options.composer.sources.value_or(local_draft);
@@ -2572,7 +2574,8 @@ View PreviewConversation(kit::AgentId agent, std::shared_ptr<kit::Conversation> 
   };
   auto chat = [&]() -> View {
     if (agent == agentkit_preview::DesignAgent)
-      return agentkit_preview::DesignChat(conversation, runtime, std::move(options), {}, std::move(evidence));
+      return agentkit_preview::DesignChat(conversation, runtime, std::move(options), {}, std::move(evidence),
+          std::move(design_code_handoff));
     if (agent == agentkit_preview::CodeAgent)
       return agentkit_preview::CodeChat(conversation, runtime, std::move(options), std::move(workspace), std::move(evidence));
     if (agent == agentkit_preview::GeneralAgent)
@@ -3833,8 +3836,67 @@ View PreviewShell() {
                     CrossAlign(CrossAxisAlignment::Stretch));
           });
       auto code_workspace = snapshot && snapshot->summary.workspace ? service->workspaces->Find(*snapshot->summary.workspace) : std::nullopt;
+      std::shared_ptr<const agentkit_preview::DesignCodeHandoff> design_code_handoff;
+      if (agent == agentkit_preview::DesignAgent) {
+        auto handoff = std::make_shared<agentkit_preview::DesignCodeHandoff>();
+        handoff->list_workspaces = [service, folder_name]() {
+          std::vector<agentkit_preview::DesignCodeWorkspaceOption> out;
+          for (const auto& entry : service->workspaces->Folders()) {
+            const auto native = entry.NativeFolder();
+            if (!native && !entry.ssh) continue;
+            out.push_back({entry.id, folder_name(entry), native ? native->Path() : entry.ssh->root});
+          }
+          return out;
+        };
+        handoff->code_available = [service]() { return service->code_available.Get(); };
+#ifndef __EMSCRIPTEN__
+        if (picker && picker->CanOpenDirectories(true)) {
+          handoff->open_workspace_folder = [service, picker, folder_name]()
+              -> kit::Async<std::optional<agentkit_preview::DesignCodeWorkspaceOption>> {
+            using Result = kit::AgentResult<std::optional<agentkit_preview::DesignCodeWorkspaceOption>>;
+            auto picked = co_await picker->OpenDirectoryAsync(true);
+            if (!picked) co_return Result::Success(std::nullopt);
+            auto path = picked->AsFile();
+            if (!path) co_return Result::Failure({.code = kit::ErrorCode::InvalidArgument,
+                .message = "Choose a local folder for code tools."});
+            auto added = co_await service->workspaces->AddAsync(*path, std::move(picked));
+            if (!added.Succeeded()) co_return Result::Failure(added.Error());
+            const auto ws = service->workspaces->Find(added.Value());
+            co_return Result::Success(agentkit_preview::DesignCodeWorkspaceOption{
+                added.Value(), ws ? folder_name(*ws) : path->Name(), path->Path()});
+          };
+        }
+#endif
+        handoff->start_code_session = [service, open_session](const agentkit_preview::DesignBoard& board,
+            agentkit_preview::DesignToCodeRequest request) -> kit::Async<kit::SessionId> {
+          using Result = kit::AgentResult<kit::SessionId>;
+          if (!service->code_available.Get()) {
+            co_return Result::Failure({.code = kit::ErrorCode::Unsupported,
+                .message = "Configure a model for the code assistant first."});
+          }
+          kit::UserRunOptions start{};
+          start.execution_profile = agentkit_preview::PermissionProfile(service->settings->file_access.mode);
+          start.model = service->run_settings->DefaultModel(agentkit_preview::CodeAgent);
+          if (!start.model) start.model = service->run_settings->DefaultModel(agentkit_preview::GeneralAgent);
+          kit::SendInput initial{.text = agentkit_preview::BuildDesignToCodePrompt(board, request)};
+          const auto project = ProjectFor(request.workspace);
+          kit::CreateSessionRequest create_req{
+              .options = {.agent = agentkit_preview::CodeAgent, .project = project,
+                          .workspace = request.workspace, .retention = kit::SessionRetention::Stored},
+              .initial = std::move(initial), .user_start = start};
+          auto created = co_await service->runtime->Sessions().CreateAsync(kit::NewCommandId(), std::move(create_req));
+          if (!created.Succeeded()) co_return Result::Failure(created.Error());
+          const auto id = std::get<kit::SessionCreated>(created.Value().outcome).session;
+          service->composers.try_emplace(id).first->second.next = start;
+          SaveComposerPreference(service, id);
+          open_session(id);
+          co_return Result::Success(id);
+        };
+        design_code_handoff = std::move(handoff);
+      }
       auto chat = PreviewConversation(agent, selection.conversation, service->runtime, std::move(options),
-          std::move(code_workspace), service->workspace_evidence, std::move(review_header));
+          std::move(code_workspace), service->workspace_evidence, std::move(review_header),
+          std::move(design_code_handoff));
       const auto run = snapshot && snapshot->summary.active_run ? snapshot->summary.run_state : std::nullopt;
       auto chat_layout = preview_chat_layout;
       chat_layout.inline_tool_updates = {agentkit_preview::UpdateRunPlan};

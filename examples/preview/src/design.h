@@ -61,6 +61,8 @@ huxerui::agentkit::AgentResult<void> RegisterDesignTools(
 huxerui::agentkit::Async<huxerui::agentkit::RunCompletion> RunDesign(
     huxerui::agentkit::RunContext context, huxerui::agentkit::RunInput input,
     std::optional<huxerui::agentkit::RunCheckpoint> checkpoint);
+struct DesignCodeHandoff;
+
 struct DesignReviewLocation {
   std::variant<huxerui::agentkit::ArtifactRef, huxerui::agentkit::AgentChatApprovalRef> source;
   std::string node;
@@ -68,11 +70,13 @@ struct DesignReviewLocation {
 };
 huxerui::View DesignChat(std::shared_ptr<huxerui::agentkit::Conversation> conversation,
     std::shared_ptr<huxerui::agentkit::AgentRuntime> runtime, huxerui::agentkit::AgentChatOptions options = {},
-    std::optional<DesignReviewLocation> window_review = {}, std::optional<huxerui::File> evidence = {});
+    std::optional<DesignReviewLocation> window_review = {}, std::optional<huxerui::File> evidence = {},
+    std::shared_ptr<const DesignCodeHandoff> code_handoff = {});
 huxerui::WindowHandle OpenPreviewDesignReview(const huxerui::ApplicationHandle& app,
     std::shared_ptr<huxerui::agentkit::Conversation> conversation, std::shared_ptr<huxerui::agentkit::AgentRuntime> runtime,
     DesignReviewLocation location, std::string title,
     std::optional<huxerui::State<huxerui::agentkit::AgentChatDraftSources>> draft_sources = {},
-    std::optional<huxerui::File> evidence = {});
+    std::optional<huxerui::File> evidence = {},
+    std::shared_ptr<const DesignCodeHandoff> code_handoff = {});
 
 } // namespace agentkit_preview

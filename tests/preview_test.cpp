@@ -26,8 +26,13 @@
 #include "../examples/preview/src/mcp_oauth.h"
 #include "../examples/preview/src/preview_json.h"
 #include "../examples/preview/src/preview_settings.h"
+#include "../examples/preview/src/design_to_code.h"
 #include "../examples/preview/src/pdf_documents.h"
+#include "../examples/preview/src/presentation_export.h"
 #include "../examples/preview/src/settings_transfer.h"
+#if defined(AGENTKIT_PREVIEW_HAS_PDF) && AGENTKIT_PREVIEW_HAS_PDF
+#include <huxerui/pdf/document.h>
+#endif
 #include "../examples/preview/src/preview_theme.h"
 #include "../examples/preview/src/presentation.h"
 #include "../examples/preview/src/presentation_tools.h"
@@ -11917,6 +11922,93 @@ void VerifyPdfDocuments() {
   }
 }
 
+void VerifyM3Workflows() {
+  using namespace agentkit_preview;
+  const auto require = [](bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+  };
+
+  // 1. Presentation PDF builder + filename sanitizer + PDFium verification.
+  require(SanitizeExportBasename("Q4: Strategy / Plan? *2026*") == "Q4 Strategy Plan 2026",
+      "Expected filename sanitizer to strip illegal characters");
+  require(SanitizeExportBasename("...") == "Presentation", "Expected fallback basename for dots");
+  {
+    const std::vector<SlideRasterImage> empty;
+    require(!BuildSlidesPdf("Empty", empty).Succeeded(), "Expected empty slide PDF export to fail");
+
+    // Minimal synthetic JPEG payload (SOI + EOI) sufficient to validate PDF XObject & page geometry.
+    const std::array<std::uint8_t, 4> dummy_jpeg{{0xFF, 0xD8, 0xFF, 0xD9}};
+    Bytes jpeg_bytes(reinterpret_cast<const std::byte*>(dummy_jpeg.data()),
+        reinterpret_cast<const std::byte*>(dummy_jpeg.data() + dummy_jpeg.size()));
+    std::vector<SlideRasterImage> slides{
+        {.width = 1920, .height = 1080, .jpeg_bytes = jpeg_bytes},
+        {.width = 1920, .height = 1080, .jpeg_bytes = jpeg_bytes},
+    };
+    const std::string chinese_title = "Q4 \xE6\xB1\x87\xE6\x8A\xA5";
+    auto pdf = BuildSlidesPdf(chinese_title, slides);
+    require(pdf.Succeeded(), "Expected multi-page slide PDF build to succeed");
+#if defined(AGENTKIT_PREVIEW_HAS_PDF) && AGENTKIT_PREVIEW_HAS_PDF
+    auto doc = huxerui::pdf::PdfDocument::FromBytes(
+        std::span<const std::byte>(pdf.Value().data(), pdf.Value().size()));
+    require(doc.PageCount() == 2, "Expected PDFium to read 2 slide pages");
+    const auto sz = doc.Size(0);
+    require(sz.width == 960.0 && sz.height == 540.0, "Expected 16:9 widescreen PDF page size (960x540 pt)");
+    require(doc.Metadata("Title") == chinese_title, "Expected PDFium to decode UTF-16BE Chinese PDF title");
+#endif
+  }
+
+  // 2. A2UI Design-to-Code scaffold & prompt generation.
+  {
+    DesignBoard board{
+        .title = "Nebula Login",
+        .brief = "Modern split-screen authentication page.",
+        .nodes = {
+            {.id = "root", .kind = "Split", .label = "Auth Split", .variant = "balanced", .children = {"hero", "form"}},
+            {.id = "hero", .kind = "Stack", .label = "Brand Hero", .variant = "hero", .children = {"headline"}},
+            {.id = "headline", .kind = "Text", .label = "Welcome to Nebula", .variant = "heading"},
+            {.id = "form", .kind = "Stack", .label = "Login Form", .variant = "card",
+             .children = {"tabs", "email", "remember", "submit"}},
+            {.id = "tabs", .kind = "Tabs", .label = "Auth Mode", .variant = "pills", .options = {"Sign In", "Register"}},
+            {.id = "email", .kind = "TextField", .label = "Email", .variant = "email", .placeholder = "you@company.com"},
+            {.id = "remember", .kind = "CheckBox", .label = "Keep me signed in", .variant = "checked"},
+            {.id = "submit", .kind = "Button", .label = "Continue", .variant = "primary"},
+        },
+        .theme = {.appearance = "dark", .palette = "midnight", .accent = "#6366F1", .accent_secondary = "#22D3EE"},
+    };
+
+    require(SuggestDesignComponentName(board.title) == "NebulaLoginView", "Unexpected component name");
+    require(SuggestDesignCodePath(board.title, DesignCodeTarget::HuxerUICpp) == "src/ui/nebula_login_view.cpp",
+        "Unexpected HuxerUI C++ output path");
+    require(SuggestDesignCodePath(board.title, DesignCodeTarget::ReactTsx) == "src/components/NebulaLoginView.tsx",
+        "Unexpected React TSX output path");
+
+    const auto scaffold = BuildDesignHuxerUIScaffold(board);
+    require(scaffold.find("[[huxerui::composable]]") != std::string::npos, "Missing HuxerUI composable attribute");
+    require(scaffold.find("huxerui::View NebulaLoginView()") != std::string::npos, "Missing component function");
+    require(scaffold.find("UseState(TextEditingValue{})") != std::string::npos, "Missing TextField state");
+    require(scaffold.find("UseState(true)") != std::string::npos, "Missing checked CheckBox state");
+    require(scaffold.find("TextField(") != std::string::npos, "Missing TextField view");
+    require(scaffold.find("Checkbox(") != std::string::npos, "Missing Checkbox view");
+    require(scaffold.find("Button(\"Continue\")") != std::string::npos, "Missing primary Button");
+
+    const auto cpp_prompt = BuildDesignToCodePrompt(board, {
+        .output_path = "src/views/login.cpp",
+        .target = DesignCodeTarget::HuxerUICpp,
+        .notes = "Connect submit to AuthService::SignIn",
+    });
+    require(cpp_prompt.find("src/views/login.cpp") != std::string::npos, "Missing target output path in prompt");
+    require(cpp_prompt.find("#6366F1") != std::string::npos, "Missing theme accent in prompt");
+    require(cpp_prompt.find("AuthService::SignIn") != std::string::npos, "Missing custom notes in prompt");
+    require(cpp_prompt.find("```cpp") != std::string::npos, "Missing C++ scaffold block in HuxerUI prompt");
+
+    const auto react_prompt = BuildDesignToCodePrompt(board, {
+        .target = DesignCodeTarget::ReactTsx,
+    });
+    require(react_prompt.find("React + TypeScript") != std::string::npos, "Missing React stack in prompt");
+    require(react_prompt.find("```cpp") == std::string::npos, "React prompt should not include C++ scaffold");
+  }
+}
+
 void VerifySettingsTransfer() {
   using namespace agentkit_preview;
   const auto require = [](bool condition, const char* message) {
@@ -12048,6 +12140,13 @@ int main(int argc, char** argv) {
     try {
       VerifyPdfDocuments();
       std::cout << "Preview Lib-PDF document extraction checks passed\n";
+      return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--m3-workflows") {
+    try {
+      VerifyM3Workflows();
+      std::cout << "Preview M3 (PPT export + Design-to-Code) checks passed\n";
       return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
   }

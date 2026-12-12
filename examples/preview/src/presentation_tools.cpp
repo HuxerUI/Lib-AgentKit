@@ -1008,7 +1008,8 @@ kit::AgentResult<void> RegisterPresentationTools(
             co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::PermissionDenied, "Base presentation is unavailable");
           base_ref = candidate;
           const auto base_file = PptxFile(files, *Handle(candidate));
-          if (auto base_media = co_await ReadPackageAsync(ReadBasePackageMedia, base_file, outline.Value().slides.size());
+          if (auto base_media = co_await ReadPackageAsync(ReadBasePackageMedia, base_file,
+                  std::max<std::size_t>(outline.Value().slides.size(), 30));
               base_media.Succeeded()) {
             screenshot = std::move(base_media.Value().screenshot);
             reused_illustrations = std::move(base_media.Value().illustrations);
@@ -1046,7 +1047,15 @@ kit::AgentResult<void> RegisterPresentationTools(
           const auto layout = ResolveSlideLayout(outline.Value(), page, screenshot && page + 1 == outline.Value().slides.size());
           if (layout != SlideLayout::Image) continue;
           if (slide.media && slide.media->starts_with("embedded")) {
-            if (const auto found = reused_illustrations.find(page); found != reused_illustrations.end()) {
+            std::size_t source_page = page;
+            if (slide.media->size() > 9 && (*slide.media)[8] == ':') {
+              std::size_t parsed = 0;
+              const auto digits = std::string_view(*slide.media).substr(9);
+              auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), parsed);
+              if (ec == std::errc{} && ptr == digits.data() + digits.size() && parsed > 0) source_page = parsed - 1;
+            }
+            if (const auto found = reused_illustrations.find(source_page); found != reused_illustrations.end()) {
+              slide.media = "embedded";
               illustrations.emplace(page, found->second);
               continue;
             }
@@ -1301,7 +1310,7 @@ kit::AgentResult<void> RegisterPresentationTools(
       {"additionalProperties", JsonValue{false}},
       {"required", JsonValue{JsonValue::Array{JsonValue{std::string("slide")}, JsonValue{std::string("text")}}}},
       {"properties", JsonValue{JsonValue::Object{{"slide", std::move(slide_prop)}, {"text", std::move(text_prop)}}}}}}};
-  return runtime->RegisterArtifactAction({
+  auto revise_action = runtime->RegisterArtifactAction({
       .artifact_type = "presentation/pptx",
       .action = std::string(RevisePresentationSlide),
       .payload_schema = std::move(revise_schema),
@@ -1315,6 +1324,37 @@ kit::AgentResult<void> RegisterPresentationTools(
           co_return Fail<kit::SendInput>(kit::ErrorCode::InvalidArgument, "Describe the slide change");
         co_return kit::AgentResult<kit::SendInput>::Success({.text = page > 0
             ? ("Revise slide " + std::to_string(page) + ": " + text) : ("Revise presentation: " + text)});
+      }});
+  if (!revise_action.Succeeded()) return revise_action;
+
+  JsonValue summary_prop{JsonValue::Object{
+      {"type", JsonValue{std::string("string")}},
+      {"maxLength", JsonValue{std::int64_t{200}}}}};
+  kit::JsonSchema update_schema{JsonValue{JsonValue::Object{
+      {"type", JsonValue{std::string("object")}},
+      {"additionalProperties", JsonValue{false}},
+      {"required", JsonValue{JsonValue::Array{JsonValue{std::string("outline")}}}},
+      {"properties", JsonValue{JsonValue::Object{
+          {"outline", JsonValue{JsonValue::Object{{"type", JsonValue{std::string("object")}}}}},
+          {"summary", std::move(summary_prop)}}}}}}};
+  return runtime->RegisterArtifactAction({
+      .artifact_type = "presentation/pptx",
+      .action = std::string(UpdatePresentationOutline),
+      .payload_schema = std::move(update_schema),
+      .prepare = [check_owner](kit::ArtifactActionContext context, JsonValue payload) -> kit::Async<kit::SendInput> {
+        auto ok = co_await check_owner(context);
+        if (!ok.Succeeded()) co_return kit::AgentResult<kit::SendInput>::Failure(ok.Error());
+        const auto& fields = std::get<JsonValue::Object>(payload.value);
+        auto parsed = ReadPresentationOutline(fields.at("outline"));
+        if (!parsed.Succeeded()) co_return kit::AgentResult<kit::SendInput>::Failure(parsed.Error());
+        std::string summary = "Updated presentation slides";
+        if (const auto found = fields.find("summary"); found != fields.end()) {
+          if (const auto* text = std::get_if<std::string>(&found->second.value);
+              text && text->find_first_not_of(" \t\r\n") != std::string::npos) {
+            summary = *text;
+          }
+        }
+        co_return kit::AgentResult<kit::SendInput>::Success({.text = std::move(summary)});
       }});
 }
 

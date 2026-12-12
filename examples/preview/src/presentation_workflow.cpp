@@ -248,6 +248,44 @@ kit::Async<kit::RunCompletion> RunPresentation(
       co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "Restyle did not return one staged PPTX"});
     co_return Completion::Success({.summary = "Presentation restyled", .artifacts = generated.Value().published_artifacts});
   }
+  if (input.artifact_action && input.artifact_action->action == UpdatePresentationOutline) {
+    const auto& action = *input.artifact_action;
+    const auto* fields = std::get_if<JsonValue::Object>(&action.payload.value);
+    const auto found = fields ? fields->find("outline") : JsonValue::Object::const_iterator{};
+    if (!fields || found == fields->end())
+      co_return Completion::Failure({.code = kit::ErrorCode::InvalidArgument, .message = "Updated presentation outline is missing"});
+    auto updated = ReadPresentationOutline(found->second);
+    if (!updated.Succeeded()) co_return Completion::Failure(updated.Error());
+    if (checkpoint && (checkpoint->stage != "direct-edit" || checkpoint->schema_version != 1))
+      co_return Completion::Failure({.code = kit::ErrorCode::Unsupported, .message = "Unknown presentation edit checkpoint"});
+    auto preview = co_await context.Artifacts().PreviewAsync(action.artifact);
+    if (preview.Succeeded() && preview.Value().structured) {
+      if (auto existing = ReadPresentationOutline(*preview.Value().structured); existing.Succeeded()) {
+        if (!updated.Value().supplied_data) updated.Value().supplied_data = existing.Value().supplied_data;
+        if (!updated.Value().custom_palette && !updated.Value().theme) {
+          updated.Value().custom_palette = existing.Value().custom_palette;
+          updated.Value().theme = existing.Value().theme;
+        }
+      }
+    }
+    auto request = WithBaseArtifact(WritePresentationOutline(updated.Value()), action.artifact);
+    if (!checkpoint) {
+      auto saved = co_await context.SaveCheckpointAsync({.stage = "direct-edit", .schema_version = 1});
+      if (!saved.Succeeded()) co_return Completion::Failure(saved.Error());
+    }
+    auto generated = co_await Invoke(context, "direct-edit-generate", {GeneratePresentation, std::move(request)});
+    if (!generated.Succeeded()) co_return Completion::Failure(generated.Error());
+    if (generated.Value().published_artifacts.size() != 1)
+      co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "Direct edit did not return one staged PPTX"});
+    std::string summary = "Presentation updated";
+    if (const auto sit = fields->find("summary"); sit != fields->end()) {
+      if (const auto* text = std::get_if<std::string>(&sit->second.value);
+          text && text->find_first_not_of(" \t\r\n") != std::string::npos) {
+        summary = *text;
+      }
+    }
+    co_return Completion::Success({.summary = std::move(summary), .artifacts = generated.Value().published_artifacts});
+  }
   if (input.artifact_action && input.artifact_action->action == RevisePresentationSlide) {
     const auto& action = *input.artifact_action;
     const auto* fields = std::get_if<JsonValue::Object>(&action.payload.value);

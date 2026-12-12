@@ -247,6 +247,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
             examples/preview/src/code_goal.cpp
             examples/preview/src/design.cpp
             examples/preview/src/design_surface.cpp
+            examples/preview/src/design_to_code.cpp
             examples/preview/src/design_view.cpp
             examples/preview/src/fork_review_view.cpp
             examples/preview/src/conversation_collaboration.cpp
@@ -273,6 +274,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
             examples/preview/src/workspace_evidence.cpp
             examples/preview/src/worktree.cpp
             examples/preview/src/presentation.cpp
+            examples/preview/src/presentation_export.cpp
             examples/preview/src/presentation_scene.cpp
             examples/preview/src/presentation_images.cpp
             examples/preview/src/presentation_tools.cpp
@@ -384,6 +386,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
     add_test(NAME huxerui_agentkit_run_settings_tests COMMAND huxerui_agentkit_preview_tests --run-settings)
     add_test(NAME huxerui_agentkit_settings_transfer_tests COMMAND huxerui_agentkit_preview_tests --settings-transfer)
     add_test(NAME huxerui_agentkit_pdf_documents_tests COMMAND huxerui_agentkit_preview_tests --pdf-documents)
+    add_test(NAME huxerui_agentkit_m3_workflows_tests COMMAND huxerui_agentkit_preview_tests --m3-workflows)
     find_package(Git QUIET)
     if (Git_FOUND AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
         add_test(NAME huxerui_agentkit_worktree_tests COMMAND huxerui_agentkit_preview_tests --worktree)

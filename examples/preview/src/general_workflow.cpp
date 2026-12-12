@@ -380,6 +380,7 @@ kit::Async<kit::RunCompletion> RunGeneral(kit::RunContext run, kit::RunInput inp
   if (input.artifact_action &&
       (input.artifact_action->action == ExportStagedPresentation ||
        input.artifact_action->action == RestylePresentation ||
+       input.artifact_action->action == UpdatePresentationOutline ||
        input.artifact_action->action == RevisePresentationSlide))
     co_return co_await RunPresentation(std::move(run), std::move(input), std::move(checkpoint), std::move(export_directory));
   if (input.goal) {
