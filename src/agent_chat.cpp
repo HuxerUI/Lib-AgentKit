@@ -1,4 +1,4 @@
-#include <huxerui/agentkit.h>
+#include <huxerui/agentkit/chat.h>
 #include <huxerui/clipboard.h>
 #include <huxerui/file_drop.h>
 #include <huxerui/huxerui.h>
@@ -37,6 +37,16 @@ struct SideChatDrafts {
   std::weak_ptr<AgentRuntime> runtime;
   std::vector<std::shared_ptr<SideChatDraft>> entries;
 };
+
+std::vector<std::shared_ptr<SideChatDraft>>& SideChatDraftsFor(const std::shared_ptr<AgentRuntime>& runtime) {
+  static std::vector<SideChatDrafts> cache;
+  std::erase_if(cache, [](const SideChatDrafts& item) { return item.runtime.expired(); });
+  for (auto& item : cache) {
+    if (item.runtime.lock() == runtime) return item.entries;
+  }
+  cache.push_back({runtime, {}});
+  return cache.back().entries;
+}
 
 } // namespace detail
 namespace {
@@ -763,7 +773,7 @@ View ChatActivityHeader(StringVariant status, std::optional<StringVariant> time 
 
 [[huxerui::composable]]
 View ChatExpertGroup(std::vector<RunSnapshot> delegates, const std::set<RunId>& pending_approvals,
-    const decltype(AgentChatOptions::agent_label)& agent_label, std::function<void()> keep_reading) {
+    const decltype(AgentChatLabels::agent)& agent_label, std::function<void()> keep_reading) {
   using namespace huxerui_agentkit::strings;
   const auto expanded = UseState(std::optional<bool>{});
   const bool active = std::ranges::any_of(delegates, [](const auto& child) { return !detail::Terminal(child.state); });
@@ -1145,7 +1155,7 @@ View MessageView(const Message& message, const std::shared_ptr<Conversation>& co
                  const ThemeSpec& theme,
                  Revision access_revision, const std::shared_ptr<const AgentChatLinkHandler>& links,
                  const std::optional<InlineArtifactSummary>& inline_summary,
-                 const decltype(AgentChatOptions::render_block)& render_block, std::optional<View> assistant_avatar,
+                 const decltype(AgentChatRenderers::block)& render_block, std::optional<View> assistant_avatar,
                  bool bubbles, bool narrow, bool delegated) {
   const auto& colors = theme.colors;
   const bool user = message.author == MessageAuthor::User;
@@ -1377,7 +1387,7 @@ View WorkDisclosure(View heading, std::string key, const ThemeSpec& theme, std::
 [[huxerui::composable]]
 View ChatToolStep(ToolCallSnapshot call, std::string label, std::shared_ptr<const Message> anchor,
                   std::shared_ptr<const Message> output,
-                  std::shared_ptr<Conversation> conversation, decltype(AgentChatOptions::render_block) render,
+                  std::shared_ptr<Conversation> conversation, decltype(AgentChatRenderers::block) render,
                   State<std::set<ToolCallId>> opened, std::function<void()> keep_reading, ChatDisclosureRequest disclosure,
                   std::optional<View> approval, bool grouped) {
   const auto theme = UseTheme();
@@ -1687,8 +1697,8 @@ View SideChatContent(std::shared_ptr<const SideChatRequest> request, ViewHandle 
     body.push_back(Text(huxerui_agentkit::strings::ui_selection_access_changed_close_this_side_chat));
   } else if (opened) {
     AgentChatOptions options;
-    options.draft = question;
-    options.composer_focus = question_focus;
+    options.composer.draft = question;
+    options.composer.focus = question_focus;
     const auto bring_back = [draft = request->draft, close, returned, selection_visible](AgentChatCitation reply) {
       if (!selection_visible()) return;
       auto sources = draft.Get();
@@ -1741,11 +1751,7 @@ void OpenSideChat(const DialogHandle& dialogs, std::shared_ptr<AgentChatSelectio
   const auto current = origin.conversation->Snapshot();
   if (!current || current->access_revision != origin.access_revision) return;
   const auto& source = current->summary.id;
-  if (!service->side_chats || service->side_chats->runtime.lock() != service->runtime) {
-    service->side_chats = std::make_shared<detail::SideChatDrafts>();
-    service->side_chats->runtime = service->runtime;
-  }
-  auto& entries = service->side_chats->entries;
+  auto& entries = detail::SideChatDraftsFor(service->runtime);
   auto found = std::ranges::find_if(entries, [&](const auto& side) {
     return side->session == source && side->sources == selected.slices;
   });
@@ -2256,9 +2262,9 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   };
   const auto follow_sent_message = UseState(std::optional<Sequence>{});
   const auto local_draft = UseState(TextEditingValue::FromText({}));
-  const auto draft = options.draft.value_or(local_draft);
+  const auto draft = options.composer.draft.value_or(local_draft);
   const auto artifact_review = UseState(std::shared_ptr<const ArtifactPreview>{});
-  const auto review_loading = UseState(options.review_only && options.review_request.has_value());
+  const auto review_loading = UseState(options.navigation.review_only && options.navigation.review_request.has_value());
   const auto review_ticket = UseState(std::uint64_t{0});
   const auto review_approval = UseState(std::optional<AgentChatApprovalRef>{});
   const auto review_origin = UseState(std::optional<ViewHandle>{});
@@ -2266,7 +2272,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   const auto return_focus = UseState(std::optional<ViewHandle>{});
   const auto focus_after_restore = UseState(false);
   const auto local_composer_focus = UseViewHandle();
-  const auto composer_focus = options.composer_focus.value_or(local_composer_focus);
+  const auto composer_focus = options.composer.focus.value_or(local_composer_focus);
   const auto composer_anchor = UseViewHandle();
   const auto handled_review = UseState(std::optional<AgentChatReviewRequest>{});
   const auto focused_interaction = UseState(std::optional<InteractionId>{});
@@ -2291,11 +2297,11 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   const auto range_anchor = UseState(std::optional<SourceSlice>{});
   const auto selection_focus = UseState(std::optional<SourceSlice>{});
   const auto local_sources = UseState(AgentChatDraftSources{});
-  const auto draft_sources = options.draft_sources.value_or(local_sources);
+  const auto draft_sources = options.composer.sources.value_or(local_sources);
   const auto local_references = UseState(std::vector<QueuedDraftReference>{});
-  const auto recovered = options.recovered_references.value_or(local_references);
+  const auto recovered = options.composer.recovered_references.value_or(local_references);
   const auto local_skills = UseState(std::vector<SkillRef>{});
-  const auto draft_skills = options.draft_skills.value_or(local_skills);
+  const auto draft_skills = options.composer.skills.value_or(local_skills);
   const auto recovering = UseState(false);
   const auto focus_cited_draft = [selection, range_anchor, focus_after_restore] {
     selection = std::nullopt;
@@ -2316,7 +2322,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
       }));
   const auto observed_quote = draft_sources->quote;
   const auto observed_conclusion = draft_sources->conclusion;
-  Lifecycle([close_review, reviewed = artifact_review.Get(), review_only = options.review_only,
+  Lifecycle([close_review, reviewed = artifact_review.Get(), review_only = options.navigation.review_only,
       focus_cited_draft, observed_quote, observed_conclusion] {
     if (reviewed && !review_only && (observed_quote || observed_conclusion)) {
       close_review();
@@ -2348,10 +2354,10 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
     snapshot = conversation ? conversation->Snapshot() : std::shared_ptr<const SessionSnapshot>{};
   }, conversation);
 
-  const bool review_only = options.review_only;
+  const bool review_only = options.navigation.review_only;
   const bool track_history = part != ChatPart::Composer;
-  const auto requested_history = review_only && options.review_request && options.review_request->history_first
-      ? std::optional{SessionHistoryWindow{*options.review_request->history_first}}
+  const auto requested_history = review_only && options.navigation.review_request && options.navigation.review_request->history_first
+      ? std::optional{SessionHistoryWindow{*options.navigation.review_request->history_first}}
       : history_owner.Get() == conversation ? history_window.Get() : std::nullopt;
   const auto activity_access = track_history && layout_style.show_run_activity && !review_only && snapshot.Get()
       ? std::optional{snapshot.Get()->access_revision} : std::nullopt;
@@ -2443,7 +2449,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   }, conversation, requested_history, review_only);
 
   const OpenArtifactReview open_artifact = [conversation, tasks, snapshot, error, artifact_review, review_ticket, review_loading,
-      review_approval, review_origin, review_message, review_only, custom_review = options.open_artifact_review](
+      review_approval, review_origin, review_message, review_only, custom_review = options.navigation.open_artifact_review](
           ArtifactRef ref, std::optional<AgentChatApprovalRef> approval, std::optional<ViewHandle> origin,
           std::optional<ArtifactMessagePosition> message) {
     const auto ticket = review_ticket.Get() + 1;
@@ -2468,7 +2474,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
       artifact_review = std::make_shared<const ArtifactPreview>(std::move(preview).Value());
     });
   };
-  const auto review_request = options.review_request;
+  const auto review_request = options.navigation.review_request;
   const bool review_history_ready = !review_only || !review_request || !review_request->history_first || history_initialized.Get();
   Lifecycle([conversation, review_request, handled_review, open_artifact, review_history_ready] {
     if (conversation && review_request && review_history_ready && handled_review.Get() != review_request) {
@@ -2477,7 +2483,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
     }
   }, conversation, review_request, review_history_ready);
 
-  const auto interaction_request = options.interaction_request;
+  const auto interaction_request = options.navigation.interaction_request;
   Lifecycle([interaction_request, focused_interaction, artifact_review, review_ticket, review_loading, error] {
     focused_interaction = interaction_request ? std::optional{interaction_request->interaction} : std::nullopt;
     if (interaction_request) {
@@ -2511,7 +2517,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
     draft_sources = std::move(sources);
   }, reset_send_as_new);
   const auto current = history_owner.Get() == conversation ? snapshot.Get() : std::shared_ptr<const SessionSnapshot>{};
-  if (!current && !options.review_only) return Text(error->empty() ? StringVariant{huxerui_agentkit::strings::ui_opening_conversation} : StringVariant{error.Get()});
+  if (!current && !options.navigation.review_only) return Text(error->empty() ? StringVariant{huxerui_agentkit::strings::ui_opening_conversation} : StringVariant{error.Get()});
   const auto detached_status = [&](StringVariant message) -> View {
     return Column{Text(std::move(message), TextRole::Label)}
         .With(Grow(), Padding(24.0F), Spacing(12.0F), Background(theme.colors.surface));
@@ -2558,7 +2564,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   };
   const auto send = [tasks, conversation, draft, error, sending, stopping, enqueue, active, draft_sources, recovered, has_input,
                      follow_sent_message, sequence = current->through_sequence, follow = layout_style.chat_bubbles && !side_chat,
-                     controls = options.run_controls, draft_skills] {
+                     controls = options.composer.run_controls, draft_skills] {
     if (stopping || sending.Get() || !has_input() || draft->composition ||
         std::ranges::any_of(recovered.Get(), [](const auto& entry) { return !entry.reference; })) return;
     const auto input = draft.Get();
@@ -2649,7 +2655,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
      ready_selection ? selected->toolbar_anchor : std::nullopt,
      ready_selection ? selected->range : std::nullopt);
   const std::size_t earlier = current->older_history && !current->messages.empty() ? 1 : 0;
-  const auto return_to_chat = [close_review, review_origin, return_focus, page = options.page, focused_interaction] {
+  const auto return_to_chat = [close_review, review_origin, return_focus, page = options.navigation.page, focused_interaction] {
     close_review();
     if (page) {
       const auto interaction = focused_interaction.Get();
@@ -2664,7 +2670,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   std::optional<InlineArtifactSummary> inline_summary;
   std::optional<std::size_t> summary_scroll;
   if (reviewed && reviewed->access_revision == current->access_revision && ShowsArtifact(*current, reviewed->artifact)) {
-    if (options.render_artifact) review_body = options.render_artifact(*reviewed, conversation, draft_sources);
+    if (options.renderers.artifact) review_body = options.renderers.artifact(*reviewed, conversation, draft_sources);
     if (!review_body) {
       const auto generic_preview = [&] {
         std::vector<View> details;
@@ -2689,7 +2695,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
             break;
           }
         }
-        auto summary = options.render_artifact_summary ? options.render_artifact_summary(*reviewed, conversation) : std::nullopt;
+        auto summary = options.renderers.artifact_summary ? options.renderers.artifact_summary(*reviewed, conversation) : std::nullopt;
         if (!summary) summary = ScrollView(generic_preview()).With(Frame{.max_height = 180.0F}, ScrollBar());
         std::vector<View> header;
         if (!position) header.push_back(Text(reviewed->name + " v" + std::to_string(reviewed->artifact.version), TextRole::Label));
@@ -2708,9 +2714,8 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   // Project tool events against the message snapshot from the same committed position.
   const bool matching_events = activity_access && feed && feed->conversation == conversation &&
       feed->access == *activity_access && feed->through == current->event_sequence;
-  const auto inline_tools = UseEnvironment<AgentChatInlineToolUpdates>();
   const auto activity = activity_access ? std::make_shared<const ChatActivityRows>(
-      ActivityRows(*current, matching_events ? feed.get() : nullptr, layout_style.chat_bubbles, inline_tools.tools)) : nullptr;
+      ActivityRows(*current, matching_events ? feed.get() : nullptr, layout_style.chat_bubbles, layout_style.inline_tool_updates)) : nullptr;
   const auto count = (activity ? activity->history.size() : current->messages.size()) + earlier;
   const auto request = history_scroll.Get();
   std::optional<std::size_t> scroll_item;
@@ -2755,12 +2760,12 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   auto history = VirtualList(count,
       [conversation, open_artifact, selection, selection_enabled, side_chat, current, snapshot, range_anchor, earlier,
        opened_steps, opened_groups, disclosure, tasks, error, history_controller, keep_reading, focused_request = focused_interaction.Get(),
-       attachment_label = options.review_attachment_label,
+       attachment_label = options.labels.review_attachment,
        history_loading, history_window, loading = history_loading.Get(), theme, action_style, restore,
        vacant, recovering, regenerate_source, sending, history_owner, reply_toolbar,
-       agent_label = options.agent_label, avatar_for, links, selected, draft_sources, selection_focus, focus_cited_draft,
-       inline_summary = std::move(inline_summary), render_block = options.render_block,
-       activity, host_selection = options.selection.has_value(), tool_label = options.tool_label, bubbles = layout_style.chat_bubbles, narrow = compact || side_chat](std::size_t index) -> View {
+       agent_label = options.labels.agent, avatar_for, links, selected, draft_sources, selection_focus, focus_cited_draft,
+       inline_summary = std::move(inline_summary), render_block = options.renderers.block,
+       activity, host_selection = options.selection.has_value(), tool_label = options.labels.tool, bubbles = layout_style.chat_bubbles, narrow = compact || side_chat](std::size_t index) -> View {
     if (earlier && index == 0) {
       return ProvideEnvironment(action_style, Button(loading ? huxerui_agentkit::strings::ui_loading_earlier_messages : huxerui_agentkit::strings::ui_load_earlier_messages)
           .OnClick([history_window, history_loading, boundary = current->messages.front().sequence] {
@@ -2802,7 +2807,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
       const auto run = run_id ? std::ranges::find(current->runs, *run_id, &RunSnapshot::id) : current->runs.end();
       if (run == current->runs.end()) return ChatAvatar(MessageAuthor::Agent, {}, theme.colors);
       return ChatAvatar(MessageAuthor::Agent, agent_label ? agent_label(run->agent) : std::string{}, theme.colors,
-          avatar_for ? (*avatar_for)(run->model, theme.colors.on_surface) : std::nullopt);
+          avatar_for && avatar_for->render ? avatar_for->render(run->model, theme.colors.on_surface) : std::nullopt);
     };
     const auto make_message = [&](const Message& displayed) {
       return MessageView(displayed, conversation, open_artifact, selection,
@@ -2904,8 +2909,8 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
         };
       }
       std::optional<View> reply_actions;
-      if (reply_toolbar && turn.run.state == RunState::Succeeded && turn.last_reply) {
-        reply_actions = (*reply_toolbar)(std::shared_ptr<const Message>(current, &current->messages[*turn.last_reply]),
+      if (reply_toolbar && reply_toolbar->render && turn.run.state == RunState::Succeeded && turn.last_reply) {
+        reply_actions = reply_toolbar->render(std::shared_ptr<const Message>(current, &current->messages[*turn.last_reply]),
             std::exchange(regenerate, {}));
       }
       auto details = ChatRunActivity(turn.run, turn.waits_for_approval, keep_reading, std::move(show_changes),
@@ -2976,7 +2981,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
           const auto index = static_cast<std::size_t>(selected - attachments.begin());
           std::vector<TabItem> tabs;
           for (std::size_t i = 0; i < attachments.size(); ++i) {
-            auto label = options.review_attachment_label ? options.review_attachment_label(*plan, attachments[i]) : std::string{};
+            auto label = options.labels.review_attachment ? options.labels.review_attachment(*plan, attachments[i]) : std::string{};
             if (label.empty()) label = "Attachment " + std::to_string(i + 1);
             tabs.push_back(TabItem(std::move(label)).Enabled(!review_loading.Get()));
           }
@@ -3000,10 +3005,10 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
     if (!error->empty()) details.push_back(Text(error.Get(), TextRole::Label));
     review_page = review_surface(std::move(details), "artifact-review-content");
   }
-  Lifecycle([binding = options.page, active_page] {
+  Lifecycle([binding = options.navigation.page, active_page] {
     if (binding) *binding = active_page;
   }, active_page);
-  if (options.review_only) {
+  if (options.navigation.review_only) {
     if (review_page) return std::move(*review_page);
     return detached_status(!error->empty() ? error.Get() : review_loading.Get() ? UseString(huxerui_agentkit::strings::ui_opening_review) : UseString(huxerui_agentkit::strings::ui_artifact_unavailable));
   }
@@ -3025,17 +3030,17 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   const auto render_request = [&](const InteractionSnapshot& interaction, bool focused) -> std::optional<View> {
     if (std::holds_alternative<ToolApproval>(interaction.body) || std::holds_alternative<OperationApproval>(interaction.body))
       return PendingApprovalView(interaction, conversation, tasks, error, *current, open_artifact, action_style, theme.colors,
-          options.review_attachment_label)
+          options.labels.review_attachment)
           .Key(interaction.id.value);
-    if (options.render_form) {
-      if (auto form = options.render_form(interaction, conversation)) return std::move(*form).Key(interaction.id.value);
+    if (options.renderers.form) {
+      if (auto form = options.renderers.form(interaction, conversation)) return std::move(*form).Key(interaction.id.value);
     }
     if (focused) return PendingFormView(interaction, conversation, error).Key(interaction.id.value);
     return {};
   };
   std::set<RunId> last_run_tree;
   const auto role_label = [&](const AgentRef& agent) {
-    auto label = options.agent_label ? options.agent_label(agent) : std::string{};
+    auto label = options.labels.agent ? options.labels.agent(agent) : std::string{};
     return label.empty() ? agent.id.value : label;
   };
   if (last_root != current->runs.rend()) {
@@ -3192,17 +3197,17 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   composer.push_back(ChatComposerInput(draft, composer_focus, composer_focused,
       side_chat ? huxerui_agentkit::strings::ui_ask_a_follow_up : huxerui_agentkit::strings::ui_send_a_message,
       side_chat ? "side-chat-composer" : "composer", send, true, side_chat,
-      options.attachment_import, draft_sources, [error](std::string msg) { error = std::move(msg); })
+      options.composer.attachment_import, draft_sources, [error](std::string msg) { error = std::move(msg); })
       .Key("chat-composer-editor"));
   std::optional<View> run_controls;
   const bool stable_toolbar = layout_style.chat_bubbles && !side_chat;
-  if (options.run_controls && options.run_controls->render) {
+  if (options.composer.run_controls && options.composer.run_controls->render) {
     std::optional<RunStartBinding> binding;
     if (active) {
       const auto run = std::ranges::find(current->runs, *active, &RunSnapshot::id);
       if (run != current->runs.end()) binding = RunStartBinding{run->model, run->execution_profile};
     }
-    auto controls = options.run_controls->render(current->summary, binding);
+    auto controls = options.composer.run_controls->render(current->summary, binding);
     run_controls = stable_toolbar ? ProvideEnvironment(AgentChatComposerAnchor{composer_anchor}, std::move(controls))
                                   : std::move(controls);
   }
@@ -3258,7 +3263,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
           (*bring_back)(selected);
         }).Key(returning_selection ? "side-chat-return-selection" : "side-chat-return-reply")));
   }
-  const auto selected_model = options.run_controls ? options.run_controls->next->model : std::nullopt;
+  const auto selected_model = options.composer.run_controls ? options.composer.run_controls->next->model : std::nullopt;
   std::optional<View> context_indicator;
   if (auto context = ComposerContextUsage(*current, selected_model)) {
     auto indicator = ComposerContextIndicator(*context, theme.colors);
@@ -3283,13 +3288,13 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   }.With(Spacing(6.0F), CrossAlign(CrossAxisAlignment::Center)).Key("agent-chat-toolbar"));
   if (current->summary.queued_inputs)
     notices.push_back(Text(StringVariant::Format(huxerui_agentkit::strings::ui_0_queued, current->summary.queued_inputs), TextRole::Label));
-  if (options.run_controls && options.run_controls->describe) {
+  if (options.composer.run_controls && options.composer.run_controls->describe) {
     std::vector<View> queue_rows;
     for (const auto& item : current->queue) {
       const auto* input = std::get_if<SendInput>(&item.input);
       if (!input || !item.user_start || (item.state != QueueItemState::Queued && item.state != QueueItemState::Rejected)) continue;
       const bool rejected = item.state == QueueItemState::Rejected;
-      auto detail = options.run_controls->describe(*item.user_start);
+      auto detail = options.composer.run_controls->describe(*item.user_start);
       if (rejected && item.reason) detail += "\n" + item.reason->message;
       auto button = rejected ? Button(huxerui_agentkit::strings::ui_edit_queued_input).OnClick([restore, id = item.id] { restore(id); })
           .With(Enabled(vacant() && !recovering.Get())) : Button(huxerui_agentkit::strings::ui_withdraw).OnClick([tasks, conversation, error, id = item.id] {
@@ -3321,8 +3326,8 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
       drop_hover.Get())
       .With(composer_anchor);
   const auto attach_drop = [&](View target) -> View {
-    if (!options.attachment_import || !options.attachment_import->import_files) return target;
-    auto import_files = options.attachment_import->import_files;
+    if (!options.composer.attachment_import || !options.composer.attachment_import->import_files) return target;
+    auto import_files = options.composer.attachment_import->import_files;
     return std::move(target)
         .With(FileDropTarget::Accepts({.allows_multiple = true}))
         .On<FileDropEvents::Entered>([drop_hover](const FileDropOffer&, const FileDropEvent&) { drop_hover = true; })
@@ -3389,7 +3394,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
     if (!error->empty()) request.push_back(Text(error.Get(), TextRole::Label));
     request_page = review_surface(std::move(request), "interaction-review-content");
   }
-  if (options.page && options.page->Get() != active_page) {
+  if (options.navigation.page && options.navigation.page->Get() != active_page) {
     review_page.reset();
     request_page.reset();
   }
@@ -3406,13 +3411,8 @@ View AgentChatMessages(std::shared_ptr<Conversation> conversation, std::optional
   return ConversationChatView(std::move(conversation), {.selection = std::move(selection)}, ChatPart::Messages);
 }
 
-View AgentChatComposer(std::shared_ptr<Conversation> conversation, State<TextEditingValue> draft,
-                       std::optional<State<AgentChatDraftSources>> sources, std::optional<ViewHandle> focus,
-                       std::optional<AgentChatRunControls> run_controls,
-                       std::optional<AgentChatAttachmentImport> attachment_import) {
-  return ConversationChatView(std::move(conversation), {.draft_sources = std::move(sources), .draft = draft,
-      .run_controls = std::move(run_controls), .composer_focus = std::move(focus),
-      .attachment_import = std::move(attachment_import)}, ChatPart::Composer);
+View AgentChatComposer(std::shared_ptr<Conversation> conversation, AgentChatComposerOptions options) {
+  return ConversationChatView(std::move(conversation), {.composer = std::move(options)}, ChatPart::Composer);
 }
 
 } // namespace huxerui::agentkit

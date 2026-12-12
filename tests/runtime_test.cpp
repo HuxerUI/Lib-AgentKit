@@ -551,7 +551,7 @@ void VerifyContentApplication() {
   Application application{
       []() -> View {
         if (auto state = UseService<VisibleConversation>(); state && state->Get()) {
-          return AgentChat(state->Get(), {.render_block = [show_legend = *UseService<ShowLegend>()](
+          return AgentChat(state->Get(), {.renderers = {.block = [show_legend = *UseService<ShowLegend>()](
               const Message& message, const ContentBlock& block, std::shared_ptr<Conversation> conversation) -> std::optional<View> {
             const auto* card = std::get_if<CustomBlock>(&block.body);
             if (!card || card->type != chart_type) return {};
@@ -568,7 +568,7 @@ void VerifyContentApplication() {
                   });
                 }),
                 Text(show_legend.Get() ? "Operations: " + std::to_string(count) : "Operations hidden")};
-          }});
+          }}});
         }
         return Text("Opening a report");
       }, {.application_hooks = {[&](ApplicationContext& context) {
