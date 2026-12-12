@@ -7,6 +7,7 @@
 #include "code_tests.h"
 #include "code_goal.h"
 #include "code_workflow.h"
+#include "command_allowlist.h"
 #include "conversation_collaboration.h"
 #include "design.h"
 #include "design_surface.h"
@@ -26,6 +27,7 @@
 #include "release_workflow.h"
 #include "release_skill.h"
 #include "report_chart.h"
+#include "report_document.h"
 #include "reply_actions.h"
 #include "side_chat.h"
 #include "chat_chrome.h"
@@ -1433,6 +1435,7 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
                                               bool review_user_comparisons, bool can_add_models,
                                               std::weak_ptr<PreviewService> host) {
   const auto designs = files.staging.Parent()->Child("designs");
+  const auto reports = files.staging.Parent()->Child("reports");
   const auto evidence = files.staging.Parent()->Child("workspace-evidence");
   const auto local_pages = evidence.Child("local-pages");
   const auto selectable = [&settings](const kit::ModelRegistration& model) { return !settings->IsRetired(model.ref.id); };
@@ -1511,17 +1514,32 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
         if (request.capability != kit::Capability::ExecuteTool || !request.invocation)
           co_return Result::Success({AccessDecision::Allow, {}});
         const auto& call = *request.invocation;
+        const auto command_arg = [&]() -> std::string_view {
+          const auto* obj = std::get_if<kit::JsonValue::Object>(&call.arguments.value);
+          if (!obj) return {};
+          const auto it = obj->find("command");
+          if (it == obj->end()) return {};
+          const auto* text = std::get_if<std::string>(&it->second.value);
+          return text ? std::string_view(*text) : std::string_view{};
+        };
 #ifdef _WIN32
-        if (agentkit_preview::IsSshWorkspaceMutation(tool))
-          co_return Result::Success(agentkit_preview::RouteToolReview(request, permissions->mode, true));
+        if (agentkit_preview::IsSshWorkspaceMutation(tool)) {
+          const bool safe_ssh = tool == agentkit_preview::RunSshCommand &&
+              agentkit_preview::IsSafeAllowlistedCommand(command_arg(), permissions->command_allowlist);
+          co_return Result::Success(agentkit_preview::RouteToolReview(request, permissions->mode, !safe_ssh));
+        }
 #endif
+        const bool safe_shell = tool == agentkit_preview::RunPowerShell &&
+            agentkit_preview::IsSafeAllowlistedCommand(command_arg(), permissions->command_allowlist);
         const bool needs_approval = agentkit_preview::IsLocalFileTool(tool)
             ? local_files->NeedsApproval(call, *permissions, workspace ? workspace->NativeFolder() : std::nullopt) :
+            !safe_shell &&
             tool != agentkit_preview::CollaborationActivity &&
             tool != agentkit_preview::UpdateRunPlan &&
             tool != agentkit_preview::LookupWorkspaceIndex &&
             tool != agentkit_preview::SaveUserMemory &&
             tool != agentkit_preview::DeleteUserMemory &&
+            tool != agentkit_preview::PublishReportDocument &&
             tool != agentkit_preview::GeneratePresentation && tool != agentkit_preview::ReadCodeFiles && !workspace_read &&
             tool != agentkit_preview::ReadDesign && tool != agentkit_preview::PublishDesign &&
             tool != agentkit_preview::ReadReport && tool != agentkit_preview::PrepareReleaseOutline &&
@@ -1574,9 +1592,10 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
           co_return co_await agentkit_preview::VerifyCodeGoal(runtime_ref->lock(), *workspaces, std::move(request));
         co_return co_await agentkit_preview::VerifyWorkspaceRelease(runtime_ref->lock(), workspaces, files, std::move(request));
       },
-      .artifact_store = agentkit_preview::WithLocalPages(agentkit_preview::WithAttachmentImports(agentkit_preview::WithWorkspaceEvidence(
-          agentkit_preview::WithDesignArtifacts(agentkit_preview::PresentationArtifactStore(files), designs), evidence),
-          std::move(attachments)), local_pages),
+      .artifact_store = agentkit_preview::WithReportDocumentArtifacts(
+          agentkit_preview::WithLocalPages(agentkit_preview::WithAttachmentImports(agentkit_preview::WithWorkspaceEvidence(
+              agentkit_preview::WithDesignArtifacts(agentkit_preview::PresentationArtifactStore(files), designs), evidence),
+              std::move(attachments)), local_pages), reports),
       .changes = agentkit_preview::WithDesignChanges(
           agentkit_preview::WithCodeChanges(agentkit_preview::PresentationChanges(files, runtime_ref), evidence, workspaces, runtime_ref),
           designs, runtime_ref),
@@ -1751,6 +1770,7 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
       }}));
   Require(agentkit_preview::RegisterGeneralTools(registered));
   Require(agentkit_preview::RegisterReportChart(registered, files.exports));
+  Require(agentkit_preview::RegisterReportDocumentTools(registered, reports));
   Require(registered->RegisterSkillSource(agentkit_preview::PreviewSkills, agentkit_preview::MakePreviewSkills()));
   std::vector<kit::ContentTypeRef> presentation_content;
 #ifdef __EMSCRIPTEN__
@@ -3789,6 +3809,7 @@ View PreviewShell() {
         if (tool.id == LookupWorkspaceIndex) return resources->GetString(::app::strings::ui_activity_lookup_index);
         if (tool.id == SaveUserMemory) return resources->GetString(::app::strings::ui_activity_save_memory);
         if (tool.id == DeleteUserMemory) return resources->GetString(::app::strings::ui_activity_delete_memory);
+        if (tool.id == PublishReportDocument) return resources->GetString(::app::strings::ui_activity_publish_report);
         if (const auto label = LocalFileToolLabel(tool.id)) return resources->GetString(*label);
         if (const auto label = agentkit_preview::HostToolLabel(tool.id)) return resources->GetString(*label);
 #ifdef _WIN32

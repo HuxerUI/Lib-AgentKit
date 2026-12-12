@@ -8,8 +8,11 @@
 #include <huxerui/task.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdlib>
 #include <memory>
+#include <mutex>
 #include <ranges>
 #include <string_view>
 
@@ -376,9 +379,49 @@ struct ProcessResult {
   bool truncated;
 };
 
+struct LiveProcessStream {
+  std::mutex mutex;
+  std::string tail;
+  std::uint64_t seq = 0;
+  std::atomic<bool> done{false};
+};
+
+std::string FormatStreamingTail(std::string_view out_text, std::string_view err_text) {
+  std::string combined;
+  if (!out_text.empty()) combined.append(out_text);
+  if (!err_text.empty()) {
+    if (!combined.empty() && combined.back() != '\n') combined.push_back('\n');
+    combined.append(err_text);
+  }
+  combined = CleanText(std::move(combined));
+  if (combined.empty()) return {};
+  constexpr std::size_t kMaxBytes = 2400;
+  constexpr std::size_t kMaxLines = 16;
+  std::size_t start = 0;
+  if (combined.size() > kMaxBytes) {
+    start = combined.size() - kMaxBytes;
+    while (start < combined.size() && (static_cast<unsigned char>(combined[start]) & 0xC0) == 0x80) ++start;
+    const auto nl = combined.find('\n', start);
+    if (nl != std::string::npos && nl + 1 < combined.size()) start = nl + 1;
+  }
+  std::size_t lines = 0;
+  std::size_t pos = combined.size();
+  while (pos > start) {
+    const auto nl = combined.rfind('\n', pos - 1);
+    if (nl == std::string::npos || nl < start) break;
+    ++lines;
+    if (lines >= kMaxLines) {
+      start = nl + 1;
+      break;
+    }
+    pos = nl;
+  }
+  return combined.substr(start);
+}
+
 kit::AgentResult<ProcessResult> RunNativeProcess(const fs::path& executable, std::wstring line, const std::wstring& directory,
     std::chrono::seconds timeout, const std::function<bool()>& stopped, std::string_view stdin_bytes = {},
-    std::size_t output_limit = 16 << 10) {
+    std::size_t output_limit = 16 << 10, std::shared_ptr<LiveProcessStream> live = {}) {
   const auto failed = [](std::string message) { return Fail<ProcessResult>(kit::ErrorCode::ProviderFailure, std::move(message)); };
   const auto unknown = [](std::string message) { return Fail<ProcessResult>(kit::ErrorCode::ResultUnknown, std::move(message)); };
   const auto cancelled = [] { return Fail<ProcessResult>(kit::ErrorCode::AlreadyClosed, "The process was cancelled before dispatch"); };
@@ -432,10 +475,26 @@ kit::AgentResult<ProcessResult> RunNativeProcess(const fs::path& executable, std
     return failed("Could not resume the process");
 
   const auto deadline = std::chrono::steady_clock::now() + timeout;
+  auto last_emit = std::chrono::steady_clock::now() - std::chrono::milliseconds(200);
+  std::size_t last_seen_bytes = 0;
   for (;;) {
     if (stopped() || std::chrono::steady_clock::now() >= deadline)
       return unknown("The process stopped before completion. Check its effects before retrying.");
     if (!output.Drain(output_limit) || !errors.Drain(16 << 10)) return unknown("Could not read the process streams");
+    if (live) {
+      const std::size_t seen = output.text.size() + errors.text.size();
+      const auto now = std::chrono::steady_clock::now();
+      if (seen != last_seen_bytes && now - last_emit >= std::chrono::milliseconds(120)) {
+        last_seen_bytes = seen;
+        last_emit = now;
+        auto tail = FormatStreamingTail(output.text, errors.text);
+        if (!tail.empty()) {
+          std::scoped_lock lock(live->mutex);
+          live->tail = std::move(tail);
+          ++live->seq;
+        }
+      }
+    }
     const auto wait = WaitForSingleObject(child.value, 15);
     if (wait == WAIT_OBJECT_0) break;
     if (wait != WAIT_TIMEOUT) return unknown("Could not confirm process completion");
@@ -456,7 +515,12 @@ Execution ProcessFailure(const kit::AgentError& error) {
       ProcessError(error.message, error.code == kit::ErrorCode::ResultUnknown);
 }
 
-Execution ExecutePowerShell(Json plan, std::stop_token stop, std::shared_ptr<LocalFileAccess> access) {
+Execution ExecutePowerShell(Json plan, std::stop_token stop, std::shared_ptr<LocalFileAccess> access,
+    std::shared_ptr<LiveProcessStream> live) {
+  struct DoneGuard {
+    std::shared_ptr<LiveProcessStream> stream;
+    ~DoneGuard() { if (stream) stream->done.store(true, std::memory_order_release); }
+  } done_guard{live};
   const auto revision = plan.at("revision").get<std::string>();
   const auto stopped = [&] { return Interrupted(*access, revision, stop); };
   if (stopped()) return Cancelled();
@@ -475,7 +539,7 @@ Execution ExecutePowerShell(Json plan, std::stop_token stop, std::shared_ptr<Loc
   auto line = PowerShellCommand(*executable, plan.at("command").get<std::string>());
   if (line.empty()) return ProcessError("Could not encode the PowerShell command", false);
   auto executed = RunNativeProcess(*executable, std::move(line), Wide(folder),
-      std::chrono::seconds(plan.at("timeout_seconds").get<int>()), stopped);
+      std::chrono::seconds(plan.at("timeout_seconds").get<int>()), stopped, {}, 16 << 10, live);
   if (!executed.Succeeded()) return ProcessFailure(executed.Error());
   auto [code, stdout_text, stderr_text, truncated] = std::move(executed).Value();
   const auto summary = "PowerShell exited with code " + std::to_string(code);
@@ -614,7 +678,31 @@ kit::AgentResult<void> RegisterHostTools(const std::shared_ptr<kit::AgentRuntime
       },
       .execute = [access](kit::ToolContext context, kit::PreparedToolCall call) -> kit::Async<kit::ToolExecutionResult> {
         auto data = EncodeJson(call.change.execution_data);
-        co_return co_await huxerui::RunWorker(ExecutePowerShell, std::move(data), context.StopToken(), access);
+        auto live = std::make_shared<LiveProcessStream>();
+        std::optional<huxerui::TaskHandle> pump;
+        try {
+          pump = huxerui::UseApplicationTaskScope().Launch([context, live]() mutable -> huxerui::Task<void> {
+            std::uint64_t published = 0;
+            while (!live->done.load(std::memory_order_acquire) && !context.StopToken().stop_requested()) {
+              co_await huxerui::Delay(std::chrono::milliseconds(150));
+              if (live->done.load(std::memory_order_acquire) || context.StopToken().stop_requested()) break;
+              std::string snapshot;
+              {
+                std::scoped_lock lock(live->mutex);
+                if (live->seq != published) {
+                  published = live->seq;
+                  snapshot = live->tail;
+                }
+              }
+              if (!snapshot.empty()) static_cast<void>(context.ReportProgress(std::move(snapshot)));
+            }
+          });
+        } catch (const std::logic_error&) {
+        }
+        auto result = co_await huxerui::RunWorker(ExecutePowerShell, std::move(data), context.StopToken(), access, live);
+        live->done.store(true, std::memory_order_release);
+        if (pump) pump->Cancel();
+        co_return result;
       }});
   if (!shell.Succeeded()) return shell;
   return RegisterWebTools(runtime, std::move(access), std::move(search));

@@ -9,6 +9,7 @@
 #include "presentation_tools.h"
 #include "presentation_workflow.h"
 #include "preview_theme.h"
+#include "report_document.h"
 #include "workspace_evidence.h"
 
 #include <huxerui/huxerui.h>
@@ -1938,12 +1939,14 @@ kit::Async<std::shared_ptr<kit::Conversation>> OpenPresentationReviewAsync(
   auto deck = co_await runtime->Artifacts().ReadAsync(target.deck);
   if (!deck.Succeeded()) co_return Result::Failure(deck.Error());
   const auto view = opened.Value()->Snapshot();
-  if (!view || deck.Value().session != target.session || deck.Value().metadata.type != "presentation/pptx" ||
+  const bool is_deck = deck.Value().metadata.type == "presentation/pptx";
+  const bool is_report = deck.Value().metadata.type == ReportDocumentArtifactType;
+  if (!view || deck.Value().session != target.session || (!is_deck && !is_report) ||
       std::ranges::find(view->artifacts, target.deck) == view->artifacts.end() ||
       (target.part && std::ranges::find(deck.Value().parts, *target.part, &kit::ArtifactPart::id) == deck.Value().parts.end())) {
     co_return Result::Failure({.code = kit::ErrorCode::NotFound, .message = "The selected presentation or slide is unavailable"});
   }
-  if (HasLaterVersion(*view, target.deck))
+  if (is_deck && HasLaterVersion(*view, target.deck))
     co_return Result::Failure({.code = kit::ErrorCode::Conflict, .message = "The presentation was revised. Refresh the affected slides."});
   co_return opened;
 }
@@ -2380,11 +2383,18 @@ void ConfigurePreviewArtifactReview(kit::AgentChatOptions& options, std::shared_
     options.renderers.block = [runtime, pages, open, fallback = options.renderers.block](const kit::Message& message,
         const kit::ContentBlock& block, std::shared_ptr<kit::Conversation> session) -> std::optional<View> {
       const auto* artifact = std::get_if<kit::ArtifactBlock>(&block.body);
-      if (!artifact || !artifact->artifact.id.value.starts_with("presentation:") || message.author == kit::MessageAuthor::User)
+      if (!artifact || message.author == kit::MessageAuthor::User)
         return fallback ? fallback(message, block, std::move(session)) : std::nullopt;
       const auto snapshot = session->Snapshot();
-      if (!snapshot || std::ranges::find(snapshot->artifacts, artifact->artifact) == snapshot->artifacts.end() ||
-          HasLaterVersion(*snapshot, artifact->artifact))
+      if (!snapshot || std::ranges::find(snapshot->artifacts, artifact->artifact) == snapshot->artifacts.end())
+        return fallback ? fallback(message, block, std::move(session)) : std::nullopt;
+      if (IsReportDocumentArtifact(artifact->artifact)) {
+        return RenderReportDocumentInline(artifact->artifact, runtime, snapshot->access_revision,
+            [open, session_id = snapshot->summary.id, ref = artifact->artifact] {
+              open({session_id, ref, {}});
+            });
+      }
+      if (!artifact->artifact.id.value.starts_with("presentation:") || HasLaterVersion(*snapshot, artifact->artifact))
         return fallback ? fallback(message, block, std::move(session)) : std::nullopt;
       return InlinePresentation(snapshot->summary.id, artifact->artifact, std::move(session), runtime, snapshot->access_revision, pages, open);
     };
@@ -2393,6 +2403,7 @@ void ConfigurePreviewArtifactReview(kit::AgentChatOptions& options, std::shared_
       const kit::ArtifactPreview& preview, std::shared_ptr<kit::Conversation> session,
       State<kit::AgentChatDraftSources> draft) -> std::optional<View> {
     if (IsVerificationScreenshot(preview.artifact)) return ScreenshotPreview(runtime, preview.artifact).Key(preview.artifact.id.value);
+    if (IsReportDocumentArtifact(preview.artifact)) return RenderReportDocumentReview(preview);
     if (!preview.artifact.id.value.starts_with("presentation:") || !preview.structured) return {};
     auto outline = ReadPresentationOutline(*preview.structured);
     if (!outline.Succeeded()) return Text(outline.Error().message);

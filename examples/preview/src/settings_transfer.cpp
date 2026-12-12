@@ -251,6 +251,11 @@ std::string SerializeSettingsBundle(const PreviewSettings& settings,
   Json file_access{
       {"mode", PermissionModeId(settings.file_access.mode)},
       {"directories", options.include_local_paths ? Json(settings.file_access.directories) : Json::array()},
+      {"command_allowlist", {
+          {"allow_readonly_git", settings.file_access.command_allowlist.allow_readonly_git},
+          {"allow_build_and_test", settings.file_access.command_allowlist.allow_build_and_test},
+          {"custom_prefixes", NormalizeAllowlistPrefixes(settings.file_access.command_allowlist.custom_prefixes)},
+      }},
   };
 
   Json roles = Json::object();
@@ -373,6 +378,18 @@ kit::AgentResult<SettingsBundle> ParseSettingsBundle(std::string_view raw) {
         if (!dirs_it->is_array() || dirs_it->size() > 64) throw std::invalid_argument("Invalid authorized directories list.");
         bundle.settings.file_access.directories = dirs_it->get<std::vector<std::string>>();
         if (!bundle.settings.file_access.directories.empty()) bundle.includes_local_paths = true;
+      }
+      if (const auto allow_it = access_it->find("command_allowlist");
+          allow_it != access_it->end() && allow_it->is_object()) {
+        bundle.settings.file_access.command_allowlist.allow_readonly_git =
+            allow_it->value("allow_readonly_git", true);
+        bundle.settings.file_access.command_allowlist.allow_build_and_test =
+            allow_it->value("allow_build_and_test", false);
+        if (const auto custom_it = allow_it->find("custom_prefixes");
+            custom_it != allow_it->end() && custom_it->is_array()) {
+          bundle.settings.file_access.command_allowlist.custom_prefixes =
+              NormalizeAllowlistPrefixes(custom_it->get<std::vector<std::string>>());
+        }
       }
     }
 

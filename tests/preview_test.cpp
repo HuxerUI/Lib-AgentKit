@@ -15,6 +15,7 @@
 #include "../examples/preview/src/code_tests.h"
 #include "../examples/preview/src/code_tools.h"
 #include "../examples/preview/src/code_workflow.h"
+#include "../examples/preview/src/command_allowlist.h"
 #include "../examples/preview/src/design.h"
 #include "../examples/preview/src/design_surface.h"
 #include "../examples/preview/src/git_process.h"
@@ -28,6 +29,7 @@
 #include "../examples/preview/src/preview_settings.h"
 #include "../examples/preview/src/design_to_code.h"
 #include "../examples/preview/src/pdf_documents.h"
+#include "../examples/preview/src/report_document.h"
 #include "../examples/preview/src/presentation_export.h"
 #include "../examples/preview/src/settings_transfer.h"
 #include "../examples/preview/src/user_memory.h"
@@ -12260,6 +12262,130 @@ void VerifySettingsTransfer() {
   require(!ParseSettingsBundle("not-json").Succeeded(), "Expected malformed JSON to be rejected");
 }
 
+void VerifyP13AndP14() {
+  using namespace agentkit_preview;
+  const auto require = [](bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+  };
+
+  // --- P1.4: Safe Command Allowlist ---
+  CommandAllowlistSettings defaults;
+  require(defaults.allow_readonly_git && !defaults.allow_build_and_test,
+      "Unexpected default command allowlist flags");
+  require(IsSafeAllowlistedCommand("git status", defaults), "Expected git status allowed");
+  require(IsSafeAllowlistedCommand("git diff --stat", defaults), "Expected git diff allowed");
+  require(IsSafeAllowlistedCommand("git log -n 10 --oneline", defaults), "Expected git log allowed");
+  require(IsSafeAllowlistedCommand("git show HEAD", defaults), "Expected git show allowed");
+  require(IsSafeAllowlistedCommand("git branch", defaults), "Expected git branch allowed");
+  require(IsSafeAllowlistedCommand("git branch -a", defaults), "Expected git branch -a allowed");
+  require(IsSafeAllowlistedCommand("git remote -v", defaults), "Expected git remote -v allowed");
+  require(IsSafeAllowlistedCommand("git -C D:/repo status", defaults), "Expected git -C status allowed");
+
+  // Mutating git or injection attempts must ALWAYS be rejected
+  require(!IsSafeAllowlistedCommand("git push origin main", defaults), "git push must not be allowlisted");
+  require(!IsSafeAllowlistedCommand("git reset --hard HEAD~1", defaults), "git reset must not be allowlisted");
+  require(!IsSafeAllowlistedCommand("git branch -D feature", defaults), "git branch -D must not be allowlisted");
+  require(!IsSafeAllowlistedCommand("git remote add evil https://x", defaults), "git remote add must not be allowlisted");
+  require(!IsSafeAllowlistedCommand("git -c core.sshCommand=evil status", defaults), "git -c must not be allowlisted");
+  require(!IsSafeAllowlistedCommand("git status && whoami", defaults), "&& chaining must be rejected");
+  require(!IsSafeAllowlistedCommand("git status; Remove-Item -Recurse .", defaults), "; chaining must be rejected");
+  require(!IsSafeAllowlistedCommand("git log | findstr feat", defaults), "pipe must be rejected");
+  require(!IsSafeAllowlistedCommand("git status > out.txt", defaults), "redirection must be rejected");
+  require(!IsSafeAllowlistedCommand("git log $(whoami)", defaults), "subshell must be rejected");
+  require(!IsSafeAllowlistedCommand("git status\nwhoami", defaults), "multiline command must be rejected");
+  require(!IsSafeAllowlistedCommand("ctest --output-on-failure", defaults),
+      "build/test commands must stay disabled until opted in");
+
+  CommandAllowlistSettings build_enabled = defaults;
+  build_enabled.allow_build_and_test = true;
+  require(IsSafeAllowlistedCommand("ctest --test-dir build --output-on-failure", build_enabled),
+      "Expected ctest allowed when build/test preset enabled");
+  require(IsSafeAllowlistedCommand("cmake --build build --parallel", build_enabled),
+      "Expected cmake --build allowed when build/test preset enabled");
+  require(IsSafeAllowlistedCommand("cargo test --workspace", build_enabled),
+      "Expected cargo test allowed when build/test preset enabled");
+  require(IsSafeAllowlistedCommand("pytest -q", build_enabled),
+      "Expected pytest allowed when build/test preset enabled");
+  require(!IsSafeAllowlistedCommand("cmake --build build && del /q *", build_enabled),
+      "Chained build command must still be rejected");
+
+  const auto cleaned = NormalizeAllowlistPrefixes({
+      "  python -m unittest  ",
+      "ninja -C build; whoami",
+      "iex http://evil",
+      "python -m unittest",
+      "ninja -C build",
+  });
+  require(cleaned.size() == 2 && cleaned[0] == "python -m unittest" && cleaned[1] == "ninja -C build",
+      "NormalizeAllowlistPrefixes did not sanitize and deduplicate properly");
+
+  CommandAllowlistSettings custom_only{
+      .allow_readonly_git = false,
+      .allow_build_and_test = false,
+      .custom_prefixes = cleaned,
+  };
+  require(!IsSafeAllowlistedCommand("git status", custom_only), "Disabled git preset should reject git status");
+  require(IsSafeAllowlistedCommand("python -m unittest discover", custom_only),
+      "Custom prefix should match at word boundary");
+  require(!IsSafeAllowlistedCommand("python -m unittest_evil", custom_only),
+      "Custom prefix must enforce word boundary");
+
+  // --- P1.3: Report Document Deliverable Center ---
+  const std::string sample_md =
+      "## Overview\n\n"
+      "Key findings with **bold** and `inline_code` and <script>alert(1)</script>.\n\n"
+      "```cpp\n"
+      "# Not a heading inside code fence\n"
+      "int main() { return 0; }\n"
+      "```\n\n"
+      "### Benchmarks\n\n"
+      "| Engine | Latency |\n"
+      "| --- | --- |\n"
+      "| Alpha | 12ms |\n\n"
+      "## Recommendation\n\n"
+      "- Adopt [Spec](https://example.com/spec)\n"
+      "- Reject [Bad](javascript:alert(1))\n";
+
+  const auto sections = ExtractReportSections(sample_md);
+  require(sections.size() == 3, "Expected 3 headings (ignoring code fence heading)");
+  require(sections[0].id == "sec-1" && sections[0].level == 2 && sections[0].title == "Overview",
+      "Unexpected first section");
+  require(sections[1].id == "sec-2" && sections[1].level == 3 && sections[1].title == "Benchmarks",
+      "Unexpected second section");
+  require(sections[2].id == "sec-3" && sections[2].level == 2 && sections[2].title == "Recommendation",
+      "Unexpected third section");
+  require(sections[0].line_end == sections[2].line_start, "H2 section should span through child H3 until next H2");
+
+  auto parsed = ParseReportDocument(DecodeJson(nlohmann::json{
+      {"title", "Architecture & Performance Report"},
+      {"summary", "Comparison of candidate rendering pipelines."},
+      {"markdown", sample_md},
+      {"sources", {{{"title", "Design Doc"}, {"url", "https://example.com/design"}}}},
+  }));
+  require(parsed.Succeeded(), "Expected valid ReportDocument to parse");
+  require(parsed.Value().sections.size() == 3 && parsed.Value().sources.size() == 1,
+      "Parsed ReportDocument missing sections or sources");
+
+  auto rejected_empty = ParseReportDocument(DecodeJson(nlohmann::json{{"title", ""}, {"markdown", "x"}}));
+  require(!rejected_empty.Succeeded(), "Empty title should be rejected");
+
+  const auto html = BuildReportHtml(parsed.Value());
+  require(html.find("<!DOCTYPE html>") != std::string::npos, "Missing HTML doctype");
+  require(html.find("href=\"#sec-1\"") != std::string::npos && html.find("<h2 id=\"sec-1\">Overview</h2>") != std::string::npos,
+      "Missing synchronized TOC anchor in HTML");
+  require(html.find("<table><thead><tr><th>Engine</th><th>Latency</th></tr></thead>") != std::string::npos,
+      "Missing GFM table in HTML");
+  require(html.find("<pre><code class=\"language-cpp\">") != std::string::npos,
+      "Missing fenced code block in HTML");
+  require(html.find("<script>") == std::string::npos && html.find("&lt;script&gt;") != std::string::npos,
+      "HTML export did not escape raw script tag");
+  require(html.find("javascript:") == std::string::npos,
+      "HTML export did not strip javascript: URL");
+  require(html.find("<section class=\"sources\">") != std::string::npos &&
+          html.find("https://example.com/design") != std::string::npos,
+      "Missing references section in HTML");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -12281,6 +12407,13 @@ int main(int argc, char** argv) {
     try {
       VerifyMemoryAndWorkspaceIndex();
       std::cout << "Preview User Memory and Workspace Index checks passed\n";
+      return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--p13-p14") {
+    try {
+      VerifyP13AndP14();
+      std::cout << "Preview P1.3 Report Document and P1.4 Command Allowlist checks passed\n";
       return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
   }

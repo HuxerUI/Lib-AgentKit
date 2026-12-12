@@ -1,4 +1,5 @@
 #include "code_tools.h"
+#include "report_document.h"
 #include "workspace_index.h"
 #include "run_plan.h"
 #include "local_files.h"
@@ -1156,6 +1157,7 @@ std::vector<kit::ToolId> WorkspaceModelTools(bool tests_configured) {
   auto local = LocalFileTools();
   tools.insert(tools.end(), local.begin(), local.end());
 #endif
+  tools.push_back(PublishReportDocument);
   return tools;
 }
 
@@ -1196,7 +1198,8 @@ kit::Async<kit::RunCompletion> AnswerWithWorkspaceTools(kit::RunContext run, boo
           "The local file tools accept absolute paths and paths relative to a linked project. Use create_directory if a new folder is needed. "
           "If no target location or linked project was specified for a deliverable, call task_directory, create the files there, "
           "and give the user their paths. If the task must use an existing project and its location is unclear, use choose_directory. "
-          "Use run_powershell for Windows commands, web_search for online research, and web_fetch to read a page when these tools are available.";
+          "Use run_powershell for Windows commands, web_search for online research, and web_fetch to read a page when these tools are available. "
+          "For substantial structured reports, analyses, comparisons, or specifications, call publish_report_document so the user receives a reviewable, exportable deliverable card with an outline, then reply with a concise executive summary.";
   if (with_plan) {
     tools.push_back(UpdateRunPlan);
     instruction += " For work with distinct phases, such as investigation, code changes and verification, your first response "

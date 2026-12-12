@@ -1,6 +1,7 @@
 #pragma once
 
 #include "code_workspace.h"
+#include "command_allowlist.h"
 
 #include <huxerui/resource.h>
 
@@ -13,6 +14,7 @@ enum class PermissionMode { Ask, AutoReview, FullAccess };
 struct LocalFilePermissions {
   PermissionMode mode = PermissionMode::Ask;
   std::vector<std::string> directories;
+  CommandAllowlistSettings command_allowlist;
   std::string revision = "default";
 
   bool operator==(const LocalFilePermissions&) const = default;

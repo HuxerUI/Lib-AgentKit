@@ -393,6 +393,28 @@ View RemoveModelDialog(DialogContext dialog, ModelChoice model, RemoveModelProfi
       .Key("remove-model-dialog");
 }
 
+std::string JoinAllowlistLines(const std::vector<std::string>& prefixes) {
+  std::string out;
+  for (std::size_t i = 0; i < prefixes.size(); ++i) {
+    if (i > 0) out.push_back('\n');
+    out += prefixes[i];
+  }
+  return out;
+}
+
+std::vector<std::string> SplitAllowlistLines(std::string_view text) {
+  std::vector<std::string> lines;
+  while (!text.empty()) {
+    const auto end = text.find('\n');
+    auto line = text.substr(0, end);
+    if (line.ends_with('\r')) line.remove_suffix(1);
+    if (!line.empty()) lines.emplace_back(line);
+    if (end == std::string_view::npos) break;
+    text.remove_prefix(end + 1);
+  }
+  return NormalizeAllowlistPrefixes(lines);
+}
+
 } // namespace
 
 kit::Async<PreviewSettings> ReadPreviewSettings(File file, PermissionMode default_mode) {
@@ -423,6 +445,14 @@ kit::Async<PreviewSettings> ReadPreviewSettings(File file, PermissionMode defaul
       else if (access->contains("mode")) throw std::invalid_argument("Invalid execution mode");
       file_access.directories = access->at("directories").get<std::vector<std::string>>();
       file_access.revision = access->at("revision").get<std::string>();
+      if (const auto allow = access->find("command_allowlist"); allow != access->end() && allow->is_object()) {
+        file_access.command_allowlist.allow_readonly_git = allow->value("allow_readonly_git", true);
+        file_access.command_allowlist.allow_build_and_test = allow->value("allow_build_and_test", false);
+        if (const auto custom = allow->find("custom_prefixes"); custom != allow->end() && custom->is_array()) {
+          file_access.command_allowlist.custom_prefixes =
+              NormalizeAllowlistPrefixes(custom->get<std::vector<std::string>>());
+        }
+      }
       if (file_access.revision.empty() || file_access.directories.size() > 64)
         throw std::invalid_argument("Invalid file access settings");
     }
@@ -489,6 +519,8 @@ kit::Async<void> SavePreviewSettings(File file, PreviewSettings settings) {
 #endif
     }
   }
+  settings.file_access.command_allowlist.custom_prefixes =
+      NormalizeAllowlistPrefixes(settings.file_access.command_allowlist.custom_prefixes);
   auto contents = Json{{"appearance", static_cast<std::size_t>(settings.appearance)},
       {"palette", palette == palettes.end() ? palettes.front().id : palette->id},
       {"tone", static_cast<std::size_t>(settings.tone)}, {"instructions", std::move(settings.instructions)},
@@ -499,7 +531,11 @@ kit::Async<void> SavePreviewSettings(File file, PreviewSettings settings) {
         {"mode", settings.file_access.mode == PermissionMode::FullAccess ? "full-access" :
                  settings.file_access.mode == PermissionMode::AutoReview ? "auto-review" : "ask"},
         {"directories", std::move(settings.file_access.directories)},
-        {"revision", std::move(settings.file_access.revision)}}}}.dump();
+        {"revision", std::move(settings.file_access.revision)},
+        {"command_allowlist", {
+            {"allow_readonly_git", settings.file_access.command_allowlist.allow_readonly_git},
+            {"allow_build_and_test", settings.file_access.command_allowlist.allow_build_and_test},
+            {"custom_prefixes", settings.file_access.command_allowlist.custom_prefixes}}}}}}.dump();
   if (!co_await temporary.WriteStringAsync(std::move(contents)) || !co_await temporary.MoveToAsync(file, true)) {
     static_cast<void>(co_await temporary.DeleteAsync());
     co_return Result::Failure({.code = kit::ErrorCode::PersistenceFailure, .message = "Could not save Preview settings."});
@@ -611,6 +647,8 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
   const auto instructions = UseState(TextEditingValue::FromText(baseline.instructions));
   const auto web_endpoint = UseState(TextEditingValue::FromText(baseline.web_search.endpoint));
   const auto web_key = UseState(TextEditingValue::FromText(baseline.web_search.api_key));
+  const auto allowlist_prefixes = UseState(
+      TextEditingValue::FromText(JoinAllowlistLines(baseline.file_access.command_allowlist.custom_prefixes)));
   const auto diagnostics_busy = UseState(false);
   const auto diagnostics_exported = UseState(std::string{});
   const auto transfer_busy = UseState(false);
@@ -630,12 +668,14 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
   const auto dialog = UseDialog();
   const auto picker = UseService<FilePicker>();
   const auto tasks = UseApplicationTaskScope();
-  Lifecycle([baseline, draft_baseline, draft, instructions, web_endpoint, web_key, models] {
+  Lifecycle([baseline, draft_baseline, draft, instructions, web_endpoint, web_key, allowlist_prefixes, models] {
     if (draft.Get() == draft_baseline.Get()) {
       draft = baseline;
       instructions = TextEditingValue::FromText(baseline.instructions);
       web_endpoint = TextEditingValue::FromText(baseline.web_search.endpoint);
       web_key = TextEditingValue::FromText(baseline.web_search.api_key);
+      allowlist_prefixes = TextEditingValue::FromText(
+          JoinAllowlistLines(baseline.file_access.command_allowlist.custom_prefixes));
     } else {
       auto updated = draft.Get();
       ClearRetiredModelRoles(updated, *models);
@@ -1023,6 +1063,40 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
             }).With(Enabled(!busy.Get())))}
             .With(Padding(EdgeInsets::Symmetric(0.0F, 8.0F)), Spacing(10.0F), CrossAlign(CrossAxisAlignment::Center)).Key(directory));
       }
+      rows.push_back(Column{
+          Text(::app::strings::ui_command_allowlist_title)
+              .Style({Font::System(14.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
+          Text(::app::strings::ui_command_allowlist_help)
+              .Style({Font::System(13.0F), colors.on_surface_variant}),
+          Checkbox(::app::strings::ui_command_allowlist_git,
+              draft->file_access.command_allowlist.allow_readonly_git)
+              .OnChanged([draft](bool on) {
+                auto value = draft.Get();
+                value.file_access.command_allowlist.allow_readonly_git = on;
+                draft = std::move(value);
+              }).With(Enabled(!busy.Get())).Key("settings-allowlist-git"),
+          Checkbox(::app::strings::ui_command_allowlist_build,
+              draft->file_access.command_allowlist.allow_build_and_test)
+              .OnChanged([draft](bool on) {
+                auto value = draft.Get();
+                value.file_access.command_allowlist.allow_build_and_test = on;
+                draft = std::move(value);
+              }).With(Enabled(!busy.Get())).Key("settings-allowlist-build"),
+          Text(::app::strings::ui_command_allowlist_custom_label)
+              .Style({Font::System(13.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
+          ProvideEnvironment(fields, TextField(allowlist_prefixes)
+              .Label(::app::strings::ui_command_allowlist_custom_label)
+              .Variant(TextFieldVariant::Outlined)
+              .Placeholder(::app::strings::ui_command_allowlist_custom_placeholder)
+              .LineLimits(TextFieldLineLimits::MultiLine(3, 6))
+              .OnChanged([draft, allowlist_prefixes](const TextEditingValue& next) {
+                allowlist_prefixes = next;
+                auto value = draft.Get();
+                value.file_access.command_allowlist.custom_prefixes = SplitAllowlistLines(next.text);
+                draft = std::move(value);
+              }).With(Enabled(!busy.Get())).Key("settings-allowlist-custom")),
+      }.With(Padding(EdgeInsets::Symmetric(0.0F, 14.0F)), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch))
+          .Key("settings-command-allowlist"));
     }
     content.push_back(SettingsPanel(std::move(rows), colors).Key("settings-file-access"));
     break;
