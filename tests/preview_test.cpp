@@ -398,7 +398,7 @@ void TapWorkspaceAction(UiTest& preview, const char* label) {
   auto item = preview.FindSemantics(UiSemanticSelector::AllOf(menu_items, UiSemanticSelector::Label(label)));
   Wait(preview, [&] { return item.Count() == 1 && item.One().enabled && !item.One().offscreen; }, label);
   item.PerformSemanticAction({SemanticActionKind::Activate, {}});
-  Wait(preview, [&] { return !preview.FindSemantics(menu_items).Exists(); }, "The workspace actions menu did not close");
+  Wait(preview, [&] { return !item.Exists(); }, "The workspace actions menu did not close");
 }
 
 UiNodeQuery ConversationRow(UiTest& preview, const std::string& title) {
@@ -2233,10 +2233,9 @@ std::string NavigationGroupId(UiTest& ui, const char* label) {
 
 void OpenNavigationGroupMenu(UiTest& ui, const char* label) {
   const auto actions = ui.FindSemantics(UiSemanticSelector::Identifier("group-actions/" + NavigationGroupId(ui, label)));
-  const auto menu_items = ui.FindSemantics(UiSemanticSelector::Role(SemanticRole::MenuItem));
   const auto menu = ui.FindSemantics(UiSemanticSelector::AllOf(UiSemanticSelector::Role(SemanticRole::MenuItem),
       UiSemanticSelector::Label("New conversation in group"), UiSemanticSelector::Enabled(true)));
-  Wait(ui, [&] { return !menu_items.Exists() && actions.Count() == 1 && actions.One().enabled && !actions.One().offscreen; },
+  Wait(ui, [&] { return !menu.Exists() && actions.Count() == 1 && actions.One().enabled && !actions.One().offscreen; },
       "The group actions trigger was not available");
   actions.PerformSemanticAction({SemanticActionKind::Activate, {}});
   const auto message = std::string("The group actions did not open for ") + label;
@@ -4412,7 +4411,7 @@ void VerifyPreviewRunSettings(const File& root) {
         UiSemanticSelector::Role(SemanticRole::MenuItem), UiSemanticSelector::Label(label)));
     Wait(preview, [&] { return item.Exists() && item.One().enabled && !item.One().offscreen; }, label);
     item.PerformSemanticAction({SemanticActionKind::Activate, {}});
-    Wait(preview, [&] { return !preview.FindSemantics(UiSemanticSelector::Role(SemanticRole::MenuItem)).Exists(); },
+    Wait(preview, [&] { return !item.Exists(); },
         "Selecting an option did not close the setting menu");
     preview.Pump(250ms);
   };
@@ -12459,6 +12458,63 @@ void VerifyP23PdfAndMcp() {
   require(is_png(thumb), "RenderPdfThumbnailPng did not produce valid PNG bytes");
 }
 
+void VerifyMenuBar() {
+  const auto root_path = std::filesystem::temp_directory_path() /
+      ("agentkit-menubar-" + agentkit::NewCommandId().value);
+  const auto root = File(root_path.u8string());
+  const auto cleanup = [&] {
+    std::error_code ec;
+    std::filesystem::remove_all(root_path, ec);
+  };
+  try {
+    Application application{App, {.application_hooks = {MakePreviewInstaller(root.Child("sessions.sqlite3"), false)}}};
+    UiTest ui(application, {.viewport = {1120.0F, 800.0F},
+        .resource_provider = std::make_shared<PreviewTestResources>()});
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("preview-menu-bar")).Exists(); }, "MenuBar did not mount");
+    for (const char* label : {"File", "Edit", "View", "Help"}) {
+      auto top = ui.FindSemantics(UiSemanticSelector::AllOf(
+          UiSemanticSelector::Role(SemanticRole::MenuItem), UiSemanticSelector::Label(label)));
+      Wait(ui, [&] { return top.Count() == 1 && top.One().enabled && !top.One().offscreen; }, label);
+    }
+    // Toggle sidebar via View -> Toggle sidebar and restore via title bar button
+    auto view_menu = ui.FindSemantics(UiSemanticSelector::AllOf(
+        UiSemanticSelector::Role(SemanticRole::MenuItem), UiSemanticSelector::Label("View")));
+    view_menu.PerformSemanticAction({SemanticActionKind::Activate, {}});
+    auto toggle = ui.FindSemantics(UiSemanticSelector::AllOf(
+        UiSemanticSelector::Role(SemanticRole::MenuItem), UiSemanticSelector::Label("Toggle sidebar")));
+    Wait(ui, [&] { return toggle.Count() == 1 && toggle.One().enabled; }, "Toggle sidebar item did not open");
+    toggle.PerformSemanticAction({SemanticActionKind::Activate, {}});
+    Wait(ui, [&] { return !toggle.Exists() && !ui.Find(UiSelector::Key("workbench-navigation")).Exists(); },
+        "Toggle sidebar did not hide the navigation rail");
+    auto restore = ui.Find(UiSelector::Key("restore-sidebar"));
+    Wait(ui, [&] { return restore.Exists() && restore.One().in_viewport; },
+        "Restore sidebar button did not appear in title bar");
+    ui.Pump(250ms);
+    const auto r = restore.One();
+    ClickPreviewMouse(ui, r.visible_bounds);
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("workbench-navigation")).Exists(); },
+        "Restore sidebar button did not bring back navigation rail");
+
+    // Open Help -> Keyboard shortcuts dialog
+    auto help_menu = ui.FindSemantics(UiSemanticSelector::AllOf(
+        UiSemanticSelector::Role(SemanticRole::MenuItem), UiSemanticSelector::Label("Help")));
+    help_menu.PerformSemanticAction({SemanticActionKind::Activate, {}});
+    auto shortcuts = ui.FindSemantics(UiSemanticSelector::AllOf(
+        UiSemanticSelector::Role(SemanticRole::MenuItem), UiSemanticSelector::Label("Keyboard shortcuts")));
+    Wait(ui, [&] { return shortcuts.Count() == 1 && shortcuts.One().enabled; }, "Keyboard shortcuts item did not open");
+    shortcuts.PerformSemanticAction({SemanticActionKind::Activate, {}});
+    Wait(ui, [&] { return ui.Find(UiSelector::Key("shortcuts-help-dialog")).Exists(); },
+        "Keyboard shortcuts dialog did not open");
+    ui.Find(UiSelector::Key("close-shortcuts-dialog")).Tap();
+    Wait(ui, [&] { return !ui.Find(UiSelector::Key("shortcuts-help-dialog")).Exists(); },
+        "Keyboard shortcuts dialog did not close");
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -12494,6 +12550,13 @@ int main(int argc, char** argv) {
     try {
       VerifyP23PdfAndMcp();
       std::cout << "Preview P2.3 MCP Templates and Scanned PDF Visual Fallback checks passed\n";
+      return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--menu-bar") {
+    try {
+      VerifyMenuBar();
+      std::cout << "Preview MenuBar, sidebar toggle, and shortcuts dialog checks passed\n";
       return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
   }

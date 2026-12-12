@@ -2966,18 +2966,98 @@ std::optional<View> BrowserDraftReport(const std::shared_ptr<PreviewService>& se
 
 } // namespace
 
+constexpr KeyModifiers PrimaryShortcut(bool shift = false) {
+#if defined(__APPLE__) && TARGET_OS_OSX
+  return KeyModifiers{.shift = shift, .meta = true};
+#else
+  return KeyModifiers{.shift = shift, .control = true};
+#endif
+}
+
 [[huxerui::composable]]
-static View WorkbenchColumns(View sidebar, View pages, ViewportClass viewport, float sidebar_width) {
+View ShortcutsHelpDialog(DialogContext dialog) {
+  const auto& colors = UseTheme().colors;
+  const auto style = UseEnvironment<ButtonStyle>();
+#if defined(__APPLE__) && TARGET_OS_OSX
+  constexpr std::string_view mod = "Cmd+";
+  constexpr std::string_view mod_shift = "Cmd+Shift+";
+#else
+  constexpr std::string_view mod = "Ctrl+";
+  constexpr std::string_view mod_shift = "Ctrl+Shift+";
+#endif
+  const auto shortcut_row = [&colors](StringResource label, std::string keys) {
+    return Row{
+        Text(label).Style({Font::System(13.5F), colors.on_surface}).With(Grow()),
+        Text(std::move(keys), TextRole::Label)
+            .Style({Font::Monospace(12.0F), colors.on_surface_variant})
+            .With(Padding(EdgeInsets::Symmetric(8.0F, 3.0F)), CornerRadius(6.0F),
+                Background(colors.surface_container_high)),
+    }.With(Spacing(12.0F), CrossAlign(CrossAxisAlignment::Center));
+  };
+  std::vector<View> rows{
+      shortcut_row(::app::strings::ui_new_conversation, std::string(mod) + "N"),
+      shortcut_row(::app::strings::ui_open_folder, std::string(mod) + "O"),
+#ifdef _WIN32
+      shortcut_row(::app::strings::ui_open_ssh_workspace, std::string(mod_shift) + "O"),
+#endif
+      shortcut_row(::app::strings::ui_new_group, std::string(mod_shift) + "N"),
+      shortcut_row(::app::strings::ui_menu_toggle_sidebar, std::string(mod) + "B"),
+      shortcut_row(::app::strings::ui_pending, std::string(mod_shift) + "P"),
+      shortcut_row(::app::strings::ui_settings, std::string(mod) + ","),
+      shortcut_row(::app::strings::ui_menu_quit, std::string(mod) + "Q"),
+  };
+  auto body = Column(std::move(rows))
+      .With(Spacing(10.0F), Padding(EdgeInsets::Symmetric(20.0F, 16.0F)), CrossAlign(CrossAxisAlignment::Stretch));
+  auto actions = Row{
+      Spacer(),
+      ProvideEnvironment(agentkit_preview::PreviewPrimaryButton(style, colors),
+          Button(::app::strings::ui_done).OnClick([dialog] { dialog.Dismiss(); }).Key("close-shortcuts-dialog")),
+  };
+  return agentkit_preview::PreviewFormDialog(::app::strings::ui_menu_shortcuts, std::move(body), std::move(actions),
+      colors, 420.0F).Key("shortcuts-help-dialog");
+}
+
+[[huxerui::composable]]
+View AboutGanWorkDialog(DialogContext dialog, std::string data_dir) {
+  const auto& colors = UseTheme().colors;
+  const auto style = UseEnvironment<ButtonStyle>();
+  std::vector<View> lines{
+      PreviewWordmark(colors),
+      Text(::app::strings::ui_about_description).Style({Font::System(13.5F), colors.on_surface_variant}),
+  };
+  if (!data_dir.empty()) {
+    lines.push_back(Column{
+        Text(::app::strings::ui_preview_data_folder, TextRole::Label)
+            .Style({Font::System(12.0F).WithWeight(FontWeight::Medium), colors.on_surface}),
+        Text(std::move(data_dir), TextRole::Label)
+            .Style({Font::Monospace(12.0F), colors.on_surface_variant}),
+    }.With(Spacing(3.0F), Padding(EdgeInsets::Symmetric(10.0F, 8.0F)), CornerRadius(8.0F),
+        Background(colors.surface_container_low), CrossAlign(CrossAxisAlignment::Stretch)));
+  }
+  auto body = Column(std::move(lines))
+      .With(Spacing(12.0F), Padding(EdgeInsets::Symmetric(20.0F, 16.0F)), CrossAlign(CrossAxisAlignment::Stretch));
+  auto actions = Row{
+      Spacer(),
+      ProvideEnvironment(agentkit_preview::PreviewPrimaryButton(style, colors),
+          Button(::app::strings::ui_done).OnClick([dialog] { dialog.Dismiss(); }).Key("close-about-dialog")),
+  };
+  return agentkit_preview::PreviewFormDialog(::app::strings::ui_menu_about, std::move(body), std::move(actions),
+      colors, 440.0F).Key("about-ganwork-dialog");
+}
+
+[[huxerui::composable]]
+static View WorkbenchColumns(View sidebar, View pages, ViewportClass viewport, float sidebar_width, bool show_sidebar) {
   using PaneSizing = std::pair<Frame, Grow>;
   const auto split = UseState(std::optional<std::array<PaneSizing, 2>>{});
   const bool compact = viewport == ViewportClass::Compact;
+  const bool hide_sidebar = compact || !show_sidebar;
   auto sizing = split.Get().value_or(std::array{
       PaneSizing{Frame{.width = sidebar_width, .min_width = 160.0F, .max_width = 340.0F}, Grow(0.0F)},
       PaneSizing{Frame{}, Grow()},
   });
-  sizing[1].first.min_width = compact ? std::nullopt : std::optional{viewport == ViewportClass::Medium ? 360.0F : 600.0F};
+  sizing[1].first.min_width = hide_sidebar ? std::nullopt : std::optional{viewport == ViewportClass::Medium ? 360.0F : 600.0F};
   return SplitLayout({
-      compact ? View{} : View(sidebar).With(sizing[0].first, sizing[0].second),
+      hide_sidebar ? View{} : View(sidebar).With(sizing[0].first, sizing[0].second),
       View(pages).With(sizing[1].first, sizing[1].second),
   }).OnChanged([split, sizing](const std::vector<SplitChange>& changes) mutable {
     for (const auto& change : changes) sizing[change.index] = {change.frame, change.grow};
@@ -3065,8 +3145,10 @@ View PreviewShell() {
   const auto review_window_error = UseState(std::string{});
   const auto pending_retry = UseState(std::uint64_t{0});
   const auto navigation_open = UseState(false);
+  const auto sidebar_visible = UseState(true);
   const auto workspace_expansion = UseState(std::map<kit::WorkspaceId, bool>{});
   const auto showing_settings = UseState(false);
+  const auto toast = UseToast();
   const auto viewport_class = UseViewportClass();
   const bool compact = viewport_class == ViewportClass::Compact;
   const bool medium = viewport_class == ViewportClass::Medium;
@@ -3671,6 +3753,14 @@ View PreviewShell() {
     navigation_open = false;
     showing_settings = true;
   };
+#ifdef _WIN32
+  const auto open_ssh_workspace = [dialogs, service, use_workspace] {
+    agentkit_preview::ShowPreviewDialog(dialogs, DialogFactory{
+        [service, use_workspace, aliases = agentkit_preview::SshHostAliases()](DialogContext context) {
+          return OpenSshWorkspaceDialog(context, service->workspaces, aliases, use_workspace);
+        }}, {.dismiss_on_outside_press = false, .dismiss_on_cancel = false});
+  };
+#endif
   std::vector<View> sidebar_items;
   if (!custom_preview_chrome) sidebar_items.push_back(PreviewWordmark(colors));
   sidebar_items.push_back(NavigationAction(::app::strings::ui_new_conversation, NavigationSymbol::New,
@@ -3681,12 +3771,7 @@ View PreviewShell() {
           .Key("open-folder"),
 #ifdef _WIN32
       NavigationAction(::app::strings::ui_open_ssh_workspace, NavigationSymbol::Folder,
-          [dialogs, service, use_workspace] {
-            agentkit_preview::ShowPreviewDialog(dialogs, DialogFactory{
-                [service, use_workspace, aliases = agentkit_preview::SshHostAliases()](DialogContext context) {
-                  return OpenSshWorkspaceDialog(context, service->workspaces, aliases, use_workspace);
-                }}, {.dismiss_on_outside_press = false, .dismiss_on_cancel = false});
-          }, ready.Get()).Key("open-ssh-workspace"),
+          open_ssh_workspace, ready.Get()).Key("open-ssh-workspace"),
 #endif
       NavigationAction(::app::strings::ui_new_group, NavigationSymbol::Plus, new_group, ready.Get()).Key("new-group"),
       NavigationAction(::app::strings::ui_pending, NavigationSymbol::Inbox, open_pending, ready.Get(), showing_pending.Get(), pending_count.Get())
@@ -4294,15 +4379,172 @@ View PreviewShell() {
       : View(Spacer());
   auto pages = IndexedPages({Column(std::move(content)).With(CrossAlign(CrossAxisAlignment::Stretch)),
       std::move(settings)}, showing_settings.Get() ? 1U : 0U).Key("workbench-main");
-  auto columns = WorkbenchColumns(sidebar, std::move(pages), viewport_class, sidebar_width);
+  auto columns = WorkbenchColumns(sidebar, std::move(pages), viewport_class, sidebar_width, sidebar_visible.Get());
   auto workbench = ProvideEnvironment(drawer_style, (compact
       ? DrawerLayout(std::move(columns), StartDrawer(std::move(sidebar)).Open(navigation_open.Get())
           .OnOpenChanged([navigation_open](bool open) { navigation_open = open; }))
       : DrawerLayout(std::move(columns))).With(Grow(), Background(colors.surface)));
-  if (!custom_preview_chrome) return workbench;
+
+  const auto apply_appearance = [service, tasks, toast](agentkit_preview::PreviewAppearance next) {
+    auto updated = service->settings.Get();
+    if (updated.appearance == next) return;
+    updated.appearance = next;
+    service->settings = updated;
+    if (!service->settings_file) return;
+    tasks.Launch([file = *service->settings_file, updated = std::move(updated), toast]() mutable -> Task<void> {
+      auto saved = co_await agentkit_preview::SavePreviewSettings(file, std::move(updated));
+      if (!saved.Succeeded()) toast.Show(saved.Error().message);
+    });
+  };
+  const auto exported_config_msg = UseString(::app::strings::ui_config_exported);
+  const auto export_config_menu = [service, picker, tasks, toast, exported_config_msg] {
+    if (!picker || !picker->CanSaveFiles()) return;
+    tasks.Launch([service, picker, toast, exported_config_msg]() -> Task<void> {
+      auto prepared = co_await ExportGanWorkSettingsBundle(service, {});
+      if (!prepared.Succeeded()) { toast.Show(prepared.Error().message); co_return; }
+      auto source = std::move(prepared).Value();
+      const bool saved = co_await picker->SaveFileAsync(source, {
+          .suggested_name = "ganwork-settings.ganwork",
+          .filter = {
+              .name = "GanWork Configuration",
+              .extensions = {std::string(agentkit_preview::GanWorkConfigExtension)},
+              .content_types = {std::string(agentkit_preview::GanWorkConfigMimeType)},
+          },
+      });
+      static_cast<void>(co_await source.DeleteAsync());
+      if (saved) toast.Show(exported_config_msg);
+    });
+  };
+  const auto import_config_menu = [service, picker, dialogs, tasks, toast] {
+    if (!picker || !picker->CanOpenFiles()) return;
+    tasks.Launch([service, picker, dialogs, toast]() -> Task<void> {
+      auto selected_file = co_await picker->OpenFileAsync({
+          .name = "GanWork Configuration",
+          .extensions = {std::string(agentkit_preview::GanWorkConfigExtension), "json"},
+          .content_types = {std::string(agentkit_preview::GanWorkConfigMimeType), "application/json"},
+      });
+      if (!selected_file) co_return;
+      auto raw = co_await selected_file->ReadStringAsync();
+      if (!raw.Succeeded()) { toast.Show(raw.Error().message); co_return; }
+      auto parsed = agentkit_preview::ParseSettingsBundle(raw.Value());
+      if (!parsed.Succeeded()) { toast.Show(parsed.Error().message); co_return; }
+      const std::string name = selected_file->Name();
+      agentkit_preview::ShowPreviewDialog(dialogs, DialogFactory{[name, bundle = std::move(parsed).Value(), service, toast](
+          DialogContext context) {
+        return agentkit_preview::SettingsImportDialog(std::move(context), name, bundle,
+            [service](agentkit_preview::SettingsBundle b) { return ApplyGanWorkSettingsBundle(service, std::move(b)); },
+            [toast](std::string summary) { toast.Show(std::move(summary)); });
+      }});
+    });
+  };
+  const auto export_diagnostics_menu = [service, tasks, toast] {
+    tasks.Launch([service, toast]() -> Task<void> {
+      auto res = co_await ExportPreviewDiagnostics(service);
+      if (res.Succeeded()) {
+        toast.Show(StringVariant::Format(::app::strings::ui_diagnostics_exported_0, res.Value()));
+      } else {
+        toast.Show(res.Error().message);
+      }
+    });
+  };
+  const auto toggle_sidebar = [compact, navigation_open, sidebar_visible] {
+    if (compact) navigation_open = !navigation_open.Get();
+    else sidebar_visible = !sidebar_visible.Get();
+  };
+
+  std::vector<MenuEntry> file_menu{
+      MenuItem(::app::strings::ui_new_conversation, [start_draft] { start_draft(std::nullopt, {}); })
+          .Shortcut(Key::N, PrimaryShortcut()),
+      MenuItem(::app::strings::ui_open_folder, pick_workspace)
+          .Enabled(can_open_folder && !choosing_folder.Get())
+          .Shortcut(Key::O, PrimaryShortcut()),
+#ifdef _WIN32
+      MenuItem(::app::strings::ui_open_ssh_workspace, open_ssh_workspace)
+          .Enabled(ready.Get())
+          .Shortcut(Key::O, PrimaryShortcut(true)),
+#endif
+      MenuItem(::app::strings::ui_new_group, new_group)
+          .Enabled(ready.Get())
+          .Shortcut(Key::N, PrimaryShortcut(true)),
+      MenuSection{},
+      MenuItem(::app::strings::ui_config_import, import_config_menu)
+          .Enabled(settings_available && picker && picker->CanOpenFiles()),
+      MenuItem(::app::strings::ui_config_export, export_config_menu)
+          .Enabled(settings_available && picker && picker->CanSaveFiles()),
+      MenuItem(::app::strings::ui_export_diagnostics, export_diagnostics_menu)
+          .Enabled(settings_available),
+      MenuSection{},
+      MenuItem(::app::strings::ui_settings, show_settings)
+          .Enabled(settings_available)
+          .Shortcut(Key::Comma, PrimaryShortcut()),
+      MenuSection{},
+      MenuItem(::app::strings::ui_menu_quit, [application] { application.Quit(); })
+          .Shortcut(Key::Q, PrimaryShortcut()),
+  };
+  std::vector<MenuEntry> edit_menu{
+      MenuItem(TextEditingAction::Cut),
+      MenuItem(TextEditingAction::Copy),
+      MenuItem(TextEditingAction::Paste),
+      MenuSection{},
+      MenuItem(TextEditingAction::SelectAll),
+  };
+  const auto current_appearance = service->settings->appearance;
+  std::vector<MenuEntry> theme_menu{
+      MenuItem(::app::strings::ui_dark, [apply_appearance] { apply_appearance(agentkit_preview::PreviewAppearance::Dark); })
+          .Checked(current_appearance == agentkit_preview::PreviewAppearance::Dark),
+      MenuItem(::app::strings::ui_light, [apply_appearance] { apply_appearance(agentkit_preview::PreviewAppearance::Light); })
+          .Checked(current_appearance == agentkit_preview::PreviewAppearance::Light),
+      MenuItem(::app::strings::ui_follow_system, [apply_appearance] { apply_appearance(agentkit_preview::PreviewAppearance::System); })
+          .Checked(current_appearance == agentkit_preview::PreviewAppearance::System),
+  };
+  std::vector<MenuEntry> view_menu{
+      MenuItem(::app::strings::ui_menu_toggle_sidebar, toggle_sidebar)
+          .Checked(compact ? navigation_open.Get() : sidebar_visible.Get())
+          .Shortcut(Key::B, PrimaryShortcut()),
+      MenuItem(::app::strings::ui_pending, open_pending)
+          .Enabled(ready.Get())
+          .Shortcut(Key::P, PrimaryShortcut(true)),
+      MenuSection{},
+      MenuItem(::app::strings::ui_theme_brightness, std::move(theme_menu)),
+  };
+  const std::string data_dir = service->settings_file
+      ? service->settings_file->ParentPath().value_or(std::string{}) : std::string{};
+  std::vector<MenuEntry> help_menu{
+      MenuItem(::app::strings::ui_menu_shortcuts, [dialogs] {
+        agentkit_preview::ShowPreviewDialog(dialogs, DialogFactory{[](DialogContext context) {
+          return ShortcutsHelpDialog(std::move(context));
+        }});
+      }),
+      MenuSection{},
+      MenuItem(::app::strings::ui_menu_about, [dialogs, data_dir] {
+        agentkit_preview::ShowPreviewDialog(dialogs, DialogFactory{[data_dir](DialogContext context) {
+          return AboutGanWorkDialog(std::move(context), data_dir);
+        }});
+      }),
+  };
+  auto menu_bar = MenuBar({
+      MenuItem(::app::strings::ui_menu_file, std::move(file_menu)),
+      MenuItem(::app::strings::ui_menu_edit, std::move(edit_menu)),
+      MenuItem(::app::strings::ui_menu_view, std::move(view_menu)),
+      MenuItem(::app::strings::ui_menu_help, std::move(help_menu)).Role(MenuRole::Help),
+  }).Key("preview-menu-bar");
+
+  if (!custom_preview_chrome) {
+    return Column{
+        std::move(menu_bar),
+        std::move(workbench),
+    }.With(CrossAlign(CrossAxisAlignment::Stretch), Background(colors.surface));
+  }
   std::vector<View> chrome;
-  if (compact) chrome.push_back(navigation_button());
+  if (compact) {
+    chrome.push_back(navigation_button());
+  } else if (!sidebar_visible.Get()) {
+    chrome.push_back(agentkit_preview::PreviewChromeAction(
+        ::app::images::sidebar, ::app::strings::ui_menu_toggle_sidebar,
+        [sidebar_visible] { sidebar_visible = true; }, theme).Key("restore-sidebar"));
+  }
   chrome.push_back(PreviewWordmark(colors));
+  chrome.push_back(std::move(menu_bar));
   chrome.push_back(Spacer().With(Grow()));
   return Column{
       WindowTitleBar(std::move(chrome)).With(Padding(EdgeInsets::Symmetric(14.0F, 0.0F)), Spacing(7.0F),
