@@ -1843,6 +1843,10 @@ File DefaultGanWorkDatabase() {
 std::optional<View> PreviewComposerAddAction(const std::shared_ptr<PreviewService>& service, const kit::AgentId& agent,
     State<kit::UserRunOptions> next, State<kit::AgentChatDraftSources> sources, kit::ModelCapabilities capabilities,
     std::function<void()> changed = {}, std::vector<MenuEntry> actions = {});
+std::optional<kit::AgentChatAttachmentImport> PreviewComposerAttachmentImport(
+    const std::shared_ptr<PreviewService>& service, const kit::AgentId& agent,
+    State<kit::UserRunOptions> next, State<kit::AgentChatDraftSources> sources, kit::ModelCapabilities capabilities,
+    std::function<void()> changed, std::string mixed_error);
 
 std::shared_ptr<PreviewService> InstallPreview(ApplicationContext& context, std::optional<File> database, bool read_model_configuration,
                     std::optional<File> startup_workspace = {}, std::optional<kit::ModelRegistration> code_model = {},
@@ -2003,6 +2007,16 @@ std::shared_ptr<PreviewService> InstallPreview(ApplicationContext& context, std:
           }, [settings](const kit::RunStartBinding& binding) {
             return UseService<Resources>()->GetString(settings->ModelLabel(binding.model));
           }};
+        };
+        selection->attachment_import = [owner = std::weak_ptr{service}](
+            State<kit::UserRunOptions> next, State<kit::AgentChatDraftSources> sources)
+            -> std::optional<kit::AgentChatAttachmentImport> {
+          const auto host = owner.lock();
+          if (!host) return {};
+          const auto caps = host->run_settings->Capabilities(next->model, selection_agent);
+          const auto resources = UseService<Resources>();
+          return PreviewComposerAttachmentImport(host, selection_agent, next, sources, caps, {},
+              resources ? resources->GetString(::app::strings::ui_attachment_model_required) : std::string{});
         };
         if (service->mcp) co_await service->mcp->Start();
         auto started = co_await service->runtime->StartAsync();
@@ -2543,7 +2557,7 @@ std::optional<View> PreviewComposerAddAction(const std::shared_ptr<PreviewServic
   const auto image_model = service->run_settings->CurrentModel(service->settings->image_model);
   const auto image_capabilities = image_model && sources->attachments.empty()
       ? service->run_settings->Capabilities(image_model, agent) : kit::ModelCapabilities{};
-  if (actions.empty() && !capabilities.image_input && !capabilities.file_input && !image_capabilities.image_input) return {};
+  if (actions.empty() && !service->attachments) return {};
   return agentkit_preview::ComposerAddMenu(service->attachments, sources, capabilities, image_capabilities,
       [next, image_model, changed = std::move(changed)](bool use_image_model) {
         if (!use_image_model || next->model == image_model) return;
@@ -2552,6 +2566,25 @@ std::optional<View> PreviewComposerAddAction(const std::shared_ptr<PreviewServic
         next = std::move(selected);
         if (changed) changed();
       }, std::move(actions));
+}
+
+std::optional<kit::AgentChatAttachmentImport> PreviewComposerAttachmentImport(
+    const std::shared_ptr<PreviewService>& service, const kit::AgentId& agent,
+    State<kit::UserRunOptions> next, State<kit::AgentChatDraftSources> sources, kit::ModelCapabilities capabilities,
+    std::function<void()> changed, std::string mixed_error) {
+  if (!service || !service->attachments) return {};
+  const auto image_model = service->run_settings->CurrentModel(service->settings->image_model);
+  const auto image_capabilities = image_model && sources->attachments.empty()
+      ? service->run_settings->Capabilities(image_model, agent) : kit::ModelCapabilities{};
+  return agentkit_preview::MakeComposerAttachmentImport(
+      service->attachments, capabilities, image_capabilities,
+      [next, image_model, changed = std::move(changed)](bool use_image_model) {
+        if (!use_image_model || next->model == image_model) return;
+        auto selected = next.Get();
+        selected.model = image_model;
+        next = std::move(selected);
+        if (changed) changed();
+      }, std::move(mixed_error));
 }
 
 [[huxerui::composable]]
@@ -3601,6 +3634,20 @@ View PreviewShell() {
           .draft_skills = composer.skills,
           .review_request = selection.review, .interaction_request = selection.interaction,
           .agent_label = [resources](const kit::AgentRef& ref) { return resources->GetString(PreviewAgentLabel(ref)); }};
+      {
+        auto caps = service->run_settings->Capabilities(composer.next->model, agent);
+        if (snapshot && snapshot->summary.active_run) {
+          const auto active = std::ranges::find(snapshot->runs, *snapshot->summary.active_run, &kit::RunSnapshot::id);
+          if (active != snapshot->runs.end()) {
+            const auto running = service->run_settings->Capabilities(active->model, agent);
+            caps.image_input |= running.image_input;
+            caps.file_input |= running.file_input;
+          }
+        }
+        options.attachment_import = PreviewComposerAttachmentImport(service, agent, composer.next, composer.sources, caps,
+            [service, id = selection.id] { SaveComposerPreference(service, id); },
+            resources->GetString(::app::strings::ui_attachment_model_required));
+      }
       options.render_block = [service, select_session, owner = selection.id](const kit::Message& message, const kit::ContentBlock& block,
           std::shared_ptr<kit::Conversation> conversation) -> std::optional<View> {
         if (const auto* custom = std::get_if<kit::CustomBlock>(&block.body);
@@ -3929,9 +3976,28 @@ View PreviewShell() {
         .With(Foreground(colors.on_surface_variant)).Key("new-draft-feedback"));
     if (creating.Get()) lane.push_back(Text(::app::strings::ui_sending_message, TextRole::Label)
         .With(Foreground(colors.on_surface_variant)).Key("chat-sending-message"));
-    lane.push_back(agentkit_preview::PreviewDraftComposer(draft, draft_input, draft_focused, placeholder,
-        "new-conversation-composer", std::move(compose), std::move(controls), !creating.Get(), send_available, create)
-        .Key("new-draft-composer"));
+    std::optional<kit::AgentChatAttachmentImport> draft_import;
+    if (ready.Get()) {
+      const auto caps = service->run_settings->Capabilities(new_start->model, new_agent);
+      draft_import = PreviewComposerAttachmentImport(service, new_agent, new_start, new_sources, caps, {},
+          UseString(::app::strings::ui_attachment_model_required));
+    }
+    lane.push_back(agentkit_preview::PreviewDraftComposer({
+        .draft = draft,
+        .focus = draft_input,
+        .focused = draft_focused,
+        .placeholder = placeholder,
+        .input_key = "new-conversation-composer",
+        .extras = std::move(compose),
+        .controls = std::move(controls),
+        .editing = !creating.Get(),
+        .send_available = send_available,
+        .submit = create,
+        .dense = false,
+        .sources = new_sources,
+        .attachment_import = std::move(draft_import),
+        .on_import_error = [draft_error](std::string msg) { draft_error = std::move(msg); },
+    }).Key("new-draft-composer"));
     main = Column(std::move(lane)).With(Grow(), Spacing(10.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(EdgeInsets{
         .top = compact ? 20.0F : 28.0F, .right = page_gutter, .bottom = compact ? 14.0F : 25.0F, .left = page_gutter}))
         .Key(current_draft.view_key);

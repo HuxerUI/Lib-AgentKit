@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <iterator>
 
 namespace agentkit_preview {
@@ -16,10 +17,17 @@ using namespace huxerui;
 
 constexpr std::string_view prefix = "preview-attachment:";
 constexpr std::size_t max_bytes = 4 << 20;
+constexpr std::size_t max_inline_text_bytes = 256 << 10;
 constexpr std::array<std::pair<std::string_view, std::string_view>, 7> formats{{
     {"png", "image/png"}, {"jpg", "image/jpeg"}, {"jpeg", "image/jpeg"}, {"webp", "image/webp"}, {"heic", "image/heic"},
     {"heif", "image/heif"}, {"pdf", "application/pdf"},
 }};
+constexpr std::array<std::string_view, 33> text_extensions{{
+    "txt", "md", "markdown", "csv", "tsv", "json", "yaml", "yml", "xml", "html", "htm",
+    "css", "js", "jsx", "ts", "tsx", "py", "cpp", "cc", "cxx", "c", "h", "hpp",
+    "rs", "go", "java", "kt", "swift", "sql", "log", "ini", "toml", "sh",
+}};
+constexpr std::array<std::string_view, 4> extra_text_extensions{{"cmake", "ps1", "bat", "properties"}};
 
 template<class T>
 kit::AgentResult<T> Fail(kit::ErrorCode code, std::string message) {
@@ -30,20 +38,90 @@ bool Supports(kit::ModelCapabilities caps, std::string_view media_type) {
   return media_type.starts_with("image/") ? caps.image_input : caps.file_input;
 }
 
-std::string MediaType(const FileReference& file) {
-  const auto name = file.Name();
+std::string LowerExtension(std::string_view name) {
   const auto dot = name.find_last_of('.');
-  if (dot != name.npos) {
-    auto extension = name.substr(dot + 1);
-    for (char& ch : extension) {
-      if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
-    }
+  if (dot == name.npos || dot + 1 >= name.size()) return {};
+  std::string extension(name.substr(dot + 1));
+  for (char& ch : extension) {
+    if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+  }
+  return extension;
+}
+
+std::string TextAttachmentMediaType(const FileReference& file) {
+  const auto ext = LowerExtension(file.Name());
+  if (ext == "csv") return "text/csv";
+  if (ext == "md" || ext == "markdown") return "text/markdown";
+  if (ext == "json") return "application/json";
+  if (ext == "xml") return "application/xml";
+  if (ext == "html" || ext == "htm") return "text/html";
+  if (!ext.empty() && (std::ranges::find(text_extensions, ext) != text_extensions.end() ||
+      std::ranges::find(extra_text_extensions, ext) != extra_text_extensions.end())) {
+    return "text/plain";
+  }
+  if (const auto mime = file.ContentType()) {
+    if (mime->starts_with("text/") || *mime == "application/json" || *mime == "application/xml") return *mime;
+  }
+  return {};
+}
+
+std::string MediaType(const FileReference& file) {
+  const auto extension = LowerExtension(file.Name());
+  if (!extension.empty()) {
     const auto found = std::ranges::find_if(formats, [&](const auto& format) { return format.first == extension; });
     if (found != formats.end()) return std::string(found->second);
   }
   const auto metadata = file.ContentType();
   const auto found = std::ranges::find_if(formats, [&](const auto& format) { return metadata && *metadata == format.second; });
   return found == formats.end() ? std::string{} : std::string(found->second);
+}
+
+std::string FormatByteSize(std::size_t bytes) {
+  char buf[32]{};
+  if (bytes >= (1U << 20)) {
+    std::snprintf(buf, sizeof(buf), "%.1f MB", static_cast<double>(bytes) / static_cast<double>(1U << 20));
+    return buf;
+  }
+  if (bytes >= 1024U) {
+    std::snprintf(buf, sizeof(buf), "%.1f KB", static_cast<double>(bytes) / 1024.0);
+    return buf;
+  }
+  return std::to_string(bytes) + " B";
+}
+
+bool ValidUtf8Text(std::string_view text) {
+  std::size_t i = 0;
+  while (i < text.size()) {
+    const auto c = static_cast<unsigned char>(text[i]);
+    if (c == 0) return false;
+    if (c < 0x80) { ++i; continue; }
+    std::size_t len = 0;
+    std::uint32_t cp = 0;
+    if ((c & 0xE0) == 0xC0) { len = 2; cp = c & 0x1F; }
+    else if ((c & 0xF0) == 0xE0) { len = 3; cp = c & 0x0F; }
+    else if ((c & 0xF8) == 0xF0) { len = 4; cp = c & 0x07; }
+    else return false;
+    if (i + len > text.size()) return false;
+    for (std::size_t k = 1; k < len; ++k) {
+      const auto b = static_cast<unsigned char>(text[i + k]);
+      if ((b & 0xC0) != 0x80) return false;
+      cp = (cp << 6) | (b & 0x3F);
+    }
+    if ((len == 2 && cp < 0x80) || (len == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) ||
+        (len == 4 && (cp < 0x10000 || cp > 0x10FFFF))) return false;
+    i += len;
+  }
+  return true;
+}
+
+std::optional<ImageAsset> TryMakeImagePreview(std::string_view media_type, const Bytes& bytes) {
+  if (media_type != "image/png" && media_type != "image/jpeg") return {};
+  try {
+    auto asset = ImageAsset::CopyEncoded(bytes);
+    if (asset.HasValue()) return asset;
+  } catch (const std::exception&) {
+  }
+  return {};
 }
 
 std::optional<File> PayloadFile(const File& directory, std::string_view handle) {
@@ -68,24 +146,87 @@ AttachmentImports::AttachmentImports(File directory) : directory_(std::move(dire
 kit::Async<std::shared_ptr<const kit::AgentChatAttachment>> AttachmentImports::Stage(FileReference source,
     kit::ModelCapabilities capabilities) {
   using Entry = std::shared_ptr<const kit::AgentChatAttachment>;
-  const auto media_type = MediaType(source);
-  if (media_type.empty() || !Supports(capabilities, media_type))
+  auto media_type = MediaType(source);
+  const bool text_file = media_type.empty();
+  if (text_file) media_type = TextAttachmentMediaType(source);
+  if (media_type.empty() || (!text_file && !Supports(capabilities, media_type)))
     co_return Fail<Entry>(kit::ErrorCode::Unsupported, "The selected model does not accept this file type.");
   auto opened = co_await source.OpenReadAsync();
   if (!opened.Succeeded()) co_return Fail<Entry>(kit::ErrorCode::ProviderFailure, "Could not read the selected file.");
   auto stream = std::move(opened).Value();
+  const std::size_t budget = text_file ? max_inline_text_bytes : max_bytes;
   Bytes bytes;
   for (;;) {
-    auto read = co_await stream.ReadAsync(std::min<std::size_t>(32 * 1024, max_bytes - bytes.size() + 1));
+    auto read = co_await stream.ReadAsync(std::min<std::size_t>(32 * 1024, budget - bytes.size() + 1));
     if (!read.Succeeded()) co_return Fail<Entry>(kit::ErrorCode::ProviderFailure, "Could not read the selected file.");
     if (read.Value().empty()) break;
-    if (read.Value().size() > max_bytes - bytes.size())
-      co_return Fail<Entry>(kit::ErrorCode::BudgetExceeded, "The selected file exceeds the Preview attachment budget.");
+    if (read.Value().size() > budget - bytes.size()) {
+      co_return Fail<Entry>(kit::ErrorCode::BudgetExceeded, text_file
+          ? "Text attachments may use up to 256 KB."
+          : "The selected file exceeds the Preview attachment budget.");
+    }
     bytes.insert(bytes.end(), read.Value().begin(), read.Value().end());
   }
   if (bytes.empty()) co_return Fail<Entry>(kit::ErrorCode::InvalidArgument, "The selected file is empty.");
+  if (text_file) {
+    std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
+    if (!ValidUtf8Text(text)) {
+      co_return Fail<Entry>(kit::ErrorCode::InvalidArgument, "The selected text file is not valid UTF-8.");
+    }
+  }
+  auto preview = text_file ? std::nullopt : TryMakeImagePreview(media_type, bytes);
+  std::string detail = FormatByteSize(bytes.size());
+  if (preview && preview->PixelWidth() > 0 && preview->PixelHeight() > 0) {
+    detail = std::to_string(preview->PixelWidth()) + "x" + std::to_string(preview->PixelHeight()) + " \xC2\xB7 " + detail;
+  }
   auto selection = std::make_shared<Selection>(Selection{
-      {{std::string(prefix) + kit::NewCommandId().value}, source.Name()}, media_type, std::move(bytes)});
+      kit::AgentChatAttachment{
+          .id = {std::string(prefix) + kit::NewCommandId().value},
+          .name = source.Name().empty() ? "attachment.txt" : source.Name(),
+          .preview = std::move(preview),
+          .detail = std::move(detail),
+      },
+      media_type, std::move(bytes)});
+  std::erase_if(drafts_, [](const auto& entry) { return entry.second.expired(); });
+  drafts_.emplace(selection->attachment.id, selection);
+  co_return kit::AgentResult<Entry>::Success(Entry(selection, &selection->attachment));
+}
+
+kit::Async<std::shared_ptr<const kit::AgentChatAttachment>> AttachmentImports::StageImage(
+    ImageAsset image, kit::ModelCapabilities capabilities, std::string name) {
+  using Entry = std::shared_ptr<const kit::AgentChatAttachment>;
+  if (!image.HasValue()) {
+    co_return Fail<Entry>(kit::ErrorCode::InvalidArgument, "The clipboard does not contain a valid image.");
+  }
+  const auto encoded = image.EncodedBytes();
+  if (encoded.empty()) {
+    co_return Fail<Entry>(kit::ErrorCode::InvalidArgument, "The pasted image is empty.");
+  }
+  if (encoded.size() > max_bytes) {
+    co_return Fail<Entry>(kit::ErrorCode::BudgetExceeded, "The pasted image exceeds the 4 MB attachment limit.");
+  }
+  const bool jpeg = image.Format() == ImageFormat::Jpeg;
+  const std::string media_type = jpeg ? "image/jpeg" : "image/png";
+  if (!capabilities.image_input) {
+    co_return Fail<Entry>(kit::ErrorCode::Unsupported, "The selected model does not accept image attachments.");
+  }
+  if (name.empty()) {
+    name = jpeg ? "pasted-image.jpg" : "pasted-image.png";
+  }
+  Bytes bytes(encoded.begin(), encoded.end());
+  std::string detail = FormatByteSize(bytes.size());
+  if (image.PixelWidth() > 0 && image.PixelHeight() > 0) {
+    detail = std::to_string(image.PixelWidth()) + "x" + std::to_string(image.PixelHeight()) + " \xC2\xB7 " + detail;
+  }
+  auto selection = std::make_shared<Selection>(Selection{
+      kit::AgentChatAttachment{
+          .id = {std::string(prefix) + kit::NewCommandId().value},
+          .name = std::move(name),
+          .preview = std::move(image),
+          .detail = std::move(detail),
+      },
+      media_type, std::move(bytes)});
   std::erase_if(drafts_, [](const auto& entry) { return entry.second.expired(); });
   drafts_.emplace(selection->attachment.id, selection);
   co_return kit::AgentResult<Entry>::Success(Entry(selection, &selection->attachment));
@@ -149,6 +290,84 @@ kit::ArtifactStore WithAttachmentImports(kit::ArtifactStore artifacts, std::shar
   return artifacts;
 }
 
+void AppendDraftAttachments(State<kit::AgentChatDraftSources> sources,
+    std::vector<std::shared_ptr<const kit::AgentChatAttachment>> items) {
+  if (items.empty()) return;
+  auto next = sources.Get();
+  bool changed = false;
+  for (auto& item : items) {
+    if (!item) continue;
+    const bool duplicate = std::ranges::any_of(next.attachments, [&](const auto& existing) {
+      return existing && existing->id == item->id;
+    });
+    if (duplicate) continue;
+    next.attachments.push_back(std::move(item));
+    changed = true;
+  }
+  if (changed) sources = std::move(next);
+}
+
+kit::AgentChatAttachmentImport MakeComposerAttachmentImport(
+    std::shared_ptr<AttachmentImports> imports,
+    kit::ModelCapabilities capabilities,
+    kit::ModelCapabilities image_capabilities,
+    std::function<void(bool)> on_staged,
+    std::string mixed_files_error) {
+  using AttachmentList = std::vector<std::shared_ptr<const kit::AgentChatAttachment>>;
+  using AttachmentEntry = std::shared_ptr<const kit::AgentChatAttachment>;
+  const kit::ModelCapabilities accepted{
+      .image_input = capabilities.image_input || image_capabilities.image_input,
+      .file_input = capabilities.file_input,
+  };
+  return {
+      .import_files = [imports, capabilities, image_capabilities, accepted, on_staged, mixed_files_error](
+          std::vector<FileReference> files) -> kit::Async<AttachmentList> {
+        if (!imports || files.empty()) co_return kit::AgentResult<AttachmentList>::Success({});
+        AttachmentList staged_items;
+        std::optional<kit::AgentError> last_error;
+        bool has_image = false;
+        bool has_binary_file = false;
+        for (auto& file : files) {
+          const auto binary_type = MediaType(file);
+          auto staged = co_await imports->Stage(std::move(file), accepted);
+          if (!staged.Succeeded()) {
+            last_error = staged.Error();
+            continue;
+          }
+          if (!binary_type.empty()) {
+            has_image |= binary_type.starts_with("image/");
+            has_binary_file |= !binary_type.starts_with("image/");
+          }
+          staged_items.push_back(std::move(staged).Value());
+        }
+        if (staged_items.empty()) {
+          co_return last_error ? kit::AgentResult<AttachmentList>::Failure(*last_error)
+                               : kit::AgentResult<AttachmentList>::Success({});
+        }
+        const bool use_image_model = has_image && image_capabilities.image_input &&
+            (!has_binary_file || image_capabilities.file_input);
+        if (!use_image_model &&
+            ((has_image && !capabilities.image_input) || (has_binary_file && !capabilities.file_input))) {
+          co_return Fail<AttachmentList>(kit::ErrorCode::Unsupported, mixed_files_error);
+        }
+        if (on_staged) on_staged(use_image_model);
+        co_return kit::AgentResult<AttachmentList>::Success(std::move(staged_items));
+      },
+      .import_image = [imports, capabilities, image_capabilities, accepted, on_staged, mixed_files_error](
+          ImageAsset image) -> kit::Async<AttachmentEntry> {
+        if (!imports) co_return kit::AgentResult<AttachmentEntry>::Success({});
+        auto staged = co_await imports->StageImage(std::move(image), accepted);
+        if (!staged.Succeeded()) co_return kit::AgentResult<AttachmentEntry>::Failure(staged.Error());
+        const bool use_image_model = !capabilities.image_input && image_capabilities.image_input;
+        if (!use_image_model && !capabilities.image_input) {
+          co_return Fail<AttachmentEntry>(kit::ErrorCode::Unsupported, mixed_files_error);
+        }
+        if (on_staged) on_staged(use_image_model);
+        co_return kit::AgentResult<AttachmentEntry>::Success(std::move(staged).Value());
+      },
+  };
+}
+
 [[huxerui::composable]]
 View ComposerAddMenu(std::shared_ptr<AttachmentImports> imports, State<kit::AgentChatDraftSources> sources,
     kit::ModelCapabilities capabilities, kit::ModelCapabilities image_capabilities, std::function<void(bool)> on_staged,
@@ -162,44 +381,32 @@ View ComposerAddMenu(std::shared_ptr<AttachmentImports> imports, State<kit::Agen
   const auto mixed_files = UseString(::app::strings::ui_attachment_model_required);
   const kit::ModelCapabilities accepted{.image_input = capabilities.image_input || image_capabilities.image_input,
       .file_input = capabilities.file_input};
-  const auto pick = [picker, tasks, imports, sources, capabilities, image_capabilities, accepted, busy, error, on_staged, mixed_files] {
+  const auto importer = MakeComposerAttachmentImport(imports, capabilities, image_capabilities, on_staged, mixed_files);
+  const auto pick = [picker, tasks, accepted, busy, error, importer, sources] {
     if (busy.Get()) return;
     busy = true;
     error = "";
-    tasks.Launch([picker, imports, sources, capabilities, image_capabilities, accepted, busy, error, on_staged, mixed_files]() -> Task<void> {
-      FilePickerFilter filter{.name = "Model attachments"};
+    tasks.Launch([picker, accepted, busy, error, importer, sources]() -> Task<void> {
+      FilePickerFilter filter{.name = "Attachments"};
       for (const auto& [ext, mime] : formats) {
         if (!Supports(accepted, mime)) continue;
         filter.extensions.emplace_back(ext);
         if (std::ranges::find(filter.content_types, mime) == filter.content_types.end()) filter.content_types.emplace_back(mime);
       }
+      for (const auto ext : {"txt", "md", "csv", "json", "log", "xml", "yaml", "yml"}) {
+        filter.extensions.emplace_back(ext);
+      }
       auto selected = co_await picker->OpenFilesAsync(std::move(filter));
-      std::vector<std::shared_ptr<const kit::AgentChatAttachment>> attachments;
-      bool has_image = false;
-      bool has_file = false;
-      for (auto& file : selected) {
-        const auto type = MediaType(file);
-        auto staged = co_await imports->Stage(std::move(file), accepted);
-        if (!staged.Succeeded()) { error = staged.Error().message; continue; }
-        has_image |= type.starts_with("image/");
-        has_file |= !type.starts_with("image/");
-        attachments.push_back(std::move(staged).Value());
+      if (!selected.empty() && importer.import_files) {
+        auto imported = co_await importer.import_files(std::move(selected));
+        if (imported.Succeeded()) AppendDraftAttachments(sources, std::move(imported).Value());
+        else error = imported.Error().message;
       }
       busy = false;
-      if (attachments.empty()) co_return;
-      const bool use_image_model = has_image && image_capabilities.image_input && (!has_file || image_capabilities.file_input);
-      if (!use_image_model && ((has_image && !capabilities.image_input) || (has_file && !capabilities.file_input))) {
-        error = mixed_files;
-        co_return;
-      }
-      auto draft = sources.Get();
-      std::ranges::move(attachments, std::back_inserter(draft.attachments));
-      sources = std::move(draft);
-      if (on_staged) on_staged(use_image_model);
     });
   };
   auto entries = actions;
-  if (imports && picker && picker->CanOpenFiles() && (accepted.image_input || accepted.file_input))
+  if (imports && picker && picker->CanOpenFiles())
     entries.insert(entries.begin(), MenuItem(::app::images::folder, ::app::strings::ui_attach_files, pick));
   if (entries.empty()) return View{};
   const auto label = ::app::strings::ui_composer_add;

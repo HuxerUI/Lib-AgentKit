@@ -11,6 +11,9 @@ struct PreviewSideChats {
   std::vector<std::shared_ptr<Draft>> drafts;
   std::function<huxerui::agentkit::AgentChatRunControls(huxerui::State<huxerui::agentkit::UserRunOptions>,
       huxerui::State<huxerui::agentkit::AgentChatDraftSources>)> composer_controls;
+  std::function<std::optional<huxerui::agentkit::AgentChatAttachmentImport>(
+      huxerui::State<huxerui::agentkit::UserRunOptions>,
+      huxerui::State<huxerui::agentkit::AgentChatDraftSources>)> attachment_import;
 };
 
 huxerui::View PreviewSideChatWorkspace(huxerui::View content, std::shared_ptr<huxerui::agentkit::Conversation> conversation,

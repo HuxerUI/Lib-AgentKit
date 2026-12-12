@@ -1,10 +1,13 @@
 #include "side_chat.h"
+#include "attachment_imports.h"
 #include "chat_chrome.h"
 #include "preview_json.h"
 #include "preview_theme.h"
 #include "workspace_evidence.h"
 
 #include <app_resources.h>
+#include <huxerui/clipboard.h>
+#include <huxerui/file_drop.h>
 #include <huxerui/huxerui.h>
 
 #include <algorithm>
@@ -158,6 +161,8 @@ View SideChatPane(std::shared_ptr<const SideChatRequest> request, ViewHandle foc
   const auto draft = request->draft;
   auto controls = service && service->composer_controls
       ? std::optional{service->composer_controls(draft->next, draft->sources)} : std::nullopt;
+  auto attachment_import = service && service->attachment_import
+      ? service->attachment_import(draft->next, draft->sources) : std::nullopt;
   const auto conversation = draft->conversation.Get();
   const auto scope = request->access;
   const auto visible = [request, allowed] { return allowed.Get() && request->HasAccess(); };
@@ -241,7 +246,7 @@ View SideChatPane(std::shared_ptr<const SideChatRequest> request, ViewHandle foc
         body.push_back(ProvideEnvironment(buttons, Flow(std::move(actions)).With(Spacing(5.0F))));
       }
       body.push_back(kit::AgentChatComposer(conversation, draft->question, draft->sources, follow_up_focus,
-          std::move(controls)).Key("side-chat-input"));
+          std::move(controls), std::move(attachment_import)).Key("side-chat-input"));
     } else {
       if (draft->pending.Get()) body.push_back(Text(::app::strings::ui_sending_message, TextRole::Label).Key("chat-sending-message"));
       const auto can_send = [draft] {
@@ -277,8 +282,22 @@ View SideChatPane(std::shared_ptr<const SideChatRequest> request, ViewHandle foc
       if (controls) toolbar = controls->render({}, {});
       std::vector<View> extras;
       if (!draft->sources->attachments.empty()) extras.push_back(kit::AgentChatAttachmentChips(draft->sources));
-      body.push_back(PreviewDraftComposer(draft->question, focus, first_focused, ::app::strings::ui_ask_about_this_selection,
-          "side-chat-question", std::move(extras), std::move(toolbar), !draft->pending.Get(), can_send, submit, true));
+      body.push_back(PreviewDraftComposer({
+          .draft = draft->question,
+          .focus = focus,
+          .focused = first_focused,
+          .placeholder = ::app::strings::ui_ask_about_this_selection,
+          .input_key = "side-chat-question",
+          .extras = std::move(extras),
+          .controls = std::move(toolbar),
+          .editing = !draft->pending.Get(),
+          .send_available = can_send,
+          .submit = submit,
+          .dense = true,
+          .sources = draft->sources,
+          .attachment_import = std::move(attachment_import),
+          .on_import_error = [draft](std::string msg) { draft->error = std::move(msg); },
+      }));
     }
     if (!draft->error->empty()) body.push_back(Text(draft->error.Get(), TextRole::Label));
   } else {
@@ -423,14 +442,64 @@ View PreviewChat(std::shared_ptr<kit::Conversation> conversation, kit::AgentChat
       .With(Grow(), CrossAlign(CrossAxisAlignment::Stretch));
 }
 
+namespace {
+
+bool HandleDraftPasteKey(const KeyEvent& event, const std::shared_ptr<Clipboard>& clipboard,
+                         const kit::AgentChatAttachmentImport& importer,
+                         State<kit::AgentChatDraftSources> sources, TaskScope tasks,
+                         std::function<void(std::string)> on_error) {
+  if (!clipboard || (!importer.import_files && !importer.import_image)) return false;
+  if (event.type != KeyEventType::Down || event.repeat || event.key != Key::V ||
+      event.modifiers.alt || event.modifiers.shift) return false;
+  const bool shortcut = (event.modifiers.control && !event.modifiers.meta) ||
+                        (event.modifiers.meta && !event.modifiers.control);
+  if (!shortcut || !clipboard->SupportsSynchronousText()) return false;
+  if (const auto text = clipboard->ReadText(); text && !text->empty()) return false;
+  tasks.Launch([clipboard, importer, sources, on_error = std::move(on_error)]() -> Task<void> {
+    if (importer.import_files) {
+      auto files = co_await clipboard->ReadFilesAsync();
+      if (files.Succeeded() && !files.Value().empty()) {
+        auto imported = co_await importer.import_files(std::move(files).Value());
+        if (imported.Succeeded()) AppendDraftAttachments(sources, std::move(imported).Value());
+        else if (on_error) on_error(imported.Error().message);
+        co_return;
+      }
+    }
+    if (importer.import_image) {
+      auto image = co_await clipboard->ReadImageAsync();
+      if (image.Succeeded() && image.Value().HasValue()) {
+        auto imported = co_await importer.import_image(std::move(image).Value());
+        if (imported.Succeeded()) {
+          if (auto item = std::move(imported).Value()) AppendDraftAttachments(sources, {std::move(item)});
+        } else if (on_error) {
+          on_error(imported.Error().message);
+        }
+        co_return;
+      }
+    }
+  });
+  return true;
+}
+
+} // namespace
+
 [[huxerui::composable]]
-View PreviewDraftComposer(State<TextEditingValue> draft, ViewHandle focus, State<bool> focused,
-    StringVariant placeholder, const char* input_key, std::vector<View> extras, std::optional<View> controls,
-    bool editing, std::function<bool()> send_available, std::function<void()> submit, bool dense) {
-  auto content = std::move(extras);
+View PreviewDraftComposer(PreviewDraftComposerOptions options) {
+  const auto drop_hover = UseState(false);
+  const auto clipboard = UseApplication().Clipboard();
+  const auto tasks = UseTaskScope();
+  auto content = options.extras;
   const auto theme = UseTheme();
   const auto& colors = theme.colors;
-  const bool can_send = editing && send_available();
+  if (drop_hover.Get()) {
+    content.insert(content.begin(),
+        Text(::app::strings::ui_drop_files_to_attach, TextRole::Label)
+            .Style({Font::System(12.0F).WithWeight(FontWeight::Medium), colors.on_primary_container})
+            .With(Padding(EdgeInsets::Symmetric(10.0F, 6.0F)), CornerRadius(7.0F),
+                  Background(colors.primary_container))
+            .Key("composer-drop-hint"));
+  }
+  const bool can_send = options.editing && options.send_available();
   auto field = UseEnvironment<TextFieldStyle>();
   field.show_label = false;
   field.standard.border = field.standard.hovered_border = field.standard.focused_border = Color::Transparent();
@@ -441,9 +510,16 @@ View PreviewDraftComposer(State<TextEditingValue> draft, ViewHandle focus, State
   field.caret = colors.on_primary_container;
   field.padding = {};
   content.push_back(ProvideEnvironment(field, Row {
-    TextField(draft).Label(::app::strings::ui_message).Placeholder(placeholder)
-        .Variant(TextFieldVariant::Standard).LineLimits(TextFieldLineLimits::MultiLine(dense ? 1 : 2, 5))
-        .On<ViewEvents::KeyIntercept>([draft, submit](const KeyEvent& event) {
+    TextField(options.draft).Label(::app::strings::ui_message).Placeholder(options.placeholder)
+        .Variant(TextFieldVariant::Standard).LineLimits(TextFieldLineLimits::MultiLine(options.dense ? 1 : 2, 5))
+        .On<ViewEvents::KeyIntercept>([draft = options.draft, submit = options.submit, editing = options.editing,
+                                       clipboard, tasks, sources = options.sources,
+                                       attachment_import = options.attachment_import,
+                                       on_import_error = options.on_import_error](const KeyEvent& event) {
+          if (editing && attachment_import && sources &&
+              HandleDraftPasteKey(event, clipboard, *attachment_import, *sources, tasks, on_import_error)) {
+            return true;
+          }
           if (event.type != KeyEventType::Down || (event.key != Key::Enter && event.key != Key::NumpadEnter) ||
               event.modifiers.control || event.modifiers.alt || event.modifiers.meta) return false;
           if (draft->composition) return true;
@@ -451,10 +527,11 @@ View PreviewDraftComposer(State<TextEditingValue> draft, ViewHandle focus, State
           if (!event.repeat) submit();
           return true;
         })
-        .OnChanged([draft](const TextEditingValue& value) { draft = value; })
-        .On<ViewEvents::FocusChanged>([focused](bool value) { focused = value; }).OnSubmitted(submit)
-        .With(focus, Grow(), Enabled(editing)).Key(input_key),
-  }.With(Frame{.min_height = dense ? 38.0F : 46.0F},
+        .OnChanged([draft = options.draft](const TextEditingValue& value) { draft = value; })
+        .On<ViewEvents::FocusChanged>([focused = options.focused](bool value) { focused = value; })
+        .OnSubmitted(options.submit)
+        .With(options.focus, Grow(), Enabled(options.editing)).Key(options.input_key),
+  }.With(Frame{.min_height = options.dense ? 38.0F : 46.0F},
       Padding(EdgeInsets{.top = 4.0F, .right = 4.0F, .left = 4.0F}))).Key("message-input"));
   auto send = UseEnvironment<IconButtonStyle>();
   send.icon_size = 20.0F;
@@ -463,14 +540,38 @@ View PreviewDraftComposer(State<TextEditingValue> draft, ViewHandle focus, State
   send.foreground = colors.on_primary;
   send.disabled_foreground = colors.on_surface_variant;
   content.push_back(Row {
-    controls ? View(Column {*controls}.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch))) : View(Spacer()),
-    ProvideEnvironment(send, IconButton(::app::images::send, ::app::strings::ui_send).OnClick(submit)
+    options.controls ? View(Column {*options.controls}.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch))) : View(Spacer()),
+    ProvideEnvironment(send, IconButton(::app::images::send, ::app::strings::ui_send).OnClick(options.submit)
         .With(Enabled(can_send), Background(can_send ? colors.primary : colors.surface_container_high),
               CornerRadius(11.0F), Tooltip(::app::strings::ui_send)).Key("chat-send/Send")),
   }.With(CrossAlign(CrossAxisAlignment::Center)).Key("agent-chat-toolbar"));
-  return Column(std::move(content)).With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(10.0F),
+  View panel = Column(std::move(content)).With(Spacing(3.0F), CrossAlign(CrossAxisAlignment::Stretch), Padding(10.0F),
       CornerRadius(12.0F), Background(colors.surface_container),
-      Border{focused.Get() ? colors.primary : colors.outline}, Enabled(editing)).Key("agent-chat-composer");
+      Border{drop_hover.Get() || options.focused.Get() ? colors.primary : colors.outline}, Enabled(options.editing))
+      .Key("agent-chat-composer");
+  if (options.editing && options.sources && options.attachment_import && options.attachment_import->import_files) {
+    auto import_files = options.attachment_import->import_files;
+    panel = std::move(panel)
+        .With(FileDropTarget::Accepts({.allows_multiple = true}))
+        .On<FileDropEvents::Entered>([drop_hover](const FileDropOffer&, const FileDropEvent&) { drop_hover = true; })
+        .On<FileDropEvents::Exited>([drop_hover](const FileDropOffer&, const FileDropEvent&) { drop_hover = false; })
+        .On<FileDropEvents::Failed>([drop_hover, on_import_error = options.on_import_error](const IoError& err, const FileDropEvent&) {
+          drop_hover = false;
+          if (!err.message.empty() && on_import_error) on_import_error(err.message);
+        })
+        .On<FileDropEvents::Dropped>([drop_hover, tasks, import_files = std::move(import_files),
+                                      sources = *options.sources, on_import_error = options.on_import_error](
+            const std::vector<FileReference>& files, const FileDropEvent&) {
+          drop_hover = false;
+          if (files.empty()) return;
+          tasks.Launch([import_files, files, sources, on_import_error]() -> Task<void> {
+            auto imported = co_await import_files(files);
+            if (imported.Succeeded()) AppendDraftAttachments(sources, std::move(imported).Value());
+            else if (on_import_error) on_import_error(imported.Error().message);
+          });
+        });
+  }
+  return panel;
 }
 
 [[huxerui::composable]]
