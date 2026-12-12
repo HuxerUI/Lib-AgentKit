@@ -389,9 +389,9 @@ struct ContextSnapshot {
 /// @brief Host reader for versioned ResourceRef context. The runtime validates contents and preserves input order.
 using ContextProvider = std::function<Async<ContextSnapshot>(ContextRequest)>;
 
-/// @brief Inputs for discovering context sources in a Run's workspace before a model turn.
+/// @brief Inputs for discovering context sources before a model turn.
 struct ContextDiscoveryRequest {
-  /// Workspace bound to the Run.
+  /// Workspace bound to the Run, or empty for standalone sessions without a workspace.
   WorkspaceId workspace;
   /// Current user input, used to identify relevant context sources.
   std::string_view input;

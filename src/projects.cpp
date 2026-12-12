@@ -450,12 +450,13 @@ Async<std::vector<ModelContent>> RuntimeState::AssembleProjectInput(const RunExe
     if (std::ranges::find(extra, source) == extra.end()) extra.push_back(source);
   }
   const auto& session = sessions.at(run.view.session);
-  if (session.summary.workspace && !run.delegate && !Scope(run)) {
+  if (!run.delegate && !Scope(run)) {
     const auto epoch = access_revision;
+    const auto discovery_workspace = session.summary.workspace.value_or(WorkspaceId{});
     for (const auto& provider : agents.at(run.view.agent.id).context) {
       const auto discovery = context_source_discovery.find(provider);
       if (discovery == context_source_discovery.end()) continue;
-      auto discovered = co_await discovery->second({*session.summary.workspace, run.input.text, run.items, run.stop.get_token()});
+      auto discovered = co_await discovery->second({discovery_workspace, run.input.text, run.items, run.stop.get_token()});
       if (!discovered.Succeeded()) co_return Result::Failure(discovered.Error());
       if (run.stop.stop_requested()) co_return Fail<std::vector<ModelContent>>(ErrorCode::AlreadyClosed, "Run closed");
       if (access_revision != epoch)
