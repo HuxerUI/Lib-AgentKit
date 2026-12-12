@@ -512,7 +512,7 @@ View GeneralChat(std::shared_ptr<kit::Conversation> conversation, std::shared_pt
   const auto tasks = UseTaskScope();
   const auto error = UseState(std::string{});
   auto options = base_options;
-  options.render_form = [tasks, error](const kit::InteractionSnapshot& item,
+  options.renderers.form = [tasks, error](const kit::InteractionSnapshot& item,
       std::shared_ptr<kit::Conversation> session) -> std::optional<View> {
     const auto* form = std::get_if<kit::FormRequest>(&item.body);
     const auto* fields = form ? std::get_if<JsonValue::Object>(&form->presentation.value) : nullptr;

@@ -2045,7 +2045,7 @@ View InlinePresentation(kit::SessionId session_id, kit::ArtifactRef artifact, st
 void ConfigurePreviewArtifactReview(kit::AgentChatOptions& options, std::shared_ptr<kit::AgentRuntime> runtime,
     State<PresentationReviewPages> pages, OpenPresentationLocation open, std::shared_ptr<CodeWorkspaces> workspaces) {
   if (open) {
-    options.render_block = [runtime, pages, open, fallback = options.render_block](const kit::Message& message,
+    options.renderers.block = [runtime, pages, open, fallback = options.renderers.block](const kit::Message& message,
         const kit::ContentBlock& block, std::shared_ptr<kit::Conversation> session) -> std::optional<View> {
       const auto* artifact = std::get_if<kit::ArtifactBlock>(&block.body);
       if (!artifact || !artifact->artifact.id.value.starts_with("presentation:") || message.author == kit::MessageAuthor::User)
@@ -2057,7 +2057,7 @@ void ConfigurePreviewArtifactReview(kit::AgentChatOptions& options, std::shared_
       return InlinePresentation(snapshot->summary.id, artifact->artifact, std::move(session), runtime, snapshot->access_revision, pages, open);
     };
   }
-  options.render_artifact = [pages, runtime, workspaces = std::move(workspaces)](
+  options.renderers.artifact = [pages, runtime, workspaces = std::move(workspaces)](
       const kit::ArtifactPreview& preview, std::shared_ptr<kit::Conversation> session,
       State<kit::AgentChatDraftSources> draft) -> std::optional<View> {
     if (IsVerificationScreenshot(preview.artifact)) return ScreenshotPreview(runtime, preview.artifact).Key(preview.artifact.id.value);
@@ -2075,7 +2075,7 @@ void ConfigurePreviewArtifactReview(kit::AgentChatOptions& options, std::shared_
     return StagedPresentationReview(std::move(outline).Value(), page, preview.artifact, std::move(session), runtime, draft, pages, workspaces)
         .Key(preview.artifact.id.value + "/" + std::to_string(preview.artifact.version));
   };
-  options.render_artifact_summary = [runtime, open = std::move(open)](const kit::ArtifactPreview& preview,
+  options.renderers.artifact_summary = [runtime, open = std::move(open)](const kit::ArtifactPreview& preview,
       std::shared_ptr<kit::Conversation> session) -> std::optional<View> {
     const auto* data = preview.structured ? std::get_if<JsonValue::Object>(&preview.structured->value) : nullptr;
     if (!data) return {};
@@ -2090,10 +2090,10 @@ View PresentationChat(std::shared_ptr<kit::Conversation> conversation, std::shar
                       kit::AgentChatOptions base_options) {
   const auto drafts = UseState(Drafts{});
   const auto page = UseState(kit::AgentChatPage{});
-  const auto requested = UseState(base_options.interaction_request);
+  const auto requested = UseState(base_options.navigation.interaction_request);
   const auto next_ticket = UseState(std::uint64_t{});
-  Lifecycle([requested, external = base_options.interaction_request] { requested = external; },
-      base_options.interaction_request);
+  Lifecycle([requested, external = base_options.navigation.interaction_request] { requested = external; },
+      base_options.navigation.interaction_request);
   const auto review_pages = UseState(PresentationReviewPages{});
   const auto tasks = UseTaskScope();
   const auto colors = UseTheme().colors;
@@ -2102,10 +2102,10 @@ View PresentationChat(std::shared_ptr<kit::Conversation> conversation, std::shar
   const auto form_fields = PreviewFormFieldStyle(UseEnvironment<TextFieldStyle>(), colors);
   const auto untitled_slide = UseString(::app::strings::ui_untitled_slide);
   auto options = base_options;
-  options.page = page;
-  options.interaction_request = requested.Get();
-  options.render_form = [drafts, tasks, runtime, navigation, colors, form_fields, buttons, untitled_slide,
-                         page, requested, next_ticket, fallback = base_options.render_form](
+  options.navigation.page = page;
+  options.navigation.interaction_request = requested.Get();
+  options.renderers.form = [drafts, tasks, runtime, navigation, colors, form_fields, buttons, untitled_slide,
+                         page, requested, next_ticket, fallback = base_options.renderers.form](
       const kit::InteractionSnapshot& request, std::shared_ptr<kit::Conversation> session) -> std::optional<View> {
     const auto kind = PresentationFormKind(request);
     if (kind != PresentationBrief && kind != PresentationOutlineReview && kind != PresentationExport)
@@ -2139,7 +2139,7 @@ View PresentationChat(std::shared_ptr<kit::Conversation> conversation, std::shar
             Semantics{.role = SemanticRole::Button, .label = label}).Key("open-ppt-form")}
         .With(CrossAlign(CrossAxisAlignment::Stretch));
   };
-  if (!options.render_artifact) ConfigurePreviewArtifactReview(options, runtime, review_pages);
+  if (!options.renderers.artifact) ConfigurePreviewArtifactReview(options, runtime, review_pages);
   return PreviewChat(std::move(conversation), std::move(options));
 }
 

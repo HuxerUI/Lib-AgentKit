@@ -89,10 +89,10 @@ View ReviewDesignImpact(std::shared_ptr<kit::AgentRuntime> runtime, std::shared_
   if (target->part) initial.emplace(std::pair{target->artifact.id, target->artifact.version}, *target->part);
   const auto pages = UseState(std::move(initial));
   kit::AgentChatOptions options{
-      .review_request = kit::AgentChatReviewRequest{target->artifact, 1}, .review_only = true};
+      .navigation = {.review_request = kit::AgentChatReviewRequest{target->artifact, 1}, .review_only = true}};
   ConfigurePreviewArtifactReview(options, runtime, pages);
   if (target->diff) {
-    options.render_artifact = [target](const kit::ArtifactPreview& preview, std::shared_ptr<kit::Conversation>,
+    options.renderers.artifact = [target](const kit::ArtifactPreview& preview, std::shared_ptr<kit::Conversation>,
         State<kit::AgentChatDraftSources>) -> std::optional<View> {
       if (preview.artifact != target->artifact) return {};
       return AppliedFileDiff(target->artifact, *target->part, *target->diff);
@@ -401,9 +401,9 @@ View DesignChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr
   const auto return_focus = UseState(std::optional<ViewHandle>{});
   const auto latest_focus = UseViewHandle();
   const auto local_composer_focus = UseViewHandle();
-  const auto composer_focus = base_options.composer_focus.value_or(local_composer_focus);
+  const auto composer_focus = base_options.composer.focus.value_or(local_composer_focus);
   const auto local_sources = UseState(kit::AgentChatDraftSources{});
-  const auto draft_sources = base_options.draft_sources.value_or(local_sources);
+  const auto draft_sources = base_options.composer.sources.value_or(local_sources);
   Lifecycle([conversation, snapshot, error, tasks] {
     auto subscription = std::make_shared<std::optional<kit::Subscription>>();
     auto observe = tasks.Launch([conversation, snapshot, subscription, error]() -> Task<void> {
@@ -586,13 +586,13 @@ View DesignChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr
   }
 
   auto options = base_options;
-  options.render_artifact = [fallback = base_options.render_artifact](const kit::ArtifactPreview& item,
+  options.renderers.artifact = [fallback = base_options.renderers.artifact](const kit::ArtifactPreview& item,
       std::shared_ptr<kit::Conversation> session, State<kit::AgentChatDraftSources> draft) -> std::optional<View> {
     if (auto design = RenderDesignArtifact(item)) return design;
     return fallback ? fallback(item, std::move(session), draft) : std::nullopt;
   };
-  if (options.review_only) return PreviewChat(conversation, std::move(options));
-  options.render_block = [snapshot, open, source_focus, fallback = base_options.render_block](const kit::Message& message,
+  if (options.navigation.review_only) return PreviewChat(conversation, std::move(options));
+  options.renderers.block = [snapshot, open, source_focus, fallback = base_options.renderers.block](const kit::Message& message,
       const kit::ContentBlock& block, std::shared_ptr<kit::Conversation> session) -> std::optional<View> {
     const auto* artifact = std::get_if<kit::ArtifactBlock>(&block.body);
     if (!artifact || !artifact->artifact.id.value.starts_with(DesignArtifactPrefix) || message.author == kit::MessageAuthor::User)
@@ -608,8 +608,8 @@ View DesignChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr
           open(ref);
         }).Key("design-inline/" + artifact->artifact.id.value + "/" + std::to_string(artifact->artifact.version));
   };
-  options.open_artifact_review = [show_published, source_focus, request_id, impact, impact_message,
-      fallback = base_options.open_artifact_review](const kit::ArtifactPreview& item, std::optional<ViewHandle> origin) {
+  options.navigation.open_artifact_review = [show_published, source_focus, request_id, impact, impact_message,
+      fallback = base_options.navigation.open_artifact_review](const kit::ArtifactPreview& item, std::optional<ViewHandle> origin) {
     if (item.type != DesignArtifactType) return fallback && fallback(item, std::move(origin));
     request_id += 1;
     source_focus = std::move(origin);
@@ -618,7 +618,7 @@ View DesignChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr
     show_published(item);
     return true;
   };
-  options.render_form = [review, selected, error, impact, impact_message, request_id, source_focus](
+  options.renderers.form = [review, selected, error, impact, impact_message, request_id, source_focus](
       const kit::InteractionSnapshot& request, std::shared_ptr<kit::Conversation>) -> std::optional<View> {
     const auto* document = DesignForm(request);
     if (!document) return {};
@@ -635,8 +635,8 @@ View DesignChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr
       impact_message = "";
     });
   };
-  options.draft_sources = draft_sources;
-  options.composer_focus = composer_focus;
+  options.composer.sources = draft_sources;
+  options.composer.focus = composer_focus;
 
   std::vector<View> conversation_page;
   const bool latest_in_history = !versions.empty() && std::ranges::any_of(current->messages, [&](const auto& message) {
@@ -740,7 +740,7 @@ huxerui::WindowHandle OpenPreviewDesignReview(const huxerui::ApplicationHandle& 
     std::optional<File> evidence) {
   return app.OpenWindow([conversation = std::move(conversation), runtime = std::move(runtime), location = std::move(location),
                          draft_sources, evidence] {
-    return DesignChat(conversation, runtime, {.draft_sources = draft_sources}, location, evidence);
+    return DesignChat(conversation, runtime, {.composer = {.sources = draft_sources}}, location, evidence);
   }, {.title = std::move(title) + " - Design review", .initial_size = {900.0F, 760.0F}});
 }
 

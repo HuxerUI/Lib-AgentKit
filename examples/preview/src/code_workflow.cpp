@@ -1064,14 +1064,14 @@ View CodeChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr<k
     }});
   };
   auto options = base_options;
-  options.review_attachment_label = CodeReviewAttachmentLabel;
-  options.render_form = [editor, tasks, workspace](
+  options.labels.review_attachment = CodeReviewAttachmentLabel;
+  options.renderers.form = [editor, tasks, workspace](
       const kit::InteractionSnapshot& request, std::shared_ptr<kit::Conversation> session) -> std::optional<View> {
     const auto* form = std::get_if<kit::FormRequest>(&request.body);
     if (!form || form->presentation != JsonValue{std::string(scope_form)}) return {};
     return ScopeView(request, std::move(session), editor, tasks, workspace);
   };
-  options.render_artifact = [fallback = base_options.render_artifact, open_editor, workspace](
+  options.renderers.artifact = [fallback = base_options.renderers.artifact, open_editor, workspace](
                             const kit::ArtifactPreview& preview, std::shared_ptr<kit::Conversation> session,
                             State<kit::AgentChatDraftSources> draft) -> std::optional<View> {
     if (auto design = RenderDesignArtifact(preview)) return design;
@@ -1079,7 +1079,7 @@ View CodeChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr<k
         workspace && workspace->NativeFolder() ? open_editor : std::function<void(std::string, std::string)>{})) return diff;
     return fallback ? fallback(preview, std::move(session), draft) : std::nullopt;
   };
-  if (base_options.review_only || !workspace || !workspace->NativeFolder())
+  if (base_options.navigation.review_only || !workspace || !workspace->NativeFolder())
     return PreviewChat(std::move(conversation), std::move(options));
   return CodeWorkspaceConversation(std::move(conversation), std::move(options), std::move(runtime), *workspace,
       std::move(evidence), [open_editor] { open_editor({}, {}); });

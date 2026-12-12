@@ -75,7 +75,7 @@ constexpr bool local_file_tools_available = false;
 constexpr bool local_file_tools_available = true;
 #endif
 
-constexpr kit::AgentChatLayoutStyle preview_chat_layout{
+const kit::AgentChatLayoutStyle preview_chat_layout{
     .content_width = 0.0F, .chat_bubbles = true, .show_run_activity = true};
 
 const kit::AgentId selection_agent{"preview.side-chat"};
@@ -1857,8 +1857,10 @@ std::shared_ptr<PreviewService> InstallPreview(ApplicationContext& context, std:
   service->run_settings = std::make_shared<agentkit_preview::RunSettings>();
   auto selection = std::make_shared<agentkit_preview::PreviewSideChats>(agentkit_preview::PreviewSideChats{nullptr, selection_agent});
   context.Provide(service);
-  context.Provide(std::make_shared<kit::AgentChatModelAvatar>([settings = service->run_settings](
-      const kit::ModelProviderRef& model, Color foreground) { return settings->ModelAvatar(model, foreground); }));
+  context.Provide(std::make_shared<kit::AgentChatModelAvatar>(kit::AgentChatModelAvatar{
+      [settings = service->run_settings](const kit::ModelProviderRef& model, Color foreground) {
+        return settings->ModelAvatar(model, foreground);
+      }}));
   context.Provide(std::make_shared<State<agentkit_preview::PreviewSettings>>(service->settings));
   context.Provide(selection);
   const auto tasks = UseApplicationTaskScope();
@@ -2518,14 +2520,14 @@ View PreviewConversation(kit::AgentId agent, std::shared_ptr<kit::Conversation> 
                          kit::AgentChatReviewHeader review_header = {}) {
   const auto selection = UseState(std::shared_ptr<const kit::AgentChatTextSelection>{});
   const auto local_draft = UseState(kit::AgentChatDraftSources{});
-  const auto draft = base_options.draft_sources.value_or(local_draft);
+  const auto draft = base_options.composer.sources.value_or(local_draft);
   const auto local_focus = UseViewHandle();
-  const auto focus = base_options.composer_focus.value_or(local_focus);
+  const auto focus = base_options.composer.focus.value_or(local_focus);
   auto options = base_options;
   options.selection = selection;
-  options.draft_sources = draft;
-  options.composer_focus = focus;
-  options.render_artifact = [runtime, workspace, evidence, fallback = base_options.render_artifact](
+  options.composer.sources = draft;
+  options.composer.focus = focus;
+  options.renderers.artifact = [runtime, workspace, evidence, fallback = base_options.renderers.artifact](
       const kit::ArtifactPreview& preview, std::shared_ptr<kit::Conversation> owner,
       State<kit::AgentChatDraftSources> sources) -> std::optional<View> {
     if (auto review = agentkit_preview::RenderWorkspaceChangeReview(preview, owner, runtime, workspace, evidence)) return review;
@@ -2687,7 +2689,8 @@ View DetachedArtifactReview(std::shared_ptr<kit::Conversation> conversation, std
                             std::optional<State<kit::AgentChatDraftSources>> draft_sources) {
   const auto pages = UseState(std::move(initial_pages));
   kit::AgentChatOptions options{
-      .draft_sources = draft_sources, .review_request = std::move(request), .review_only = true};
+      .composer = {.sources = draft_sources},
+      .navigation = {.review_request = std::move(request), .review_only = true}};
   agentkit_preview::ConfigurePreviewArtifactReview(options, runtime, pages);
   const auto service = UseService<PreviewService>();
   const auto snapshot = conversation->Snapshot();
@@ -3602,38 +3605,40 @@ View PreviewShell() {
         }
       }
       kit::AgentChatOptions options{
-          .draft_sources = composer.sources,
-          .draft = composer.text,
-          .run_controls = kit::AgentChatRunControls{composer.next,
-              [service, dialogs, goal_session, next = composer.next, skills = composer.skills,
-               error = composer.preference_error, sources = composer.sources](
-                  const kit::SessionSummary& summary, std::optional<kit::RunStartBinding> current) {
-                std::vector<View> actions;
-                auto caps = service->run_settings->Capabilities(next->model, summary.agent.id);
-                if (current) {
-                  const auto active = service->run_settings->Capabilities(current->model, summary.agent.id);
-                  caps.image_input |= active.image_input;
-                  caps.file_input |= active.file_input;
-                }
-                auto save_preference = [service, id = summary.id] { SaveComposerPreference(service, id); };
-                std::vector<MenuEntry> add_items{
-                    MenuItem(::app::images::goal, ::app::strings::ui_goal, [goal_session, id = summary.id] { goal_session = id; })};
-                if (summary.project) add_items.push_back(ProjectContextAction(dialogs, service->runtime, *summary.project, sources));
-                if (auto add = PreviewComposerAddAction(service, summary.agent.id, next, sources, caps, save_preference, std::move(add_items)))
-                  actions.push_back(std::move(*add));
-                if (summary.agent.id == agentkit_preview::GeneralAgent || (service->imported_skills && service->imported_skills->HasEnabled()))
-                  actions.push_back(agentkit_preview::SkillPicker(service->runtime, {summary.id}, skills));
-                auto controls = agentkit_preview::RunSettingsControls(service->run_settings, next, summary.agent.id,
-                    std::move(save_preference), Flow(std::move(actions)).With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Center)),
-                    AddModelAction(service), service->settings->file_access.mode);
-                if (error.Get().empty()) return controls;
-                return View(Column{std::move(controls), Text(error.Get(), TextRole::Label)}.With(Spacing(4.0F)));
-              },
-              [settings = service->run_settings, resources](const kit::RunStartBinding& binding) { return settings->Describe(binding, *resources); }},
-          .recovered_references = composer.recovered,
-          .draft_skills = composer.skills,
-          .review_request = selection.review, .interaction_request = selection.interaction,
-          .agent_label = [resources](const kit::AgentRef& ref) { return resources->GetString(PreviewAgentLabel(ref)); }};
+          .composer = {
+              .draft = composer.text,
+              .sources = composer.sources,
+              .recovered_references = composer.recovered,
+              .skills = composer.skills,
+              .run_controls = kit::AgentChatRunControls{composer.next,
+                  [service, dialogs, goal_session, next = composer.next, skills = composer.skills,
+                   error = composer.preference_error, sources = composer.sources](
+                      const kit::SessionSummary& summary, std::optional<kit::RunStartBinding> current) {
+                    std::vector<View> actions;
+                    auto caps = service->run_settings->Capabilities(next->model, summary.agent.id);
+                    if (current) {
+                      const auto active = service->run_settings->Capabilities(current->model, summary.agent.id);
+                      caps.image_input |= active.image_input;
+                      caps.file_input |= active.file_input;
+                    }
+                    auto save_preference = [service, id = summary.id] { SaveComposerPreference(service, id); };
+                    std::vector<MenuEntry> add_items{
+                        MenuItem(::app::images::goal, ::app::strings::ui_goal, [goal_session, id = summary.id] { goal_session = id; })};
+                    if (summary.project) add_items.push_back(ProjectContextAction(dialogs, service->runtime, *summary.project, sources));
+                    if (auto add = PreviewComposerAddAction(service, summary.agent.id, next, sources, caps, save_preference, std::move(add_items)))
+                      actions.push_back(std::move(*add));
+                    if (summary.agent.id == agentkit_preview::GeneralAgent || (service->imported_skills && service->imported_skills->HasEnabled()))
+                      actions.push_back(agentkit_preview::SkillPicker(service->runtime, {summary.id}, skills));
+                    auto controls = agentkit_preview::RunSettingsControls(service->run_settings, next, summary.agent.id,
+                        std::move(save_preference), Flow(std::move(actions)).With(Spacing(4.0F), CrossAlign(CrossAxisAlignment::Center)),
+                        AddModelAction(service), service->settings->file_access.mode);
+                    if (error.Get().empty()) return controls;
+                    return View(Column{std::move(controls), Text(error.Get(), TextRole::Label)}.With(Spacing(4.0F)));
+                  },
+                  [settings = service->run_settings, resources](const kit::RunStartBinding& binding) { return settings->Describe(binding, *resources); }},
+          },
+          .navigation = {.review_request = selection.review, .interaction_request = selection.interaction},
+          .labels = {.agent = [resources](const kit::AgentRef& ref) { return resources->GetString(PreviewAgentLabel(ref)); }}};
       {
         auto caps = service->run_settings->Capabilities(composer.next->model, agent);
         if (snapshot && snapshot->summary.active_run) {
@@ -3644,11 +3649,11 @@ View PreviewShell() {
             caps.file_input |= running.file_input;
           }
         }
-        options.attachment_import = PreviewComposerAttachmentImport(service, agent, composer.next, composer.sources, caps,
+        options.composer.attachment_import = PreviewComposerAttachmentImport(service, agent, composer.next, composer.sources, caps,
             [service, id = selection.id] { SaveComposerPreference(service, id); },
             resources->GetString(::app::strings::ui_attachment_model_required));
       }
-      options.render_block = [service, select_session, owner = selection.id](const kit::Message& message, const kit::ContentBlock& block,
+      options.renderers.block = [service, select_session, owner = selection.id](const kit::Message& message, const kit::ContentBlock& block,
           std::shared_ptr<kit::Conversation> conversation) -> std::optional<View> {
         if (const auto* custom = std::get_if<kit::CustomBlock>(&block.body);
             custom && custom->type == agentkit_preview::CollaborationDispatchContent)
@@ -3662,8 +3667,8 @@ View PreviewShell() {
         }
         return RenderPreviewBlock(*service, message, block, std::move(conversation));
       };
-      options.review_attachment_label = agentkit_preview::CodeReviewAttachmentLabel;
-      options.tool_label = [resources](const kit::ToolRef& tool) -> std::string {
+      options.labels.review_attachment = agentkit_preview::CodeReviewAttachmentLabel;
+      options.labels.tool = [resources](const kit::ToolRef& tool) -> std::string {
         using namespace agentkit_preview;
         if (tool.id == CollaborationActivity) return resources->GetString(::app::strings::ui_collaboration_activity);
         if (tool.id == ReadCodeFiles || tool.id == ReadWorkspaceFiles) return resources->GetString(::app::strings::ui_activity_read_files);
@@ -3751,10 +3756,11 @@ View PreviewShell() {
       auto chat = PreviewConversation(agent, selection.conversation, service->runtime, std::move(options),
           std::move(code_workspace), service->workspace_evidence, std::move(review_header));
       const auto run = snapshot && snapshot->summary.active_run ? snapshot->summary.run_state : std::nullopt;
+      auto chat_layout = preview_chat_layout;
+      chat_layout.inline_tool_updates = {agentkit_preview::UpdateRunPlan};
       return agentkit_preview::SessionWorkspace(selection.conversation,
-          ProvideEnvironment(preview_chat_layout,
-              ProvideEnvironment(kit::AgentChatInlineToolUpdates{{agentkit_preview::UpdateRunPlan}},
-                  ProvideEnvironment(agentkit_preview::ChatChrome{std::move(chrome)}, std::move(chat)))),
+          ProvideEnvironment(std::move(chat_layout),
+              ProvideEnvironment(agentkit_preview::ChatChrome{std::move(chrome)}, std::move(chat))),
           service->runtime, run,
           goal_session.Get() == selection.id, [goal_session] { goal_session = kit::SessionId{}; },
           [select_session](kit::PendingApproval approval) {

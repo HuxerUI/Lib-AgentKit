@@ -245,8 +245,13 @@ View SideChatPane(std::shared_ptr<const SideChatRequest> request, ViewHandle foc
         }
         body.push_back(ProvideEnvironment(buttons, Flow(std::move(actions)).With(Spacing(5.0F))));
       }
-      body.push_back(kit::AgentChatComposer(conversation, draft->question, draft->sources, follow_up_focus,
-          std::move(controls), std::move(attachment_import)).Key("side-chat-input"));
+      body.push_back(kit::AgentChatComposer(conversation, {
+          .draft = draft->question,
+          .sources = draft->sources,
+          .focus = follow_up_focus,
+          .run_controls = std::move(controls),
+          .attachment_import = std::move(attachment_import),
+      }).Key("side-chat-input"));
     } else {
       if (draft->pending.Get()) body.push_back(Text(::app::strings::ui_sending_message, TextRole::Label).Key("chat-sending-message"));
       const auto can_send = [draft] {
@@ -421,7 +426,7 @@ kit::AgentChatReviewHeader PreviewArtifactHeader(const ThemeSpec& theme,
 [[huxerui::composable]]
 View PreviewChat(std::shared_ptr<kit::Conversation> conversation, kit::AgentChatOptions options, std::optional<View> actions) {
   auto body = options;
-  body.render_form = [render = std::move(body.render_form)](
+  body.renderers.form = [render = std::move(body.renderers.form)](
       const kit::InteractionSnapshot& item, std::shared_ptr<kit::Conversation> chat) -> std::optional<View> {
     if (render) {
       if (auto view = render(item, chat)) return view;
@@ -434,8 +439,8 @@ View PreviewChat(std::shared_ptr<kit::Conversation> conversation, kit::AgentChat
   const auto chrome = UseEnvironment<ChatChrome>();
   if (!chrome.header) return kit::AgentChat(conversation, std::move(body));
   const auto local_page = UseState(kit::AgentChatPage{});
-  const auto page = options.page.value_or(local_page);
-  body.page = page;
+  const auto page = options.navigation.page.value_or(local_page);
+  body.navigation.page = page;
   auto header = (*chrome.header)(page.Get(), actions);
   return Column{header ? std::move(*header) : View{Spacer().With(Grow(0.0F), Frame{.height = 0.0F, .max_height = 0.0F})},
       kit::AgentChat(conversation, std::move(body)).With(Grow()).Key("preview-chat-body")}

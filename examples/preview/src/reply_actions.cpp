@@ -208,10 +208,10 @@ std::shared_ptr<kit::AgentChatReplyActions> MakeReplyActions(TaskScope tasks, Fi
     }
     state->saving = false;
   });
-  return std::make_shared<kit::AgentChatReplyActions>([state](
+  return std::make_shared<kit::AgentChatReplyActions>(kit::AgentChatReplyActions{[state](
       std::shared_ptr<const kit::Message> reply, std::function<void()> regenerate) -> View {
     return ReplyToolbar(state, std::move(reply), std::move(regenerate));
-  });
+  }});
 }
 
 } // namespace agentkit_preview

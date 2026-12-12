@@ -3932,7 +3932,7 @@ void VerifyDomainReviewWindows(const File& root) {
     if (!state->ready.Get()) return Text("Preparing the review versions");
     const auto reveal = [&](const char* key) -> View {
       if (state->show_design.Get()) {
-        return Column{DesignChat(state->design, state->runtime, {.draft_sources = state->draft}, state->board)}.With(Grow()).Key(key);
+        return Column{DesignChat(state->design, state->runtime, {.composer = {.sources = state->draft}}, state->board)}.With(Grow()).Key(key);
       }
       PresentationReviewPages seed{{{state->deck.artifact.id, state->deck.artifact.version}, kit::PartId{"slide-2"}}};
       return Column{DetachedArtifactReview(state->ppt, state->runtime, PptAgent, state->deck, std::move(seed), state->draft)}.With(Grow()).Key(key);
@@ -4036,8 +4036,8 @@ void VerifyReviewApproval(const File& root) {
     auto second = opened->request;
     if (fixture->stale.Get()) { ++second.ticket; ++second.approval->version; }
     auto pane = [&](std::shared_ptr<kit::Conversation> conversation, kit::AgentChatReviewRequest request, const char* key) {
-      kit::AgentChatOptions options{.draft_sources = fixture->draft_sources, .review_request = std::move(request),
-          .review_only = true};
+      kit::AgentChatOptions options{.composer = {.sources = fixture->draft_sources},
+          .navigation = {.review_request = std::move(request), .review_only = true}};
       return Column{agentkit_preview::CodeChat(std::move(conversation), fixture->runtime, std::move(options))}.With(Grow()).Key(key);
     };
     return Row{pane(opened->first, opened->request, "first-review"), pane(opened->second, second, "second-review")};
@@ -10510,7 +10510,7 @@ View PresentationReworkFixtureView(File root, std::shared_ptr<PresentationRework
     const auto current = session->Snapshot();
     if (!current) return Text("Opening conversation");
     auto runtime = fixture->runtime;
-    kit::AgentChatOptions options{.review_request = jump.Get()};
+    kit::AgentChatOptions options{.navigation = {.review_request = jump.Get()}};
     agentkit_preview::ConfigurePreviewArtifactReview(options, runtime, pages,
         [runtime, tasks, displayed, pages, jump, navigation_error, fixture](agentkit_preview::PresentationLocation target) {
           tasks.Launch([runtime, displayed, pages, jump, target, navigation_error, fixture]() -> Task<void> {
