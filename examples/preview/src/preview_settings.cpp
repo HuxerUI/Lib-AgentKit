@@ -4,6 +4,7 @@
 #include "code_workspace.h"
 
 #include "general_workflow.h"
+#include "mcp_templates.h"
 #include "preview_theme.h"
 #include "settings_transfer.h"
 #include "../../../support/token_count.h"
@@ -1162,6 +1163,34 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
           open({.id = kit::NewCommandId().value});
         }).With(Enabled(mcp && !busy.Get() && draft->mcp_servers.size() < 12))).Key("settings-add-mcp"),
         stack_fields, colors)};
+    std::string default_workspace_dir;
+    if (workspaces) {
+      for (const auto& folder : workspaces->Folders()) {
+        if (const auto native = folder.NativeFolder()) {
+          default_workspace_dir = native->Path();
+          break;
+        }
+      }
+    }
+    std::vector<View> template_buttons;
+    for (const auto& tpl : BuiltinMcpTemplates()) {
+      const std::string tip = std::string(tpl.description) + "\n" + std::string(tpl.setup_hint);
+      template_buttons.push_back(ProvideEnvironment(secondary,
+          Button(std::string(tpl.name))
+              .OnClick([open, id = std::string(tpl.id), default_workspace_dir] {
+                open(InstantiateMcpTemplate(id, kit::NewCommandId().value, default_workspace_dir));
+              })
+              .With(Enabled(mcp && !busy.Get() && draft->mcp_servers.size() < 12), Tooltip(tip))
+              .Key("settings-mcp-template-" + std::string(tpl.id))));
+    }
+    rows.push_back(Column{
+        Text(::app::strings::ui_mcp_templates)
+            .Style({Font::System(13.5F).WithWeight(FontWeight::Medium), colors.on_surface}),
+        Text(::app::strings::ui_mcp_templates_help)
+            .Style({Font::System(12.5F), colors.on_surface_variant}),
+        Flow(std::move(template_buttons)).With(Spacing(8.0F)),
+    }.With(Padding(EdgeInsets::Symmetric(0.0F, 12.0F)), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch))
+        .Key("settings-mcp-templates"));
     for (const auto& server : draft->mcp_servers) {
       const auto status = mcp ? mcp->ConnectionStatus(server) : std::nullopt;
       const auto status_text = !server.enabled ? StringVariant{::app::strings::ui_extension_disabled} :

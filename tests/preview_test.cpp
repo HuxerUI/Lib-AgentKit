@@ -25,6 +25,7 @@
 #include "../examples/preview/src/local_files.h"
 #include "../examples/preview/src/markdown_images.h"
 #include "../examples/preview/src/mcp_oauth.h"
+#include "../examples/preview/src/mcp_templates.h"
 #include "../examples/preview/src/preview_json.h"
 #include "../examples/preview/src/preview_settings.h"
 #include "../examples/preview/src/design_to_code.h"
@@ -12386,6 +12387,78 @@ void VerifyP13AndP14() {
       "Missing references section in HTML");
 }
 
+void VerifyP23PdfAndMcp() {
+  using namespace agentkit_preview;
+  const auto require = [](bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+  };
+
+  // 1. Built-in MCP templates all instantiate to valid McpServer definitions.
+  const auto& templates = BuiltinMcpTemplates();
+  require(templates.size() >= 4, "Expected at least 4 built-in MCP templates");
+  for (std::size_t i = 0; i < templates.size(); ++i) {
+    const auto server = InstantiateMcpTemplate(templates[i].id, "100" + std::to_string(i), "D:\\Workspace\\Demo");
+    ValidateMcpServer(server);
+    require(!server.name.empty(), "Template produced empty server name");
+    if (templates[i].stdio) {
+      require(server.program.has_value() && !server.program->executable.empty(),
+          "Stdio template missing executable");
+    } else {
+      require(!server.program.has_value() && !server.url.empty(),
+          "HTTP template missing URL");
+    }
+  }
+#ifdef _WIN32
+  const auto fs_server = InstantiateMcpTemplate("filesystem-stdio", "2001", "D:\\Workspace\\Demo");
+  ValidateMcpServer(fs_server);
+  require(fs_server.program && fs_server.program->arguments.size() == 3 &&
+          fs_server.program->arguments[2] == "D:\\Workspace\\Demo",
+      "Filesystem template did not inject default workspace directory");
+#endif
+
+  // 2. Scanned (no-text) PDF visual fallback + thumbnail PNG rendering via HuxerUI::PDF.
+  const std::string scanned_pdf =
+      "%PDF-1.4\n"
+      "1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n"
+      "2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n"
+      "3 0 obj << /Type /Page /Parent 2 0 R /MediaBox [0 0 300 400] /Contents 4 0 R >> endobj\n"
+      "4 0 obj << /Length 31 >> stream\n"
+      "0.2 0.4 0.8 rg 20 20 260 360 re f\n"
+      "endstream endobj\n"
+      "xref\n0 5\n"
+      "0000000000 65535 f \n"
+      "0000000009 00000 n \n"
+      "0000000058 00000 n \n"
+      "0000000115 00000 n \n"
+      "0000000199 00000 n \n"
+      "trailer << /Size 5 /Root 1 0 R >>\n"
+      "startxref\n282\n%%EOF\n";
+  huxerui::Bytes pdf_bytes(scanned_pdf.size());
+  std::transform(scanned_pdf.begin(), scanned_pdf.end(), pdf_bytes.begin(),
+      [](char c) { return static_cast<std::byte>(static_cast<unsigned char>(c)); });
+
+  const auto is_png = [](const huxerui::Bytes& b) {
+    return b.size() > 8 &&
+        b[0] == std::byte{0x89} && b[1] == std::byte{0x50} &&
+        b[2] == std::byte{0x4E} && b[3] == std::byte{0x47};
+  };
+
+  auto no_vision = ExtractPdfDocument("scan.pdf", pdf_bytes, 200 * 1024, false);
+  require(!no_vision.Succeeded(), "Expected scanned PDF without vision capability to report error");
+
+  auto with_vision = ExtractPdfDocument("scan.pdf", pdf_bytes, 200 * 1024, true);
+  require(with_vision.Succeeded(), "Expected scanned PDF with vision fallback to succeed");
+  require(with_vision.Value().visual_fallback, "Expected visual_fallback flag set");
+  require(with_vision.Value().page_count == 1, "Expected 1 page");
+  require(is_png(with_vision.Value().visual_fallback_png), "Expected valid PNG bytes for visual fallback");
+  require(is_png(with_vision.Value().thumbnail_png), "Expected valid PNG bytes for thumbnail");
+  require(with_vision.Value().summary_detail.find("visual") != std::string::npos,
+      "Expected visual indicator in summary_detail");
+
+  const auto thumb = RenderPdfThumbnailPng(pdf_bytes, 240);
+  require(is_png(thumb), "RenderPdfThumbnailPng did not produce valid PNG bytes");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -12414,6 +12487,13 @@ int main(int argc, char** argv) {
     try {
       VerifyP13AndP14();
       std::cout << "Preview P1.3 Report Document and P1.4 Command Allowlist checks passed\n";
+      return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--p23-pdf-mcp") {
+    try {
+      VerifyP23PdfAndMcp();
+      std::cout << "Preview P2.3 MCP Templates and Scanned PDF Visual Fallback checks passed\n";
       return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
   }

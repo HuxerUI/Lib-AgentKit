@@ -240,6 +240,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
             examples/preview/src/mcp_connections.cpp
             examples/preview/src/mcp_stdio.cpp
             examples/preview/src/mcp_oauth.cpp
+            examples/preview/src/mcp_templates.cpp
             examples/preview/src/code_workspace.cpp
             examples/preview/src/code_tools.cpp
             examples/preview/src/code_tests.cpp
@@ -393,6 +394,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
     add_test(NAME huxerui_agentkit_m3_workflows_tests COMMAND huxerui_agentkit_preview_tests --m3-workflows)
     add_test(NAME huxerui_agentkit_memory_index_tests COMMAND huxerui_agentkit_preview_tests --memory-index)
     add_test(NAME huxerui_agentkit_p13_p14_tests COMMAND huxerui_agentkit_preview_tests --p13-p14)
+    add_test(NAME huxerui_agentkit_p23_pdf_mcp_tests COMMAND huxerui_agentkit_preview_tests --p23-pdf-mcp)
     find_package(Git QUIET)
     if (Git_FOUND AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
         add_test(NAME huxerui_agentkit_worktree_tests COMMAND huxerui_agentkit_preview_tests --worktree)

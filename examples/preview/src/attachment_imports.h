@@ -15,6 +15,7 @@ public:
   huxerui::agentkit::Async<std::shared_ptr<const huxerui::agentkit::AgentChatAttachment>> StageImage(
       huxerui::ImageAsset image, huxerui::agentkit::ModelCapabilities capabilities, std::string name = {});
   huxerui::agentkit::Async<huxerui::agentkit::ArtifactDraft> Resolve(huxerui::agentkit::ArtifactId id);
+  std::optional<std::string> StagedMediaType(const huxerui::agentkit::ArtifactId& id) const;
 
   const huxerui::File& Directory() const { return directory_; }
 

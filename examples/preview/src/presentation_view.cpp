@@ -5,6 +5,7 @@
 #include "presentation_view.h"
 
 #include "general_workflow.h"
+#include "pdf_documents.h"
 #include "presentation_export.h"
 #include "presentation_tools.h"
 #include "presentation_workflow.h"
@@ -2404,6 +2405,18 @@ void ConfigurePreviewArtifactReview(kit::AgentChatOptions& options, std::shared_
       State<kit::AgentChatDraftSources> draft) -> std::optional<View> {
     if (IsVerificationScreenshot(preview.artifact)) return ScreenshotPreview(runtime, preview.artifact).Key(preview.artifact.id.value);
     if (IsReportDocumentArtifact(preview.artifact)) return RenderReportDocumentReview(preview);
+    if (preview.structured) {
+      if (const auto* fields = std::get_if<JsonValue::Object>(&preview.structured->value)) {
+        const auto kind = fields->find("kind");
+        const auto file = fields->find("file");
+        if (kind != fields->end() && file != fields->end() &&
+            kind->second == JsonValue{std::string("application/pdf")}) {
+          if (const auto* path = std::get_if<std::string>(&file->second.value); path && !path->empty()) {
+            return RenderPdfArtifactReview(preview.artifact, File(*path));
+          }
+        }
+      }
+    }
     if (!preview.artifact.id.value.starts_with("presentation:") || !preview.structured) return {};
     auto outline = ReadPresentationOutline(*preview.structured);
     if (!outline.Succeeded()) return Text(outline.Error().message);

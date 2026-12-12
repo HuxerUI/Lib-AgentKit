@@ -4,6 +4,7 @@
 
 #include "attachment_imports.h"
 #include "pdf_documents.h"
+#include "preview_json.h"
 
 #include <algorithm>
 #include <array>
@@ -181,13 +182,22 @@ kit::Async<std::shared_ptr<const kit::AgentChatAttachment>> AttachmentImports::S
   std::optional<ImageAsset> preview;
   if (extract_pdf) {
     auto extracted = co_await RunWorker(ExtractPdfDocument, std::string(source.Name()), std::move(bytes),
-        static_cast<std::size_t>(200 * 1024));
+        static_cast<std::size_t>(200 * 1024), capabilities.image_input);
     if (!extracted.Succeeded()) co_return kit::AgentResult<Entry>::Failure(extracted.Error());
-    const auto& md = extracted.Value().markdown;
-    bytes.assign(reinterpret_cast<const std::byte*>(md.data()),
-                 reinterpret_cast<const std::byte*>(md.data() + md.size()));
-    media_type = "text/markdown";
-    detail = std::move(extracted.Value().summary_detail);
+    auto doc = std::move(extracted).Value();
+    if (doc.visual_fallback && !doc.visual_fallback_png.empty()) {
+      bytes = std::move(doc.visual_fallback_png);
+      media_type = "image/png";
+      preview = TryMakeImagePreview("image/png", !doc.thumbnail_png.empty() ? doc.thumbnail_png : bytes);
+      detail = std::move(doc.summary_detail);
+    } else {
+      const auto& md = doc.markdown;
+      bytes.assign(reinterpret_cast<const std::byte*>(md.data()),
+                   reinterpret_cast<const std::byte*>(md.data() + md.size()));
+      media_type = "text/markdown";
+      if (!doc.thumbnail_png.empty()) preview = TryMakeImagePreview("image/png", doc.thumbnail_png);
+      detail = std::move(doc.summary_detail);
+    }
   } else if (text_file) {
     std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
@@ -195,6 +205,10 @@ kit::Async<std::shared_ptr<const kit::AgentChatAttachment>> AttachmentImports::S
       co_return Fail<Entry>(kit::ErrorCode::InvalidArgument, "The selected text file is not valid UTF-8.");
     }
     detail = FormatByteSize(bytes.size());
+  } else if (native_pdf) {
+    auto thumb = co_await RunWorker(RenderPdfThumbnailPng, bytes, 240);
+    if (!thumb.empty()) preview = TryMakeImagePreview("image/png", thumb);
+    detail = "PDF \xC2\xB7 " + FormatByteSize(bytes.size());
   } else {
     preview = TryMakeImagePreview(media_type, bytes);
     detail = FormatByteSize(bytes.size());
@@ -281,6 +295,14 @@ kit::Async<kit::ArtifactDraft> AttachmentImports::Resolve(kit::ArtifactId id) {
       .name = selected->attachment.name, .storage_handle = handle, .size_bytes = selected->bytes.size()});
 }
 
+std::optional<std::string> AttachmentImports::StagedMediaType(const kit::ArtifactId& id) const {
+  const auto found = drafts_.find(id);
+  if (found == drafts_.end()) return {};
+  const auto selected = found->second.lock();
+  if (!selected) return {};
+  return selected->media_type;
+}
+
 kit::ArtifactStore WithAttachmentImports(kit::ArtifactStore artifacts, std::shared_ptr<AttachmentImports> imports) {
   artifacts.resolve_staged_attachment = [imports](kit::ActionParty actor, kit::SessionId, kit::ArtifactId id)
       -> kit::Async<kit::ArtifactDraft> {
@@ -307,7 +329,16 @@ kit::ArtifactStore WithAttachmentImports(kit::ArtifactStore artifacts, std::shar
     const auto status = co_await file->StatAsync();
     if (!status.Succeeded())
       co_return Fail<kit::ArtifactPreview>(kit::ErrorCode::NotFound, "Attachment snapshot unavailable.");
-    co_return kit::AgentResult<kit::ArtifactPreview>::Success({.artifact = request.artifact});
+    std::optional<kit::JsonValue> structured;
+    if (auto reader = co_await file->OpenReadAsync(); reader.Succeeded()) {
+      auto head = co_await reader.Value().ReadAsync(5);
+      if (head.Succeeded() && head.Value().size() == 5 &&
+          std::string_view(reinterpret_cast<const char*>(head.Value().data()), 5) == "%PDF-") {
+        structured = DecodeJson(nlohmann::json{{"kind", "application/pdf"}, {"file", file->Path()}});
+      }
+    }
+    co_return kit::AgentResult<kit::ArtifactPreview>::Success({
+        .artifact = request.artifact, .structured = std::move(structured)});
   };
   return artifacts;
 }
@@ -356,9 +387,10 @@ kit::AgentChatAttachmentImport MakeComposerAttachmentImport(
             last_error = staged.Error();
             continue;
           }
-          if (!binary_type.empty()) {
-            const bool is_image = binary_type.starts_with("image/");
-            const bool is_native_pdf = binary_type == "application/pdf" && accepted.file_input;
+          const auto actual_type = imports->StagedMediaType(staged.Value()->id).value_or(binary_type);
+          if (!actual_type.empty()) {
+            const bool is_image = actual_type.starts_with("image/");
+            const bool is_native_pdf = actual_type == "application/pdf" && accepted.file_input;
             has_image |= is_image;
             has_binary_file |= !is_image && is_native_pdf;
           }
