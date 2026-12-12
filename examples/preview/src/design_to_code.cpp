@@ -192,8 +192,8 @@ void EmitNodeExpr(const DesignNode& node, const std::map<std::string_view, const
     out << ".OnChanged([" << var << "](const TextEditingValue& v) { " << var << " = v; })";
   } else if (node.kind == "CheckBox") {
     const auto var = state_vars.at(node.id);
-    out << pad << "Checkbox(" << var << ".Get(), \"" << EscapeCppString(node.label)
-        << "\").OnChanged([" << var << "](bool v) { " << var << " = v; })";
+    out << pad << "Checkbox(\"" << EscapeCppString(node.label) << "\", " << var
+        << ".Get()).OnChanged([" << var << "](bool v) { " << var << " = v; })";
   } else if (node.kind == "ChoicePicker") {
     const auto var = state_vars.at(node.id);
     out << pad << "Flow{\n";

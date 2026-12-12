@@ -30,6 +30,8 @@
 #include "../examples/preview/src/pdf_documents.h"
 #include "../examples/preview/src/presentation_export.h"
 #include "../examples/preview/src/settings_transfer.h"
+#include "../examples/preview/src/user_memory.h"
+#include "../examples/preview/src/workspace_index.h"
 #if defined(AGENTKIT_PREVIEW_HAS_PDF) && AGENTKIT_PREVIEW_HAS_PDF
 #include <huxerui/pdf/document.h>
 #endif
@@ -12009,6 +12011,131 @@ void VerifyM3Workflows() {
   }
 }
 
+void VerifyMemoryAndWorkspaceIndex() {
+  using namespace agentkit_preview;
+  const auto require = [](bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+  };
+  const auto root = std::filesystem::temp_directory_path() / ("agentkit-mem-idx-" + kit::NewCommandId().value);
+  std::filesystem::create_directories(root);
+  struct Cleanup {
+    std::filesystem::path dir;
+    ~Cleanup() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+  } cleanup{root};
+
+  // 1. UserMemoryStore: global + workspace scoping, persistence, toggle, remove.
+  {
+    const File mem_file((root / "memories.json").u8string());
+    auto store = std::make_shared<UserMemoryStore>(mem_file);
+    const kit::WorkspaceId ws_a{"ws-alpha"};
+    const kit::WorkspaceId ws_b{"ws-beta"};
+
+    bool done = false;
+    std::string failure;
+    const Application app{
+        []() -> View { return Text("memory-test"); },
+        {.application_hooks = {[&](ApplicationContext&) {
+          UseApplicationTaskScope().Launch([&]() -> Task<void> {
+            try {
+              auto m1 = co_await store->SaveAsync("Prefer concise Chinese comments", MemoryCategory::Preference, std::nullopt);
+              require(m1.Succeeded(), "Failed to save global memory");
+              auto m1_dup = co_await store->SaveAsync("  prefer concise chinese comments ", MemoryCategory::Preference, std::nullopt);
+              require(m1_dup.Succeeded() && store->List().size() == 1, "Expected normalized duplicate memory to update in place");
+              auto m2 = co_await store->SaveAsync("Local HuxerUI SDK is at D:/Environment/HuxerUI", MemoryCategory::Project, ws_a);
+              require(m2.Succeeded(), "Failed to save ws_a memory");
+              auto m3 = co_await store->SaveAsync("Beta workspace uses Rust nightly", MemoryCategory::Project, ws_b);
+              require(m3.Succeeded(), "Failed to save ws_b memory");
+
+              const auto standalone_ctx = store->FormatContext(std::nullopt);
+              require(standalone_ctx.find("concise chinese comments") != std::string::npos, "Global memory missing in standalone context");
+              require(standalone_ctx.find("HuxerUI SDK") == std::string::npos, "Workspace memory leaked into standalone context");
+
+              const auto ws_a_ctx = store->FormatContext(ws_a);
+              require(ws_a_ctx.find("HuxerUI SDK") != std::string::npos, "ws_a memory missing in ws_a context");
+              require(ws_a_ctx.find("Rust nightly") == std::string::npos, "ws_b memory leaked into ws_a context");
+
+              auto disabled = co_await store->SetEnabledAsync(m2.Value().id, false);
+              require(disabled.Succeeded(), "Failed to disable memory");
+              require(store->FormatContext(ws_a).find("HuxerUI SDK") == std::string::npos, "Disabled memory should not be injected");
+
+              auto reloaded = std::make_shared<UserMemoryStore>(mem_file);
+              require(reloaded->LoadSync().Succeeded(), "Failed to reload persisted memories.json");
+              require(reloaded->List().size() == 3, "Expected 3 persisted memories after reload");
+
+              auto forgot = co_await reloaded->RemoveMatchingAsync("concise chinese", std::nullopt);
+              require(forgot.Succeeded() && forgot.Value() == 1, "Expected keyword forget to remove 1 entry");
+            } catch (const std::exception& ex) {
+              failure = ex.what();
+            }
+            done = true;
+          });
+        }}}};
+    UiTest preview(app);
+    Wait(preview, [&] { return done; }, "memory store async test timed out");
+    if (!failure.empty()) throw std::runtime_error(failure);
+  }
+
+  // 2. WorkspaceIndexCache: ignore noisy dirs, extract multi-lang symbols, incremental refresh, zero pollution.
+  {
+    const auto ws_root = root / "sample-repo";
+    const auto write_text = [&](const std::string& rel, const std::string& body) {
+      const auto p = ws_root / std::filesystem::u8path(rel);
+      std::filesystem::create_directories(p.parent_path());
+      require(File(p.u8string()).WriteString(body), "Failed to write sample workspace file");
+    };
+    write_text("CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\nproject(demo_app)\nadd_executable(demo src/main.cpp)\n");
+    write_text("src/auth_service.h",
+        "namespace auth {\n"
+        "enum class AuthState { Idle, Ready };\n"
+        "struct TokenPair { std::string access; };\n"
+        "class AuthService {\n"
+        "public:\n"
+        "  bool SignIn(std::string_view user);\n"
+        "};\n"
+        "}\n");
+    write_text("src/auth_service.cpp",
+        "#include \"auth_service.h\"\n"
+        "bool AuthService::SignIn(std::string_view user) {\n"
+        "  return !user.empty();\n"
+        "}\n");
+    write_text("web/LoginPanel.tsx",
+        "export interface LoginProps { title: string; }\n"
+        "export function LoginPanel(props: LoginProps) { return null; }\n");
+    write_text("docs/architecture.md", "# System Architecture\n\n## Authentication Flow\nDetails here.\n");
+    write_text("build/generated.cpp", "class IgnoredBuildType {};\n");
+    write_text("node_modules/pkg/index.js", "export function ignoredPkgFn() {}\n");
+    write_text(".git/config", "[core]\n");
+
+    WorkspaceIndexCache cache;
+    const kit::WorkspaceId ws_id{"ws-sample"};
+    const auto snap1 = cache.RefreshSync(ws_id, ws_root);
+    require(snap1.files.size() == 5, "Expected exactly 5 non-ignored files indexed");
+    require(!snap1.files.contains("build/generated.cpp"), "build/ directory should be ignored");
+    require(!snap1.files.contains("node_modules/pkg/index.js"), "node_modules/ should be ignored");
+    require(snap1.overview.find("CMakeLists.txt") != std::string::npos, "Overview missing root file");
+    require(snap1.overview.find("src/") != std::string::npos, "Overview missing src/ directory");
+    require(snap1.overview.size() <= 2048, "Overview exceeded 2 KB budget");
+
+    const auto snap2 = cache.RefreshSync(ws_id, ws_root);
+    require(snap2.version == snap1.version, "Expected stable version on unchanged incremental refresh");
+
+    const auto auth_lookup = cache.QuerySync(ws_id, ws_root, "AuthService");
+    require(auth_lookup.files.size() == 0, "AuthService has no space-less filename match unless lowercased");
+    const auto file_lookup = cache.QuerySync(ws_id, ws_root, "auth", "files");
+    require(file_lookup.files.size() == 2, "Expected 2 auth_service files matched");
+    const auto sym_lookup = cache.QuerySync(ws_id, ws_root, "AuthService", "symbols");
+    require(sym_lookup.symbols.size() >= 2, "Expected class AuthService and AuthService::SignIn symbols");
+    const auto ts_lookup = cache.QuerySync(ws_id, ws_root, "LoginPanel", "symbols");
+    require(!ts_lookup.symbols.empty() && ts_lookup.symbols.front().path == "web/LoginPanel.tsx",
+        "Expected LoginPanel symbol from TSX file");
+    const auto md_lookup = cache.QuerySync(ws_id, ws_root, "Authentication Flow", "symbols");
+    require(!md_lookup.symbols.empty() && md_lookup.symbols.front().kind == "heading",
+        "Expected Markdown heading symbol");
+    const auto ignored_lookup = cache.QuerySync(ws_id, ws_root, "IgnoredBuildType");
+    require(ignored_lookup.symbols.empty() && ignored_lookup.files.empty(), "Ignored files should never appear in queries");
+  }
+}
+
 void VerifySettingsTransfer() {
   using namespace agentkit_preview;
   const auto require = [](bool condition, const char* message) {
@@ -12147,6 +12274,13 @@ int main(int argc, char** argv) {
     try {
       VerifyM3Workflows();
       std::cout << "Preview M3 (PPT export + Design-to-Code) checks passed\n";
+      return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--memory-index") {
+    try {
+      VerifyMemoryAndWorkspaceIndex();
+      std::cout << "Preview User Memory and Workspace Index checks passed\n";
       return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
   }

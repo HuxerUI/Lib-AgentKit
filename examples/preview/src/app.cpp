@@ -36,7 +36,9 @@
 #include "project_instructions.h"
 #include "preview_store.h"
 #include "preview_theme.h"
+#include "user_memory.h"
 #include "workspace_evidence.h"
+#include "workspace_index.h"
 #include "worktree.h"
 
 #include <cstdlib>
@@ -390,6 +392,8 @@ struct PreviewService {
   State<std::string> activation_error{std::string{}};
   bool startup_activation_checked = false;
   std::shared_ptr<agentkit_preview::AttachmentImports> attachments;
+  std::shared_ptr<agentkit_preview::UserMemoryStore> memories;
+  std::shared_ptr<agentkit_preview::WorkspaceIndexCache> workspace_index;
   std::shared_ptr<agentkit_preview::ImportedSkillSource> imported_skills;
   std::shared_ptr<agentkit_preview::McpConnections> mcp;
   std::shared_ptr<agentkit_preview::ComposerPreferences> preferences;
@@ -1492,6 +1496,12 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
           }
         }
 #endif
+        if (tool == agentkit_preview::LookupWorkspaceIndex &&
+            (request.capability == kit::Capability::DiscoverTool || request.capability == kit::Capability::ExecuteTool)) {
+          if (!workspace || !workspace->NativeFolder() || remote) {
+            co_return Result::Success({AccessDecision::Deny, "Workspace index lookup requires a local folder workspace"});
+          }
+        }
         const bool workspace_available = workspace && (workspace->NativeFolder() || (remote && workspace_read));
         if (agentkit_preview::IsWorkspaceTool(tool) && !workspace_available &&
             (request.capability == kit::Capability::DiscoverTool || request.capability == kit::Capability::ExecuteTool)) {
@@ -1509,6 +1519,9 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
             ? local_files->NeedsApproval(call, *permissions, workspace ? workspace->NativeFolder() : std::nullopt) :
             tool != agentkit_preview::CollaborationActivity &&
             tool != agentkit_preview::UpdateRunPlan &&
+            tool != agentkit_preview::LookupWorkspaceIndex &&
+            tool != agentkit_preview::SaveUserMemory &&
+            tool != agentkit_preview::DeleteUserMemory &&
             tool != agentkit_preview::GeneratePresentation && tool != agentkit_preview::ReadCodeFiles && !workspace_read &&
             tool != agentkit_preview::ReadDesign && tool != agentkit_preview::PublishDesign &&
             tool != agentkit_preview::ReadReport && tool != agentkit_preview::PrepareReleaseOutline &&
@@ -1595,6 +1608,14 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
   Require(agentkit_preview::RegisterCollaborationActivity(*registered));
   Require(agentkit_preview::RegisterRunPlan(*registered));
   Require(agentkit_preview::RegisterProjectInstructions(*registered, workspaces));
+  const auto memory_store = service && service->memories ? service->memories
+      : std::make_shared<agentkit_preview::UserMemoryStore>(files.staging.Parent()->Child("memories.json"));
+  const auto ws_index = service && service->workspace_index ? service->workspace_index
+      : std::make_shared<agentkit_preview::WorkspaceIndexCache>();
+  Require(agentkit_preview::RegisterUserMemory(registered, memory_store));
+#ifndef __EMSCRIPTEN__
+  Require(agentkit_preview::RegisterWorkspaceIndex(registered, workspaces, ws_index));
+#endif
   Require(registered->RegisterContentComponent({kit::WebSourcesContent, kit::WebSourcesContentSchema()}));
   const auto register_workspace_agent = [&](kit::AgentRegistration agent) {
     auto tools = agentkit_preview::WorkspaceModelTools(workspace_tests);
@@ -1602,6 +1623,10 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
     agent.definition.tools.push_back(agentkit_preview::UpdateRunPlan);
     agent.definition.content_types.push_back(agentkit_preview::RunPlanContent);
     agent.definition.content_types.push_back(kit::WebSourcesContent);
+    agent.definition.context.insert(agent.definition.context.begin(), agentkit_preview::UserMemoryContext);
+#ifndef __EMSCRIPTEN__
+    agent.definition.context.insert(agent.definition.context.begin(), agentkit_preview::WorkspaceIndexContext);
+#endif
     agent.definition.context.insert(agent.definition.context.begin(), agentkit_preview::ProjectInstructionsContext);
     agent.definition.instructions += "\nWhen working in a project, inspect newly identified target directories before editing "
         "or running their tests. Follow the project instructions supplied for the files in scope.";
@@ -1675,7 +1700,8 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
       settings->AddModel(*code_model);
       Require(registered->RegisterModel(std::move(*code_model)));
     }
-    std::vector<kit::ToolId> tools{agentkit_preview::ReadCodeFiles, agentkit_preview::ApplyCodePatch};
+    std::vector<kit::ToolId> tools{agentkit_preview::ReadCodeFiles, agentkit_preview::ApplyCodePatch,
+        agentkit_preview::SaveUserMemory, agentkit_preview::DeleteUserMemory};
     std::vector<kit::AgentId> targets;
     if (test_runner) {
       Require(agentkit_preview::RegisterCodeTests(registered, *test_runner, std::move(test_logs), evidence));
@@ -1757,7 +1783,7 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
           .instructions = instructions({}), .model = selected,
           .tools = {agentkit_preview::ConfirmPreview, agentkit_preview::ReadReport, agentkit_preview::PrepareReleaseOutline,
               agentkit_preview::PublishReportChart, agentkit_preview::ExportReportChart, agentkit_preview::GeneratePresentation,
-              agentkit_preview::ExportPresentation},
+              agentkit_preview::ExportPresentation, agentkit_preview::SaveUserMemory, agentkit_preview::DeleteUserMemory},
           .skill_sources = {agentkit_preview::PreviewSkills},
           .content_types = std::move(general_content),
           .delegates = std::move(delegates),
@@ -2017,6 +2043,9 @@ std::shared_ptr<PreviewService> InstallPreview(ApplicationContext& context, std:
         auto persisted = std::move(store.Value().sessions);
         if (adapt_store) persisted = adapt_store(std::move(persisted));
         service->attachments = std::make_shared<agentkit_preview::AttachmentImports>(data.Child("attachments"));
+        service->memories = std::make_shared<agentkit_preview::UserMemoryStore>(data.Child("memories.json"));
+        static_cast<void>(co_await service->memories->LoadAsync());
+        service->workspace_index = std::make_shared<agentkit_preview::WorkspaceIndexCache>();
         service->web_search = std::make_shared<agentkit_preview::WebSearchConfigHolder>(
             service->applied_settings.Get().web_search,
             Environment("GANWORK_WEB_SEARCH_ENDPOINT"),
@@ -3757,6 +3786,9 @@ View PreviewShell() {
         if (tool.id == ReadCodeFiles || tool.id == ReadWorkspaceFiles) return resources->GetString(::app::strings::ui_activity_read_files);
         if (tool.id == ListWorkspaceFiles) return resources->GetString(::app::strings::ui_activity_list_files);
         if (tool.id == SearchWorkspaceFiles) return resources->GetString(::app::strings::ui_activity_search_files);
+        if (tool.id == LookupWorkspaceIndex) return resources->GetString(::app::strings::ui_activity_lookup_index);
+        if (tool.id == SaveUserMemory) return resources->GetString(::app::strings::ui_activity_save_memory);
+        if (tool.id == DeleteUserMemory) return resources->GetString(::app::strings::ui_activity_delete_memory);
         if (const auto label = LocalFileToolLabel(tool.id)) return resources->GetString(*label);
         if (const auto label = agentkit_preview::HostToolLabel(tool.id)) return resources->GetString(*label);
 #ifdef _WIN32
@@ -4235,7 +4267,9 @@ View PreviewShell() {
               .apply_bundle = [service](agentkit_preview::SettingsBundle bundle) {
                 return ApplyGanWorkSettingsBundle(service, std::move(bundle));
               },
-          })
+          },
+          service->memories,
+          service->workspaces)
       : View(Spacer());
   auto pages = IndexedPages({Column(std::move(content)).With(CrossAlign(CrossAxisAlignment::Stretch)),
       std::move(settings)}, showing_settings.Get() ? 1U : 0U).Key("workbench-main");

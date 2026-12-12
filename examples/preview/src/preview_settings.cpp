@@ -1,6 +1,7 @@
 #include <app_resources.h>
 
 #include "preview_settings.h"
+#include "code_workspace.h"
 
 #include "general_workflow.h"
 #include "preview_theme.h"
@@ -124,7 +125,7 @@ const std::array palettes{
     PaletteChoice{PreviewPalette::Sandstone, "sandstone", ::app::strings::ui_palette_sandstone},
 };
 
-enum class SettingsSection { Models, Personalization, Appearance, Permissions, Skills, Mcp, WebSearch, Storage };
+enum class SettingsSection { Models, Personalization, Memory, Appearance, Permissions, Skills, Mcp, WebSearch, Storage };
 
 struct SettingsCategory {
   SettingsSection section;
@@ -135,6 +136,7 @@ struct SettingsCategory {
 const std::array categories{
     SettingsCategory{SettingsSection::Models, ::app::strings::ui_models, "settings-section-models"},
     SettingsCategory{SettingsSection::Personalization, ::app::strings::ui_personalization, "settings-section-personalization"},
+    SettingsCategory{SettingsSection::Memory, ::app::strings::ui_memory, "settings-section-memory"},
     SettingsCategory{SettingsSection::Appearance, ::app::strings::ui_appearance, "settings-section-appearance"},
     SettingsCategory{SettingsSection::Permissions, ::app::strings::ui_permissions, "settings-section-permissions"},
     SettingsCategory{SettingsSection::Skills, ::app::strings::ui_skills, "settings-section-skills"},
@@ -600,7 +602,9 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
     std::shared_ptr<McpConnections> mcp, std::shared_ptr<kit::AgentRuntime> runtime, State<bool> busy,
     std::function<kit::Async<void>(WebSearchSettings)> apply_web_search,
     std::function<kit::Async<std::string>()> export_diagnostics,
-    SettingsTransferActions transfer) {
+    SettingsTransferActions transfer,
+    std::shared_ptr<UserMemoryStore> memories,
+    std::shared_ptr<CodeWorkspaces> workspaces) {
   const auto baseline = current.Get();
   const auto draft = UseState(baseline);
   const auto draft_baseline = UseState(baseline);
@@ -612,6 +616,11 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
   const auto transfer_busy = UseState(false);
   const auto include_secrets = UseState(false);
   const auto transfer_notice = UseState(std::string{});
+  const auto memory_rev = UseState(std::uint64_t{0});
+  const auto memory_text = UseState(TextEditingValue{});
+  const auto memory_category = UseState(MemoryCategory::Preference);
+  const auto memory_scope_index = UseState(std::size_t{0});
+  const auto memory_busy = UseState(false);
 #ifdef _WIN32
   const auto assoc_registered = UseState(IsWindowsGanWorkFileAssociationRegistered());
 #endif
@@ -784,6 +793,151 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
         }.With(Padding(EdgeInsets::Symmetric(0.0F, 15.0F)), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)),
     }, colors));
     break;
+  case SettingsSection::Memory: {
+    (void)memory_rev.Get();
+    std::vector<View> memory_rows;
+    memory_rows.push_back(Text(::app::strings::ui_memory_help, TextRole::Label)
+        .With(Foreground(colors.on_surface_variant), Padding(EdgeInsets::Symmetric(0.0F, 10.0F))));
+    if (!memories) {
+      memory_rows.push_back(Text(::app::strings::ui_memory_unavailable, TextRole::Label)
+          .With(Foreground(colors.on_surface_variant), Padding(EdgeInsets::Symmetric(0.0F, 10.0F))));
+    } else {
+      struct ScopeOption {
+        std::optional<kit::WorkspaceId> workspace;
+        StringVariant label;
+        bool operator==(const ScopeOption&) const = default;
+      };
+      std::vector<ScopeOption> scopes{{std::nullopt, ::app::strings::ui_memory_scope_global}};
+      std::map<kit::WorkspaceId, std::string> ws_names;
+      if (workspaces) {
+        for (const auto& folder : workspaces->Folders()) {
+          std::string label = folder.browser_name;
+          if (const auto native = folder.NativeFolder()) label = native->Name();
+          else if (folder.ssh) label = folder.ssh->host + ":" + folder.ssh->root;
+          if (label.empty()) label = folder.id.value;
+          ws_names.emplace(folder.id, label);
+          scopes.push_back({folder.id, StringVariant::Format(::app::strings::ui_memory_scope_workspace_0, label)});
+        }
+      }
+      const auto clamped_scope = std::min(memory_scope_index.Get(), scopes.size() - 1);
+      const std::array<std::pair<MemoryCategory, StringResource>, 4> cat_choices{{
+          {MemoryCategory::Preference, ::app::strings::ui_memory_cat_preference},
+          {MemoryCategory::Profile, ::app::strings::ui_memory_cat_profile},
+          {MemoryCategory::Project, ::app::strings::ui_memory_cat_project},
+          {MemoryCategory::Convention, ::app::strings::ui_memory_cat_convention},
+      }};
+      std::size_t cat_idx = 0;
+      for (std::size_t i = 0; i < cat_choices.size(); ++i) {
+        if (cat_choices[i].first == memory_category.Get()) { cat_idx = i; break; }
+      }
+
+      const auto add_memory = [memories, tasks, memory_text, memory_category, scopes, clamped_scope,
+                               memory_busy, memory_rev, error] {
+        if (memory_busy.Get()) return;
+        const auto text = memory_text->text;
+        if (text.find_first_not_of(" \t\r\n") == std::string::npos) return;
+        memory_busy = true;
+        error = "";
+        const auto ws = scopes[clamped_scope].workspace;
+        const auto cat = memory_category.Get();
+        tasks.Launch([memories, text, cat, ws, memory_text, memory_busy, memory_rev, error]() -> Task<void> {
+          auto res = co_await memories->SaveAsync(text, cat, ws);
+          memory_busy = false;
+          if (res.Succeeded()) {
+            memory_text = TextEditingValue{};
+            memory_rev = memory_rev.Get() + 1;
+          } else {
+            error = res.Error().message;
+          }
+        });
+      };
+
+      memory_rows.push_back(Column{
+          Flow{
+              Select(cat_choices, cat_idx, [](const auto& c) { return Text(c.second); })
+                  .Label(::app::strings::ui_memory_category)
+                  .OnChanged([memory_category, cat_choices](std::size_t idx) {
+                    if (idx < cat_choices.size()) memory_category = cat_choices[idx].first;
+                  }).With(Frame{.width = 160.0F}, Enabled(!memory_busy.Get())).Key("settings-memory-category"),
+              Select(scopes, clamped_scope, [](const ScopeOption& opt) {
+                return Text(opt.label).LineLimit(1).Overflow(TextOverflow::Ellipsis);
+              }).Label(::app::strings::ui_memory_scope)
+                  .OnChanged([memory_scope_index](std::size_t idx) { memory_scope_index = idx; })
+                  .With(Frame{.width = 210.0F}, Enabled(!memory_busy.Get())).Key("settings-memory-scope"),
+          }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center)),
+          ProvideEnvironment(fields, Row{
+              TextField(memory_text).Label(::app::strings::ui_memory_add_placeholder)
+                  .Variant(TextFieldVariant::Outlined)
+                  .OnChanged([memory_text](const TextEditingValue& v) { memory_text = v; })
+                  .OnSubmitted(add_memory)
+                  .With(Enabled(!memory_busy.Get()), Grow()).Key("settings-memory-input"),
+              ProvideEnvironment(secondary, Button(::app::strings::ui_memory_add).OnClick(add_memory)
+                  .With(Enabled(!memory_busy.Get() &&
+                      memory_text->text.find_first_not_of(" \t\r\n") != std::string::npos))
+                  .Key("settings-memory-add")),
+          }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center))),
+      }.With(Padding(EdgeInsets::Symmetric(0.0F, 12.0F)), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Stretch)));
+
+      const auto items = memories->List();
+      if (items.empty()) {
+        memory_rows.push_back(Text(::app::strings::ui_memory_empty, TextRole::Label)
+            .With(Foreground(colors.on_surface_variant), Padding(EdgeInsets::Symmetric(0.0F, 12.0F))));
+      } else {
+        for (const auto& item : items) {
+          std::string tag = "[" + std::string(MemoryCategoryId(item.category));
+          if (item.workspace) {
+            const auto found = ws_names.find(*item.workspace);
+            tag += " · " + (found != ws_names.end() ? found->second : item.workspace->value);
+          }
+          tag += "]";
+          memory_rows.push_back(Row{
+              Checkbox("", item.enabled).OnChanged([memories, tasks, id = item.id, memory_busy, memory_rev, error](bool on) {
+                if (memory_busy.Get()) return;
+                memory_busy = true;
+                tasks.Launch([memories, id, on, memory_busy, memory_rev, error]() -> Task<void> {
+                  auto res = co_await memories->SetEnabledAsync(id, on);
+                  memory_busy = false;
+                  if (res.Succeeded()) memory_rev = memory_rev.Get() + 1;
+                  else error = res.Error().message;
+                });
+              }).With(Enabled(!memory_busy.Get())).Key("memory-toggle-" + item.id),
+              Column{
+                  Text(tag, TextRole::Label).Style({Font::System(11.0F).WithWeight(FontWeight::Medium), colors.primary}),
+                  Text(item.content).Style({Font::System(13.0F), item.enabled ? colors.on_surface : colors.on_surface_variant}),
+              }.With(Spacing(2.0F), Grow(), CrossAlign(CrossAxisAlignment::Stretch)),
+              ProvideEnvironment(secondary, Button(::app::strings::ui_memory_delete)
+                  .OnClick([memories, tasks, id = item.id, memory_busy, memory_rev, error] {
+                    if (memory_busy.Get()) return;
+                    memory_busy = true;
+                    tasks.Launch([memories, id, memory_busy, memory_rev, error]() -> Task<void> {
+                      auto res = co_await memories->RemoveAsync(id);
+                      memory_busy = false;
+                      if (res.Succeeded()) memory_rev = memory_rev.Get() + 1;
+                      else error = res.Error().message;
+                    });
+                  }).With(Enabled(!memory_busy.Get())).Key("memory-delete-" + item.id)),
+          }.With(Padding(EdgeInsets::Symmetric(0.0F, 10.0F)), Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center))
+              .Key("memory-row-" + item.id));
+        }
+        memory_rows.push_back(Row{
+            Spacer(),
+            ProvideEnvironment(secondary, Button(::app::strings::ui_memory_clear_all)
+                .OnClick([memories, tasks, memory_busy, memory_rev, error] {
+                  if (memory_busy.Get()) return;
+                  memory_busy = true;
+                  tasks.Launch([memories, memory_busy, memory_rev, error]() -> Task<void> {
+                    auto res = co_await memories->ClearAsync();
+                    memory_busy = false;
+                    if (res.Succeeded()) memory_rev = memory_rev.Get() + 1;
+                    else error = res.Error().message;
+                  });
+                }).With(Enabled(!memory_busy.Get())).Key("settings-memory-clear")),
+        }.With(Padding(EdgeInsets::Symmetric(0.0F, 10.0F))));
+      }
+    }
+    content.push_back(SettingsPanel(std::move(memory_rows), colors));
+    break;
+  }
   case SettingsSection::Appearance:
     content.push_back(SettingsPanel({
         SettingsRow(::app::strings::ui_theme_brightness, ::app::strings::ui_applies_as_soon_as_you_save,

@@ -1,4 +1,5 @@
 #include "code_tools.h"
+#include "workspace_index.h"
 #include "run_plan.h"
 #include "local_files.h"
 #include "design.h"
@@ -1141,6 +1142,9 @@ bool IsWorkspaceReadTool(const kit::ToolId& id) {
 
 std::vector<kit::ToolId> WorkspaceModelTools(bool tests_configured) {
   std::vector<kit::ToolId> tools{ListWorkspaceFiles, SearchWorkspaceFiles, ReadWorkspaceFiles, ApplyWorkspacePatch};
+#ifndef __EMSCRIPTEN__
+  tools.push_back(LookupWorkspaceIndex);
+#endif
   if (tests_configured) tools.push_back(RunWorkspaceTests);
 #ifdef _WIN32
   tools.insert(tools.end(), {RunPowerShell, EditSshFile, RunSshCommand});

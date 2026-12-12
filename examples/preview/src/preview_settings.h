@@ -4,6 +4,7 @@
 #include "local_files.h"
 #include "imported_skills.h"
 #include "mcp_connections.h"
+#include "user_memory.h"
 
 #include <huxerui/theme.h>
 
@@ -44,6 +45,8 @@ void ClearRetiredModelRoles(PreviewSettings& settings, const RunSettings& models
 std::string WithReplyPreferences(std::string instructions, const PreviewSettings& settings);
 huxerui::ThemeSpec PreviewThemeFor(const PreviewSettings& settings, huxerui::ThemeBrightness system);
 
+class CodeWorkspaces;
+
 struct SettingsExportOptions;
 struct SettingsBundle;
 
@@ -64,6 +67,8 @@ huxerui::View PreviewSettingsPage(huxerui::State<PreviewSettings> current, huxer
     std::shared_ptr<huxerui::agentkit::AgentRuntime> runtime, huxerui::State<bool> busy,
     std::function<huxerui::agentkit::Async<void>(WebSearchSettings)> apply_web_search = {},
     std::function<huxerui::agentkit::Async<std::string>()> export_diagnostics = {},
-    SettingsTransferActions transfer = {});
+    SettingsTransferActions transfer = {},
+    std::shared_ptr<UserMemoryStore> memories = {},
+    std::shared_ptr<CodeWorkspaces> workspaces = {});
 
 } // namespace agentkit_preview
