@@ -264,6 +264,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
             examples/preview/src/model_catalog.cpp
             examples/preview/src/run_settings.cpp
             examples/preview/src/preview_settings.cpp
+            examples/preview/src/settings_transfer.cpp
             examples/preview/src/project_instructions.cpp
             examples/preview/src/release_workflow.cpp
             examples/preview/src/side_chat.cpp
@@ -378,6 +379,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
     add_test(NAME huxerui_agentkit_report_chart_tests COMMAND huxerui_agentkit_preview_tests --report-chart)
     add_test(NAME huxerui_agentkit_release_skill_tests COMMAND huxerui_agentkit_preview_tests --release-skill)
     add_test(NAME huxerui_agentkit_run_settings_tests COMMAND huxerui_agentkit_preview_tests --run-settings)
+    add_test(NAME huxerui_agentkit_settings_transfer_tests COMMAND huxerui_agentkit_preview_tests --settings-transfer)
     find_package(Git QUIET)
     if (Git_FOUND AND (WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME STREQUAL "Linux"))
         add_test(NAME huxerui_agentkit_worktree_tests COMMAND huxerui_agentkit_preview_tests --worktree)

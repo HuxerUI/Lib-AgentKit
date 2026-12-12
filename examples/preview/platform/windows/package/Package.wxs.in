@@ -25,6 +25,17 @@
       <RegistryValue Root="HKLM" Key="Software\org.huxerui.ganwork\GanWork" Name="installed"
                      Type="integer" Value="1" KeyPath="yes" />
     </Component>
+    <Component Id="GanWorkFileAssociation" Directory="INSTALLFOLDER">
+      <RegistryValue Root="HKLM" Key="Software\Classes\.ganwork" Type="string" Value="GanWork.Config" KeyPath="yes" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\.ganwork" Name="Content Type" Type="string"
+                     Value="application/vnd.huxerui.ganwork+json" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\.ganwork" Name="PerceivedType" Type="string" Value="text" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\GanWork.Config" Type="string" Value="GanWork Configuration" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\GanWork.Config\DefaultIcon" Type="string"
+                     Value="[INSTALLFOLDER]ganwork.exe,0" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\GanWork.Config\shell\open\command" Type="string"
+                     Value="&quot;[INSTALLFOLDER]ganwork.exe&quot; &quot;%1&quot;" />
+    </Component>
     <Component Id="ApplicationDesktopShortcut" Directory="DesktopFolder">
       <Shortcut Id="ApplicationDesktopShortcutLink" Name="GanWork"
                 Target="[INSTALLFOLDER]ganwork.exe" WorkingDirectory="INSTALLFOLDER"
@@ -36,6 +47,7 @@
     <Feature Id="Application" Title="GanWork" Level="1">
       <ComponentGroupRef Id="ApplicationFiles" />
       <ComponentRef Id="ApplicationShortcut" />
+      <ComponentRef Id="GanWorkFileAssociation" />
     </Feature>
     <Feature Id="DesktopShortcut" Title="Desktop shortcut" Level="2" AllowAbsent="yes">
       <Level Value="1" Condition="CREATE_DESKTOP_SHORTCUT = 1" />

@@ -1,7 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=GanWork
-Exec=ganwork
+Exec=ganwork %F
 Icon=ganwork
 Categories=Utility;
+MimeType=application/vnd.huxerui.ganwork+json;
 Terminal=false

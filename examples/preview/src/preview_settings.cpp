@@ -4,6 +4,7 @@
 
 #include "general_workflow.h"
 #include "preview_theme.h"
+#include "settings_transfer.h"
 #include "../../../support/token_count.h"
 
 #include <huxerui/huxerui.h>
@@ -530,13 +531,76 @@ void ClearRetiredModelRoles(PreviewSettings& settings, const RunSettings& models
 }
 
 [[huxerui::composable]]
+View SettingsImportDialog(DialogContext dialog, std::string source_name, SettingsBundle bundle,
+    std::function<kit::Async<std::string>(SettingsBundle)> apply_bundle, std::function<void(std::string)> on_imported) {
+  const auto tasks = UseApplicationTaskScope();
+  const auto importing = UseState(false);
+  const auto error = UseState(std::string{});
+  const auto& colors = UseTheme().colors;
+  const auto style = UseEnvironment<ButtonStyle>();
+  const auto summary = SummarizeSettingsBundle(bundle, source_name);
+
+  const auto confirm = [dialog, bundle, apply_bundle, on_imported, tasks, importing, error] {
+    if (importing.Get() || !apply_bundle) return;
+    importing = true;
+    error = "";
+    tasks.Launch([dialog, bundle, apply_bundle, on_imported, importing, error]() mutable -> Task<void> {
+      auto result = co_await apply_bundle(std::move(bundle));
+      importing = false;
+      if (result.Succeeded()) {
+        if (on_imported) on_imported(std::move(result).Value());
+        dialog.Dismiss();
+      } else {
+        error = result.Error().message;
+      }
+    });
+  };
+
+  std::vector<View> lines;
+  if (!summary.source_name.empty()) {
+    lines.push_back(Text(StringVariant::Format(::app::strings::ui_config_import_source_0, summary.source_name))
+        .Style({Font::System(13.0F).WithWeight(FontWeight::Medium), colors.on_surface}));
+  }
+  lines.push_back(Text(StringVariant::Format(::app::strings::ui_config_import_models_0, std::to_string(summary.model_count)))
+      .With(Foreground(colors.on_surface_variant)));
+  lines.push_back(Text(StringVariant::Format(::app::strings::ui_config_import_mcp_0, std::to_string(summary.mcp_count)))
+      .With(Foreground(colors.on_surface_variant)));
+  lines.push_back(Text(summary.has_web_search ? ::app::strings::ui_config_import_web_search_on
+                                              : ::app::strings::ui_config_import_web_search_off)
+      .With(Foreground(colors.on_surface_variant)));
+  if (summary.has_instructions) {
+    lines.push_back(Text(::app::strings::ui_config_import_instructions_on).With(Foreground(colors.on_surface_variant)));
+  }
+  lines.push_back(Text(summary.includes_secrets ? ::app::strings::ui_config_import_secrets_on
+                                                : ::app::strings::ui_config_import_secrets_off)
+      .With(Foreground(summary.includes_secrets ? colors.primary : colors.on_surface_variant)));
+  if (!error->empty()) {
+    lines.push_back(Text(error.Get()).With(Foreground(colors.error)));
+  }
+
+  auto body = Column(std::move(lines))
+      .With(Spacing(8.0F), Padding(EdgeInsets::Symmetric(20.0F, 15.0F)), CrossAlign(CrossAxisAlignment::Stretch));
+  auto actions = Row{
+      Spacer(),
+      ProvideEnvironment(PreviewSecondaryButton(style, colors), Button(::app::strings::ui_cancel)
+          .OnClick([dialog] { dialog.Dismiss(); }).With(Enabled(!importing.Get())).Key("cancel-import-config")),
+      ProvideEnvironment(PreviewPrimaryButton(style, colors),
+          Button(importing.Get() ? ::app::strings::ui_config_importing : ::app::strings::ui_config_import_confirm)
+              .OnClick(confirm).With(Enabled(!importing.Get())).Key("confirm-import-config")),
+  }.With(Spacing(8.0F));
+  return PreviewFormDialog(::app::strings::ui_config_import_title, std::move(body), std::move(actions), colors, 460.0F)
+      .Key("settings-import-dialog");
+}
+
+[[huxerui::composable]]
 View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> applied,
     std::shared_ptr<RunSettings> models, File file, AddModelProfile add_model, EditModelProfile edit_model,
     RemoveModelProfile remove_model, std::function<void()> close,
     std::function<kit::Async<void>(LocalFilePermissions)> apply_file_access, std::shared_ptr<ImportedSkillSource> imported_skills,
     std::shared_ptr<McpConnections> mcp, std::shared_ptr<kit::AgentRuntime> runtime, State<bool> busy,
     std::function<kit::Async<void>(WebSearchSettings)> apply_web_search,
-    std::function<kit::Async<std::string>()> export_diagnostics) {
+    std::function<kit::Async<std::string>()> export_diagnostics,
+    SettingsTransferActions transfer) {
   const auto baseline = current.Get();
   const auto draft = UseState(baseline);
   const auto draft_baseline = UseState(baseline);
@@ -545,6 +609,12 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
   const auto web_key = UseState(TextEditingValue::FromText(baseline.web_search.api_key));
   const auto diagnostics_busy = UseState(false);
   const auto diagnostics_exported = UseState(std::string{});
+  const auto transfer_busy = UseState(false);
+  const auto include_secrets = UseState(false);
+  const auto transfer_notice = UseState(std::string{});
+#ifdef _WIN32
+  const auto assoc_registered = UseState(IsWindowsGanWorkFileAssociationRegistered());
+#endif
   const auto error = UseState(std::string{});
   const auto extensions_changed = UseState(std::size_t{0});
   const auto section = UseState(SettingsSection::Models);
@@ -974,6 +1044,130 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
             Text(file.ParentPath().value_or(std::string{})).With(Foreground(colors.on_surface_variant)),
         }.With(Padding(EdgeInsets::Symmetric(0.0F, 15.0F)), Spacing(6.0F), CrossAlign(CrossAxisAlignment::Stretch)),
     };
+    if (transfer.export_bundle || transfer.apply_bundle) {
+      const auto exported_text = UseString(::app::strings::ui_config_exported);
+      const auto run_config_export = [export_bundle = transfer.export_bundle, picker, tasks, transfer_busy,
+                                      include_secrets, transfer_notice, error, exported_text] {
+        if (transfer_busy.Get() || !export_bundle || !picker || !picker->CanSaveFiles()) return;
+        transfer_busy = true;
+        error = "";
+        transfer_notice = "";
+        const SettingsExportOptions opts{
+            .include_secrets = include_secrets.Get(),
+            .include_local_paths = include_secrets.Get(),
+        };
+        tasks.Launch([export_bundle, picker, opts, transfer_busy, transfer_notice, error, exported_text]() -> Task<void> {
+          auto prepared = co_await export_bundle(opts);
+          if (!prepared.Succeeded()) {
+            error = prepared.Error().message;
+            transfer_busy = false;
+            co_return;
+          }
+          auto source = std::move(prepared).Value();
+          const bool saved = co_await picker->SaveFileAsync(source, {
+              .suggested_name = "ganwork-settings.ganwork",
+              .filter = {
+                  .name = "GanWork Configuration",
+                  .extensions = {std::string(GanWorkConfigExtension)},
+                  .content_types = {std::string(GanWorkConfigMimeType)},
+              },
+          });
+          static_cast<void>(co_await source.DeleteAsync());
+          if (saved) transfer_notice = exported_text;
+          transfer_busy = false;
+        });
+      };
+      const auto run_config_import = [apply_bundle = transfer.apply_bundle, picker, dialog, tasks, transfer_busy,
+                                      transfer_notice, error] {
+        if (transfer_busy.Get() || !apply_bundle || !picker || !picker->CanOpenFiles()) return;
+        transfer_busy = true;
+        error = "";
+        transfer_notice = "";
+        tasks.Launch([apply_bundle, picker, dialog, transfer_busy, transfer_notice, error]() -> Task<void> {
+          auto selected = co_await picker->OpenFileAsync({
+              .name = "GanWork Configuration",
+              .extensions = {std::string(GanWorkConfigExtension), "json"},
+              .content_types = {std::string(GanWorkConfigMimeType), "application/json"},
+          });
+          if (!selected) {
+            transfer_busy = false;
+            co_return;
+          }
+          auto raw = co_await selected->ReadStringAsync();
+          if (!raw.Succeeded()) {
+            error = raw.Error().message;
+            transfer_busy = false;
+            co_return;
+          }
+          auto parsed = ParseSettingsBundle(raw.Value());
+          transfer_busy = false;
+          if (!parsed.Succeeded()) {
+            error = parsed.Error().message;
+            co_return;
+          }
+          const std::string name = selected->Name();
+          ShowPreviewDialog(dialog, DialogFactory{[name, bundle = std::move(parsed).Value(), apply_bundle, transfer_notice](
+              DialogContext context) {
+            return SettingsImportDialog(std::move(context), name, bundle, apply_bundle,
+                [transfer_notice](std::string summary) { transfer_notice = std::move(summary); });
+          }});
+        });
+      };
+
+      std::vector<View> transfer_controls;
+      if (transfer.export_bundle) {
+        transfer_controls.push_back(Button(transfer_busy.Get()
+                ? ::app::strings::ui_config_exporting : ::app::strings::ui_config_export)
+            .OnClick(run_config_export)
+            .With(Enabled(!transfer_busy.Get() && !busy.Get() && picker && picker->CanSaveFiles()))
+            .Key("settings-export-config"));
+      }
+      if (transfer.apply_bundle) {
+        transfer_controls.push_back(Button(::app::strings::ui_config_import)
+            .OnClick(run_config_import)
+            .With(Enabled(!transfer_busy.Get() && !busy.Get() && picker && picker->CanOpenFiles()))
+            .Key("settings-import-config"));
+      }
+      std::vector<View> transfer_block{
+          SettingsRow(::app::strings::ui_config_transfer, ::app::strings::ui_config_transfer_help,
+              ProvideEnvironment(secondary, Flow(std::move(transfer_controls)).With(Spacing(8.0F))),
+              stack_fields, colors),
+          Checkbox(::app::strings::ui_config_include_secrets, include_secrets.Get())
+              .OnChanged([include_secrets](bool checked) { include_secrets = checked; })
+              .With(Enabled(!transfer_busy.Get() && !busy.Get())).Key("settings-export-include-secrets"),
+      };
+      if (include_secrets.Get()) {
+        transfer_block.push_back(Text(::app::strings::ui_config_secrets_warning, TextRole::Label)
+            .With(Foreground(colors.error)));
+      }
+      if (!transfer_notice->empty()) {
+        transfer_block.push_back(Text(transfer_notice.Get(), TextRole::Label)
+            .With(Foreground(colors.on_surface_variant)).Key("settings-transfer-result"));
+      }
+      storage_rows.push_back(Column(std::move(transfer_block))
+          .With(Spacing(8.0F), Padding(EdgeInsets{.bottom = 12.0F}), CrossAlign(CrossAxisAlignment::Stretch)));
+    }
+#ifdef _WIN32
+    {
+      const auto assoc_done = UseString(::app::strings::ui_config_file_assoc_done);
+      const auto register_assoc = [assoc_registered, transfer_notice, error, assoc_done] {
+        error = "";
+        auto result = RegisterWindowsGanWorkFileAssociation();
+        if (result.Succeeded()) {
+          assoc_registered = true;
+          transfer_notice = assoc_done;
+        } else {
+          error = result.Error().message;
+        }
+      };
+      storage_rows.push_back(SettingsRow(::app::strings::ui_config_file_assoc, ::app::strings::ui_config_file_assoc_help,
+          ProvideEnvironment(secondary, Button(assoc_registered.Get()
+                  ? ::app::strings::ui_config_file_assoc_registered
+                  : ::app::strings::ui_config_file_assoc_register)
+              .OnClick(register_assoc).With(Enabled(!busy.Get())).Key("settings-register-file-assoc")),
+          stack_fields, colors));
+    }
+#endif
     if (export_diagnostics) {
       const auto run_export = [export_diagnostics, tasks, diagnostics_busy, diagnostics_exported, error] {
         if (diagnostics_busy.Get()) return;

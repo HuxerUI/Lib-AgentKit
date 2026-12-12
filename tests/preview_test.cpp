@@ -26,6 +26,7 @@
 #include "../examples/preview/src/mcp_oauth.h"
 #include "../examples/preview/src/preview_json.h"
 #include "../examples/preview/src/preview_settings.h"
+#include "../examples/preview/src/settings_transfer.h"
 #include "../examples/preview/src/preview_theme.h"
 #include "../examples/preview/src/presentation.h"
 #include "../examples/preview/src/presentation_tools.h"
@@ -11834,9 +11835,140 @@ void VerifyLocalization(const File& root) {
       "\xe6\xa8\xa1\xe5\x9e\x8b", "API \xe5\xaf\x86\xe9\x92\xa5", "\xe9\x80\x89\xe5\xa1\xab\xe3\x80\x82\xe7\xb2\x98\xe8\xb4\xb4\xe5\xaf\x86\xe9\x92\xa5\xe6\x88\x96\xe8\xbe\x93\xe5\x85\xa5 ${ENV_NAME}");
 }
 
+void VerifySettingsTransfer() {
+  using namespace agentkit_preview;
+  const auto require = [](bool condition, const char* message) {
+    if (!condition) throw std::runtime_error(message);
+  };
+  require(IsGanWorkConfigFileName("team.ganwork"), "Expected .ganwork filename match");
+  require(IsGanWorkConfigFileName("BACKUP.GANWORK"), "Expected case-insensitive .ganwork match");
+  require(!IsGanWorkConfigFileName("settings.json"), "Expected .json not to match .ganwork");
+  require(IsGanWorkConfigFileName("a.ganwork"), "Expected short .ganwork filename match");
+
+  PreviewSettings settings{
+      .appearance = PreviewAppearance::Light,
+      .palette = PreviewPalette::Forest,
+      .tone = ReplyTone::Concise,
+      .instructions = "Always reply with clear bullet points.",
+      .daily_model = kit::ModelProviderRef{{"preview.model/daily"}, 1},
+      .image_model = kit::ModelProviderRef{{"preview.model/vision"}, 2},
+      .file_access = {
+          .mode = PermissionMode::AutoReview,
+          .directories = {"C:/Users/alice/Documents"},
+          .revision = "rev-1",
+      },
+      .mcp_servers = {
+          McpServer{.id = "1001", .name = "Docs HTTP", .url = "https://mcp.example.com/sse",
+              .token_reference = "${MCP_DOCS_TOKEN}", .enabled = true},
+          McpServer{.id = "1002", .name = "Local Tool", .enabled = true,
+              .program = McpProgram{.executable = "C:/Tools/local-mcp.exe", .arguments = {"--serve"},
+                  .directory = "C:/Users/alice/work"}},
+      },
+      .web_search = {
+          .provider = WebSearchProviderKind::Brave,
+          .endpoint = "https://api.search.brave.com/res/v1/web/search",
+          .api_key = "BSA-secret-raw-key",
+      },
+  };
+  std::vector<ExportedModelProfile> models{
+      {
+          .profile_id = "preview.model/daily",
+          .profile = {
+              .model = "gpt-5",
+              .base_url = "https://api.openai.com/v1",
+              .protocol = "responses",
+              .provider = "openai",
+              .api_key = "sk-plaintext-secret-value",
+              .image_input = false,
+              .limits = {.context_window = 128000},
+              .strengths = {.code = ModelStrength::Strong, .reasoning = ModelStrength::Strong},
+          },
+      },
+      {
+          .profile_id = "preview.model/vision",
+          .profile = {
+              .model = "gemini-2.5-pro",
+              .base_url = "https://generativelanguage.googleapis.com/v1beta",
+              .protocol = "generate-content",
+              .provider = "gemini",
+              .api_key = "${GEMINI_API_KEY}",
+              .image_input = true,
+              .file_input = true,
+          },
+      },
+  };
+
+  // 1. Default safe share export strips plaintext API keys, local directories, and stdio MCP paths,
+  // while retaining ${ENV_VAR} references.
+  const auto shared_raw = SerializeSettingsBundle(settings, models, {});
+  require(shared_raw.find("sk-plaintext-secret-value") == std::string::npos,
+      "Default export leaked plaintext model API key");
+  require(shared_raw.find("BSA-secret-raw-key") == std::string::npos,
+      "Default export leaked plaintext web search API key");
+  require(shared_raw.find("C:/Users/alice/Documents") == std::string::npos,
+      "Default export leaked local authorized directory");
+  require(shared_raw.find("local-mcp.exe") == std::string::npos,
+      "Default export leaked local stdio MCP executable");
+  require(shared_raw.find("${GEMINI_API_KEY}") != std::string::npos,
+      "Default export should keep environment variable reference");
+
+  auto parsed_shared = ParseSettingsBundle(shared_raw);
+  require(parsed_shared.Succeeded(), "Failed to parse exported safe .ganwork bundle");
+  const auto& safe = parsed_shared.Value();
+  require(!safe.includes_secrets, "Safe bundle should not report secrets");
+  require(!safe.includes_local_paths, "Safe bundle should not report local paths");
+  require(safe.models.size() == 2, "Expected 2 models in safe bundle");
+  require(safe.models[0].profile.api_key.empty(), "Expected stripped raw key on model 0");
+  require(safe.models[1].profile.api_key == "${GEMINI_API_KEY}", "Expected env ref kept on model 1");
+  require(safe.daily_model_id == std::optional<std::string>("preview.model/daily"), "Expected daily role id");
+  require(safe.image_model_id == std::optional<std::string>("preview.model/vision"), "Expected image role id");
+  require(safe.settings.appearance == PreviewAppearance::Light, "Expected appearance round-trip");
+  require(safe.settings.palette == PreviewPalette::Forest, "Expected palette round-trip");
+  require(safe.settings.tone == ReplyTone::Concise, "Expected tone round-trip");
+  require(safe.settings.instructions == settings.instructions, "Expected instructions round-trip");
+  require(safe.settings.web_search.provider == WebSearchProviderKind::Brave, "Expected web search provider");
+  require(safe.settings.web_search.api_key.empty(), "Expected stripped web search key");
+  require(safe.settings.file_access.mode == PermissionMode::AutoReview, "Expected permission mode");
+  require(safe.settings.file_access.directories.empty(), "Expected no directories in safe bundle");
+  require(safe.settings.mcp_servers.size() == 1 && safe.settings.mcp_servers[0].id == "1001",
+      "Expected only HTTP MCP server in safe bundle");
+  const auto summary = SummarizeSettingsBundle(safe, "team.ganwork");
+  require(summary.model_count == 2 && summary.mcp_count == 1 && summary.has_web_search &&
+      summary.has_instructions && !summary.includes_secrets, "Unexpected safe import summary");
+
+  // 2. Migration export with secrets and local paths preserves everything cleanly.
+  const auto migration_raw = SerializeSettingsBundle(settings, models,
+      {.include_secrets = true, .include_local_paths = true});
+  auto parsed_migration = ParseSettingsBundle(migration_raw);
+  require(parsed_migration.Succeeded(), "Failed to parse migration .ganwork bundle");
+  const auto& full = parsed_migration.Value();
+  require(full.includes_secrets && full.includes_local_paths, "Migration bundle flags missing");
+  require(full.models[0].profile.api_key == "sk-plaintext-secret-value", "Expected raw model key preserved");
+  require(full.settings.web_search.api_key == "BSA-secret-raw-key", "Expected raw web key preserved");
+  require(full.settings.file_access.directories.size() == 1 &&
+      full.settings.file_access.directories[0] == "C:/Users/alice/Documents", "Expected directory preserved");
+  require(full.settings.mcp_servers.size() == 2 && full.settings.mcp_servers[1].program.has_value(),
+      "Expected stdio MCP server preserved");
+
+  // 3. Invalid payloads are rejected.
+  require(!ParseSettingsBundle("{}").Succeeded(), "Expected empty JSON object to be rejected");
+  require(!ParseSettingsBundle("{\"format\":\"other\",\"schema_version\":1,\"kind\":\"settings\",\"settings\":{}}").Succeeded(),
+      "Expected wrong format to be rejected");
+  require(!ParseSettingsBundle("{\"format\":\"ganwork.config\",\"schema_version\":99,\"kind\":\"settings\",\"settings\":{}}").Succeeded(),
+      "Expected unsupported schema version to be rejected");
+  require(!ParseSettingsBundle("not-json").Succeeded(), "Expected malformed JSON to be rejected");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+  if (argc == 2 && std::string_view(argv[1]) == "--settings-transfer") {
+    try {
+      VerifySettingsTransfer();
+      std::cout << "Preview settings .ganwork export/import checks passed\n";
+      return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
   if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--collaboration-withdrawal") {
     const auto root = argc == 3 ? std::filesystem::u8path(argv[2]) : std::filesystem::temp_directory_path() /
         ("agentkit-withdrawal-" + kit::NewCommandId().value);

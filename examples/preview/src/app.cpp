@@ -31,6 +31,7 @@
 #include "run_plan.h"
 #include "run_settings.h"
 #include "preview_settings.h"
+#include "settings_transfer.h"
 #include "project_instructions.h"
 #include "preview_store.h"
 #include "preview_theme.h"
@@ -360,6 +361,11 @@ struct NavigationFailure {
   bool operator==(const NavigationFailure&) const = default;
 };
 
+struct PendingSettingsImport {
+  std::string source_name;
+  agentkit_preview::SettingsBundle bundle;
+};
+
 struct PreviewService {
   std::shared_ptr<kit::AgentRuntime> runtime;
   std::shared_ptr<agentkit_preview::CodeWorkspaces> workspaces;
@@ -375,9 +381,13 @@ struct PreviewService {
   std::map<kit::ModelProviderRef, std::variant<File, agentkit_preview::ModelProfileInput>> model_revisions;
   bool saving_models = false;
   std::optional<File> settings_file;
+  std::optional<File> temp_dir;
   State<agentkit_preview::PreviewSettings> settings{agentkit_preview::PreviewSettings{}};
   State<agentkit_preview::PreviewSettings> applied_settings{agentkit_preview::PreviewSettings{}};
   State<bool> settings_busy{false};
+  State<std::shared_ptr<PendingSettingsImport>> pending_settings_import{std::shared_ptr<PendingSettingsImport>{}};
+  State<std::string> activation_error{std::string{}};
+  bool startup_activation_checked = false;
   std::shared_ptr<agentkit_preview::AttachmentImports> attachments;
   std::shared_ptr<agentkit_preview::ImportedSkillSource> imported_skills;
   std::shared_ptr<agentkit_preview::McpConnections> mcp;
@@ -1864,10 +1874,35 @@ std::shared_ptr<PreviewService> InstallPreview(ApplicationContext& context, std:
   context.Provide(std::make_shared<State<agentkit_preview::PreviewSettings>>(service->settings));
   context.Provide(selection);
   const auto tasks = UseApplicationTaskScope();
+  context.OnActivation([service, tasks](ApplicationActivation activation) {
+    const auto* opened = std::get_if<FileActivation>(&activation);
+    if (!opened) return;
+    for (const auto& candidate : opened->files) {
+      if (!agentkit_preview::IsGanWorkConfigFileName(candidate.Name())) continue;
+      tasks.Launch([service, file = candidate]() -> Task<void> {
+        auto raw = co_await file.ReadStringAsync();
+        if (!raw.Succeeded()) {
+          service->activation_error = raw.Error().message;
+          co_return;
+        }
+        auto parsed = agentkit_preview::ParseSettingsBundle(raw.Value());
+        if (!parsed.Succeeded()) {
+          service->activation_error = parsed.Error().message;
+          co_return;
+        }
+        service->activation_error = "";
+        service->pending_settings_import = std::make_shared<PendingSettingsImport>(
+            PendingSettingsImport{file.Name(), std::move(parsed).Value()});
+      });
+      return;
+    }
+  });
   auto file = database ? *database : DefaultGanWorkDatabase();
   context.Provide(agentkit_preview::MakeReplyActions(tasks, file.Parent()->Child("reply-votes.json")));
-  service->local_files = std::make_shared<agentkit_preview::LocalFileAccess>(
-      database ? *file.Parent() : UseApplication().Directories().temporary_directory);
+  service->temp_dir = database && file.Parent()
+      ? *file.Parent()
+      : UseApplication().Directories().temporary_directory;
+  service->local_files = std::make_shared<agentkit_preview::LocalFileAccess>(*service->temp_dir);
   std::optional<File> temporary;
 #ifdef __EMSCRIPTEN__
   temporary = UseApplication().Directories().temporary_directory;
@@ -2913,6 +2948,10 @@ static void TrackPreviewShellComposition() {
 }
 
 kit::Async<std::string> ExportPreviewDiagnostics(std::shared_ptr<PreviewService> service);
+kit::Async<File> ExportGanWorkSettingsBundle(std::shared_ptr<PreviewService> service,
+    agentkit_preview::SettingsExportOptions options);
+kit::Async<std::string> ApplyGanWorkSettingsBundle(std::shared_ptr<PreviewService> service,
+    agentkit_preview::SettingsBundle bundle);
 
 [[huxerui::composable]]
 View PreviewShell() {
@@ -2925,6 +2964,47 @@ View PreviewShell() {
   const auto dialogs = UseDialog();
   const auto tasks = UseTaskScope();
   Lifecycle([access = service->local_files, picker] { access->SetDirectoryPicker(picker); }, picker);
+  const auto import_toast = UseState(std::string{});
+  const auto ready_flag = service->runtime != nullptr;
+  Lifecycle([service, application, tasks, ready_flag] {
+    if (!ready_flag || service->startup_activation_checked) return;
+    service->startup_activation_checked = true;
+    const auto& startup = application.StartupActivation();
+    const auto* opened = startup ? std::get_if<FileActivation>(&*startup) : nullptr;
+    if (!opened) return;
+    for (const auto& candidate : opened->files) {
+      if (!agentkit_preview::IsGanWorkConfigFileName(candidate.Name())) continue;
+      tasks.Launch([service, file = candidate]() -> Task<void> {
+        auto raw = co_await file.ReadStringAsync();
+        if (!raw.Succeeded()) {
+          service->activation_error = raw.Error().message;
+          co_return;
+        }
+        auto parsed = agentkit_preview::ParseSettingsBundle(raw.Value());
+        if (!parsed.Succeeded()) {
+          service->activation_error = parsed.Error().message;
+          co_return;
+        }
+        service->activation_error = "";
+        service->pending_settings_import = std::make_shared<PendingSettingsImport>(
+            PendingSettingsImport{file.Name(), std::move(parsed).Value()});
+      });
+      break;
+    }
+  }, ready_flag);
+  const auto queued_import = service->pending_settings_import.Get();
+  Lifecycle([service, dialogs, queued_import, import_toast, ready_flag] {
+    if (!ready_flag || !queued_import) return;
+    service->pending_settings_import = std::shared_ptr<PendingSettingsImport>{};
+    agentkit_preview::ShowPreviewDialog(dialogs, DialogFactory{
+        [service, pending = queued_import, import_toast](DialogContext context) {
+          return agentkit_preview::SettingsImportDialog(std::move(context), pending->source_name, pending->bundle,
+              [service](agentkit_preview::SettingsBundle bundle) {
+                return ApplyGanWorkSettingsBundle(service, std::move(bundle));
+              },
+              [import_toast](std::string summary) { import_toast = std::move(summary); });
+        }});
+  }, ready_flag, queued_import);
   const auto sessions = UseState(std::shared_ptr<const kit::SessionPage>{});
   const auto loading_sessions = UseState(false);
   const auto pending_page = UseState(std::shared_ptr<const kit::PendingInteractionPage>{});
@@ -4051,6 +4131,17 @@ View PreviewShell() {
     content.push_back(Text(service->model_configuration_error, TextRole::Label)
         .With(Padding(EdgeInsets::Symmetric(12.0F, 6.0F))));
   }
+  if (!service->activation_error->empty()) {
+    content.push_back(Text(service->activation_error.Get(), TextRole::Label)
+        .With(Foreground(colors.error), Padding(EdgeInsets::Symmetric(12.0F, 6.0F))).Key("activation-error"));
+  }
+  if (!import_toast->empty()) {
+    content.push_back(Row{
+        Text(import_toast.Get(), TextRole::Label).With(Grow(), Foreground(colors.on_surface_variant)),
+        Button(::app::strings::ui_close).OnClick([import_toast] { import_toast = ""; }),
+    }.With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::Center), Padding(EdgeInsets::Symmetric(12.0F, 6.0F)))
+        .Key("import-toast"));
+  }
   content.push_back(Column{std::move(main).With(Grow())}
       .With(Grow(), CrossAlign(CrossAxisAlignment::Stretch)).Key("preview-content"));
   auto drawer_style = UseEnvironment<DrawerStyle>();
@@ -4074,6 +4165,14 @@ View PreviewShell() {
           },
           [service]() -> kit::Async<std::string> {
             return ExportPreviewDiagnostics(service);
+          },
+          agentkit_preview::SettingsTransferActions{
+              .export_bundle = [service](agentkit_preview::SettingsExportOptions opts) {
+                return ExportGanWorkSettingsBundle(service, opts);
+              },
+              .apply_bundle = [service](agentkit_preview::SettingsBundle bundle) {
+                return ApplyGanWorkSettingsBundle(service, std::move(bundle));
+              },
           })
       : View(Spacer());
   auto pages = IndexedPages({Column(std::move(content)).With(CrossAlign(CrossAxisAlignment::Stretch)),
@@ -4218,6 +4317,187 @@ kit::Async<std::string> ExportPreviewDiagnostics(std::shared_ptr<PreviewService>
     co_return Result::Failure({.code = kit::ErrorCode::PersistenceFailure, .message = "Could not write diagnostics file."});
   }
   co_return Result::Success(target.Path());
+}
+
+kit::Async<File> ExportGanWorkSettingsBundle(std::shared_ptr<PreviewService> service,
+    agentkit_preview::SettingsExportOptions options) {
+  using Result = kit::AgentResult<File>;
+  if (!service || !service->runtime || !service->run_settings) {
+    co_return Result::Failure({.code = kit::ErrorCode::InvalidState, .message = "Settings export is unavailable."});
+  }
+  std::vector<agentkit_preview::ExportedModelProfile> models;
+#ifndef __EMSCRIPTEN__
+  for (const auto& choice : service->run_settings->Models(agentkit_preview::GeneralAgent)) {
+    const auto found = service->model_revisions.find(choice.ref);
+    if (found == service->model_revisions.end()) continue;
+    agentkit_preview::ModelProfileInput profile;
+    if (const auto* file = std::get_if<File>(&found->second)) {
+      auto raw = co_await file->ReadStringAsync();
+      if (!raw.Succeeded()) continue;
+      try { profile = ReadModelProfile(nlohmann::json::parse(raw.Value())); }
+      catch (const std::exception&) { continue; }
+    } else {
+      profile = std::get<agentkit_preview::ModelProfileInput>(found->second);
+    }
+    models.push_back({choice.ref.id.value, std::move(profile)});
+  }
+#endif
+  const auto payload = agentkit_preview::SerializeSettingsBundle(service->settings.Get(), models, options);
+  const auto temp_dir = service->temp_dir ? service->temp_dir
+      : service->settings_file ? service->settings_file->Parent()
+      : std::optional<File>{};
+  if (!temp_dir || !co_await temp_dir->CreateDirectoriesAsync()) {
+    co_return Result::Failure({.code = kit::ErrorCode::PersistenceFailure,
+        .message = "Could not open temporary directory for export."});
+  }
+  auto temp_file = temp_dir->Child("ganwork-export-" + kit::NewCommandId().value + ".ganwork");
+  if (!co_await temp_file.WriteStringAsync(payload)) {
+    co_return Result::Failure({.code = kit::ErrorCode::PersistenceFailure,
+        .message = "Could not write temporary .ganwork export file."});
+  }
+  co_return Result::Success(std::move(temp_file));
+}
+
+kit::Async<std::string> ApplyGanWorkSettingsBundle(std::shared_ptr<PreviewService> service,
+    agentkit_preview::SettingsBundle bundle) {
+  using Result = kit::AgentResult<std::string>;
+  if (!service || !service->runtime || !service->settings_file || !service->run_settings) {
+    co_return Result::Failure({.code = kit::ErrorCode::InvalidState, .message = "Settings import is unavailable."});
+  }
+  if (service->settings_busy.Get()) {
+    co_return Result::Failure({.code = kit::ErrorCode::Busy, .message = "Another settings update is in progress."});
+  }
+  service->settings_busy = true;
+  const auto release = std::unique_ptr<State<bool>, void(*)(State<bool>*)>(
+      &service->settings_busy, [](State<bool>* flag) { *flag = false; });
+
+  std::map<std::string, kit::ModelProviderRef> id_map;
+  std::size_t added_models = 0;
+  std::size_t updated_models = 0;
+#ifndef __EMSCRIPTEN__
+  if (service->model_profiles) {
+    for (auto& entry : bundle.models) {
+      NormalizeModelProfile(entry.profile);
+      const auto existing_models = service->run_settings->Models(agentkit_preview::GeneralAgent);
+      const auto matched = std::ranges::find_if(existing_models, [&](const auto& choice) {
+        return choice.connection.provider == entry.profile.provider &&
+            choice.connection.protocol == entry.profile.protocol &&
+            choice.connection.model == entry.profile.model &&
+            choice.connection.base_url.value_or(std::string{}) == entry.profile.base_url;
+      });
+      if (matched != existing_models.end()) {
+        auto resolved = matched->ref;
+        if (service->model_revisions.contains(matched->ref)) {
+          std::optional<std::string> new_key = entry.profile.api_key.empty()
+              ? std::nullopt : std::optional{entry.profile.api_key};
+          auto updated = co_await UpdateModelProfile(service, matched->ref, entry.profile.base_url,
+              std::move(new_key), entry.profile.limits, entry.profile.image_input, entry.profile.strengths);
+          if (updated.Succeeded()) {
+            if (updated.Value() != matched->ref) ++updated_models;
+            resolved = std::move(updated).Value();
+          }
+        }
+        if (!entry.profile_id.empty()) id_map.emplace(entry.profile_id, resolved);
+      } else {
+        auto saved = co_await SaveModelProfile(service, entry.profile);
+        if (saved.Succeeded()) {
+          ++added_models;
+          if (!entry.profile_id.empty()) id_map.emplace(entry.profile_id, std::move(saved).Value());
+        }
+      }
+    }
+  }
+#endif
+
+  auto merged = service->settings.Get();
+  merged.appearance = bundle.settings.appearance;
+  merged.palette = bundle.settings.palette;
+  merged.tone = bundle.settings.tone;
+  merged.instructions = bundle.settings.instructions;
+
+  const auto remap_role = [&](const std::optional<std::string>& source_id,
+                              const std::optional<kit::ModelProviderRef>& current_role)
+      -> std::optional<kit::ModelProviderRef> {
+    if (!source_id) return current_role;
+    if (const auto mapped = id_map.find(*source_id); mapped != id_map.end()) return mapped->second;
+    const auto all = service->run_settings->Models(agentkit_preview::GeneralAgent);
+    const auto found = std::ranges::find_if(all, [&](const auto& item) { return item.ref.id.value == *source_id; });
+    if (found != all.end()) return found->ref;
+    return current_role;
+  };
+  merged.daily_model = remap_role(bundle.daily_model_id, merged.daily_model);
+  merged.image_model = remap_role(bundle.image_model_id, merged.image_model);
+  merged.review_model = remap_role(bundle.review_model_id, merged.review_model);
+  merged.image_generation_model = remap_role(bundle.image_generation_model_id, merged.image_generation_model);
+  agentkit_preview::ClearRetiredModelRoles(merged, *service->run_settings);
+
+  const auto prev_web = merged.web_search;
+  merged.web_search.provider = bundle.settings.web_search.provider;
+  merged.web_search.endpoint = bundle.settings.web_search.endpoint;
+  if (!bundle.settings.web_search.api_key.empty()) {
+    merged.web_search.api_key = bundle.settings.web_search.api_key;
+  } else if (prev_web.provider == merged.web_search.provider && prev_web.endpoint == merged.web_search.endpoint) {
+    merged.web_search.api_key = prev_web.api_key;
+  } else {
+    merged.web_search.api_key.clear();
+  }
+
+  const bool access_changed = merged.file_access.mode != bundle.settings.file_access.mode ||
+      (bundle.includes_local_paths && merged.file_access.directories != bundle.settings.file_access.directories);
+  merged.file_access.mode = bundle.settings.file_access.mode;
+  if (bundle.includes_local_paths) {
+    merged.file_access.directories = bundle.settings.file_access.directories;
+  }
+  if (access_changed) merged.file_access.revision = kit::NewCommandId().value;
+
+  if (bundle.includes_local_paths) {
+    merged.mcp_servers = bundle.settings.mcp_servers;
+  } else {
+    std::vector<agentkit_preview::McpServer> next_mcp = bundle.settings.mcp_servers;
+    for (const auto& existing : merged.mcp_servers) {
+      if (!existing.program) continue;
+      if (next_mcp.size() >= 12) break;
+      const bool duplicate = std::ranges::any_of(next_mcp, [&](const auto& item) { return item.id == existing.id; });
+      if (!duplicate) next_mcp.push_back(existing);
+    }
+    merged.mcp_servers = std::move(next_mcp);
+  }
+
+  auto persisted = co_await agentkit_preview::SavePreviewSettings(*service->settings_file, merged);
+  if (!persisted.Succeeded()) co_return Result::Failure(persisted.Error());
+
+  if (service->mcp && merged.mcp_servers != service->settings->mcp_servers) {
+    static_cast<void>(co_await service->mcp->Apply(merged.mcp_servers));
+  }
+  if (access_changed && service->local_files) {
+    service->local_files->Apply(merged.file_access);
+  }
+  if (service->web_search && merged.web_search != prev_web) {
+    service->web_search->Update(merged.web_search);
+  }
+  service->settings = merged;
+  auto applied = service->applied_settings.Get();
+  applied.appearance = merged.appearance;
+  applied.palette = merged.palette;
+  applied.tone = merged.tone;
+  applied.instructions = merged.instructions;
+  applied.file_access = merged.file_access;
+  applied.web_search = merged.web_search;
+  service->applied_settings = std::move(applied);
+  static_cast<void>(co_await service->runtime->RefreshAccessAsync());
+
+  std::string summary;
+  if (added_models) summary += "+" + std::to_string(added_models) + " models";
+  if (updated_models) {
+    if (!summary.empty()) summary += ", ";
+    summary += std::to_string(updated_models) + " updated";
+  }
+  if (summary.empty()) summary = "settings applied";
+  const auto resources = UseService<Resources>();
+  if (resources) {
+    co_return Result::Success(resources->GetString(StringVariant::Format(::app::strings::ui_config_imported_0, summary)));
+  }
+  co_return Result::Success("Configuration imported: " + summary);
 }
 
 View App() {

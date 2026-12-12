@@ -44,6 +44,18 @@ void ClearRetiredModelRoles(PreviewSettings& settings, const RunSettings& models
 std::string WithReplyPreferences(std::string instructions, const PreviewSettings& settings);
 huxerui::ThemeSpec PreviewThemeFor(const PreviewSettings& settings, huxerui::ThemeBrightness system);
 
+struct SettingsExportOptions;
+struct SettingsBundle;
+
+struct SettingsTransferActions {
+  std::function<huxerui::agentkit::Async<huxerui::File>(SettingsExportOptions)> export_bundle;
+  std::function<huxerui::agentkit::Async<std::string>(SettingsBundle)> apply_bundle;
+};
+
+huxerui::View SettingsImportDialog(huxerui::DialogContext dialog, std::string source_name,
+    SettingsBundle bundle, std::function<huxerui::agentkit::Async<std::string>(SettingsBundle)> apply_bundle,
+    std::function<void(std::string)> on_imported = {});
+
 huxerui::View PreviewSettingsPage(huxerui::State<PreviewSettings> current, huxerui::State<PreviewSettings> applied,
     std::shared_ptr<RunSettings> models, huxerui::File file, AddModelProfile add_model, EditModelProfile edit_model,
     RemoveModelProfile remove_model,
@@ -51,6 +63,7 @@ huxerui::View PreviewSettingsPage(huxerui::State<PreviewSettings> current, huxer
     std::shared_ptr<ImportedSkillSource> imported_skills, std::shared_ptr<McpConnections> mcp,
     std::shared_ptr<huxerui::agentkit::AgentRuntime> runtime, huxerui::State<bool> busy,
     std::function<huxerui::agentkit::Async<void>(WebSearchSettings)> apply_web_search = {},
-    std::function<huxerui::agentkit::Async<std::string>()> export_diagnostics = {});
+    std::function<huxerui::agentkit::Async<std::string>()> export_diagnostics = {},
+    SettingsTransferActions transfer = {});
 
 } // namespace agentkit_preview
