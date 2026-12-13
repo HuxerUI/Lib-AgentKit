@@ -2459,6 +2459,13 @@ void VerifyConversationNavigation(const File& root) {
       throw std::runtime_error("The delayed create changed the active workspace draft");
     ui.Find(UiSelector::Key(standalone.value)).Tap();
     Wait(ui, [&] { return ShowsText(ui, "Received: Standalone navigation check"); }, "The created standalone conversation could not be opened");
+    const auto history = ui.Find(UiSelector::Key("agent-chat-history"));
+    const auto initial_width = history.One().bounds.width;
+    ui.SetWindowMetrics({.viewport = {1600.0F, options.viewport.height}});
+    Wait(ui, [&] { return history.Exists() && history.One().in_viewport && history.One().bounds.width > initial_width &&
+        ShowsText(ui, "Received: Standalone navigation check"); },
+        "Resizing the conversation detached the message history from the workbench pane");
+    ui.SetWindowMetrics({.viewport = options.viewport});
     workspace_row.Tap();
     Wait(ui, [&] { return workspace_choice.Find(UiSelector::Text("workspace")).Exists() &&
         has_workspace_path() && draft_input.Exists() && draft_input.One().value == workspace_text &&
@@ -4047,10 +4054,15 @@ void VerifyReviewApproval(const File& root) {
     if (!opened) return App();
     auto second = opened->request;
     if (fixture->stale.Get()) { ++second.ticket; ++second.approval->version; }
+    const kit::AgentChatReviewHeader themed_header{
+        std::make_shared<const kit::AgentChatReviewHeader::Render>([](const auto&, const auto&, auto) -> View {
+          return MaterialTheme(Text("Themed review header"));
+        })};
     auto pane = [&](std::shared_ptr<kit::Conversation> conversation, kit::AgentChatReviewRequest request, const char* key) {
       kit::AgentChatOptions options{.composer = {.sources = fixture->draft_sources},
           .navigation = {.review_request = std::move(request), .review_only = true}};
-      return Column{agentkit_preview::CodeChat(std::move(conversation), fixture->runtime, std::move(options))}.With(Grow()).Key(key);
+      return Column{ProvideEnvironment(themed_header,
+          agentkit_preview::CodeChat(std::move(conversation), fixture->runtime, std::move(options)))}.With(Grow()).Key(key);
     };
     return Row{pane(opened->first, opened->request, "first-review"), pane(opened->second, second, "second-review")};
   }, {.application_hooks = {std::move(installer), [&fixture](ApplicationContext& context) {
@@ -4142,6 +4154,8 @@ void VerifyReviewApproval(const File& root) {
   auto second_approve = second.Find(ButtonText("Approve reviewed change"));
   const auto review_changed = second.Find(UiSelector::Text("Approval changed. Open the current request to review its plan."));
   Wait(ui, [&] { return first_approve.Exists() && review_changed.Exists(); }, "The outdated approval was not isolated");
+  if (!first.Find(UiSelector::Text("Themed review header")).Exists())
+    throw std::runtime_error("The host theme could not render inside the review header");
   if (second_approve.Exists()) throw std::runtime_error("An old review could approve a different version");
   tasks->Launch([fixture]() -> Task<void> { fixture->stale = false; co_return; });
   Wait(ui, [&] { return first_approve.One().in_viewport && second_approve.Exists() && second_approve.One().in_viewport; },

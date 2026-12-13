@@ -655,7 +655,7 @@ View PreviewSideChatWorkspace(View content, std::shared_ptr<kit::Conversation> c
       }));
   const auto request = active.Get();
   View source_view = ProvideEnvironment(SideChatHost{open.Get()},
-      Stack{View(content).With(Grow()), SelectionMenu(conversation, selection, draft, composer, restore_focus, bool(request))
+      Stack{Stack{std::move(content)}.With(Grow()), SelectionMenu(conversation, selection, draft, composer, restore_focus, bool(request))
           .With(Frame{.width = 0.0F, .height = 0.0F})}
           .With(Grow(), Align(HorizontalAlignment::Stretch, VerticalAlignment::Center)));
   if (workbench.open_side_chat) {

@@ -1669,7 +1669,6 @@ bool HasWorkbenchTabKind(const WorkbenchState& state, WorkbenchTabKind kind) {
   return std::ranges::any_of(state.tabs, [&](const WorkbenchTab& tab) { return tab.kind == kind; });
 }
 
-[[huxerui::composable]]
 static View RestoreRightPaneTheme(ThemeSpec theme, View child) {
   return ProvideEnvironment(theme,
       ProvideEnvironment(DividerStyle{PreviewHairline(theme.colors), 1.0F},
@@ -1702,21 +1701,21 @@ View WorkbenchRightSplit(View content, State<WorkbenchState> state,
   const bool has_tabs = !hide_workbench && !state->tabs.empty() && !state->collapsed;
   const bool split = has_tabs && viewport == ViewportClass::Expanded;
 
-  View main_sheet = RestoreRightPaneTheme(theme,
+  View main_sheet = Stack{RestoreRightPaneTheme(theme,
       Column{PreviewFloatingSheet(std::move(content), theme, compact).With(Grow())}
           .With(Grow(), Padding(EdgeInsets{.right = (!compact && split) ? 4.0F : 0.0F}),
-              CrossAlign(CrossAxisAlignment::Stretch)))
+              CrossAlign(CrossAxisAlignment::Stretch)))}
       .With(Grow()).Key("workbench-source-pane");
 
   std::vector<DockItem> panes;
   panes.push_back(DockItem("source", ::app::strings::ui_back_to_conversation, std::move(main_sheet)).Closable(false));
   if (has_tabs) {
-    View studio_sheet = RestoreRightPaneTheme(theme,
+    View studio_sheet = Stack{RestoreRightPaneTheme(theme,
         Column{
             PreviewFloatingSheet(WorkbenchPanel(state, std::move(workspace_root), std::move(scratch_dir)), theme, compact)
                 .With(Grow()),
         }.With(Grow(), Padding(EdgeInsets{.left = (!compact && split) ? 4.0F : 0.0F}),
-            CrossAlign(CrossAxisAlignment::Stretch)))
+            CrossAlign(CrossAxisAlignment::Stretch)))}
         .With(Grow()).Key("workbench-studio-pane");
     panes.push_back(DockItem("workbench", ::app::strings::ui_workbench_files, std::move(studio_sheet)).Closable(false));
   }
@@ -1729,7 +1728,7 @@ View WorkbenchRightSplit(View content, State<WorkbenchState> state,
               .OnChanged([split_tree, split](const DockTree& tree) {
                 if (split) split_tree = tree;
               })
-              .With(Grow())));
+              .With(Grow()).Key("workbench-right-split")));
 }
 
 [[huxerui::composable]]

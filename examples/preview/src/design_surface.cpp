@@ -793,7 +793,7 @@ View SurfaceElement(const a2ui::ComponentContext& context) {
     }
   } else {
     // Tabs, Modal, CheckBox, ChoicePicker, Slider -- delegated directly to Lib-A2UI BasicCatalog!
-    body = context.BuildChild("/child");
+    body = Stack{context.BuildChild("/child")};
   }
 
   if (selected && !styled_box) {

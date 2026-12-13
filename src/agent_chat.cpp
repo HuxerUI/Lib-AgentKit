@@ -171,9 +171,17 @@ AgentChatCitation GatherCitation(MessageSelection selected) {
 }
 
 template<class Service>
-std::shared_ptr<const Service> OptionalChatService() {
+std::shared_ptr<Service> OptionalChatService() {
   try {
     return UseService<Service>();
+  } catch (const std::logic_error&) {
+    return {};
+  }
+}
+
+std::shared_ptr<const DialogHandle> UseOptionalChatDialogs() {
+  try {
+    return std::make_shared<const DialogHandle>(UseDialog());
   } catch (const std::logic_error&) {
     return {};
   }
@@ -205,14 +213,25 @@ View SelectableText(SourceRef source, std::variant<BlockId, PartId> leaf, std::s
                     std::optional<ViewHandle> target = {}, bool fit_content = false) {
   const auto local_target = UseViewHandle();
   const auto anchor = target.value_or(local_target);
+  const auto fallback_measurer = UseState(std::make_shared<std::shared_ptr<TextMeasurer>>());
   const auto theme = UseTheme();
   const auto style = ChatBodyStyle(theme, UseEnvironment<AgentChatLayoutStyle>().chat_bubbles);
   const TextShapingOptions shaping{.locale = std::string(UseEnvironment<Locale>().LanguageTag())};
   Frame frame;
   if (fit_content) {
-    const auto metrics = UseTextMeasurer().MeasureText(std::string_view{text}, style, std::numeric_limits<float>::infinity(),
-        {.shaping = shaping, .wrap = TextWrap::NoWrap});
-    frame.max_width = std::ceil(metrics.size.width);
+    TextMeasurer* measurer = nullptr;
+    try {
+      measurer = &UseTextMeasurer();
+    } catch (const std::logic_error&) {
+      auto& cached = *fallback_measurer.Get();
+      if (!cached) cached = std::shared_ptr<TextMeasurer>(TextMeasurer::Create());
+      measurer = cached.get();
+    }
+    if (measurer) {
+      const auto metrics = measurer->MeasureText(std::string_view{text}, style, std::numeric_limits<float>::infinity(),
+          {.shaping = shaping, .wrap = TextWrap::NoWrap});
+      frame.max_width = std::ceil(metrics.size.width);
+    }
   }
   const auto owns_selection = [source, leaf](const std::optional<SelectedText>& selected) {
     return selected && selected->source.source == source &&
@@ -900,7 +919,7 @@ View ChatRunActivity(RunSnapshot run, bool waits_for_approval,
   const bool busy = run.state == RunState::Running || run.state == RunState::Cancelling;
   std::vector<View> content;
   if (reply_actions) {
-    std::vector<View> footer{View(*reply_actions).With(Grow())};
+    std::vector<View> footer{Stack{std::move(*reply_actions)}.With(Grow())};
     const TextStyle metadata{Font::FromFamily(theme.typography.family, 11.0F), colors.on_surface_variant};
     std::vector<View> details{Text(status, TextRole::Label).Style(metadata).Key("chat-assistant-status")};
     if (time) {
@@ -1839,13 +1858,13 @@ View MessageSelectionActions(std::shared_ptr<Conversation> conversation,
                              SelectedText selected, State<std::optional<SelectedText>> selection,
                              State<std::optional<SourceSlice>> range_anchor,
                              State<AgentChatDraftSources> draft, State<std::optional<SourceSlice>> focus_request,
+                             std::shared_ptr<AgentChatSelection> service, std::shared_ptr<const DialogHandle> dialogs,
                              std::function<void()> on_citation_added) {
-  const auto service = UseService<AgentChatSelection>();
   const auto tasks = UseTaskScope();
-  const auto dialogs = UseDialog();
   const auto question_focus = UseViewHandle();
   const auto busy = UseState(false);
   const auto error = UseState(std::string{});
+  if (!service) return Spacer();
   const auto anchor = range_anchor.Get();
   const auto endpoint = SelectionBounds(selected);
   auto use = [tasks, dialogs, service, conversation, snapshot, selected, draft, question_focus, selection, endpoint,
@@ -1870,7 +1889,8 @@ View MessageSelectionActions(std::shared_ptr<Conversation> conversation,
       if (!text.Succeeded()) { error = text.Error().message; co_return; }
       if (!visible() || !origin.HasAccess()) { error = "Selection access changed"; co_return; }
       if (ask) {
-        OpenSideChat(dialogs, service, std::move(origin), std::move(excerpts), draft, question_focus,
+        if (!dialogs) { error = "Dialog host is unavailable"; co_return; }
+        OpenSideChat(*dialogs, service, std::move(origin), std::move(excerpts), draft, question_focus,
             [selection, selected, focus_request, range_anchor, anchor, visible] {
               if (!visible()) return;
               selection = selected;
@@ -2022,9 +2042,9 @@ View AgentChatAttachmentChips(State<AgentChatDraftSources> draft) {
 [[huxerui::composable]]
 View AgentChatSourceActions(std::shared_ptr<Conversation> conversation, std::optional<SourceSlice> source,
                             State<AgentChatDraftSources> draft, std::function<void()> on_citation_added) {
-  const auto service = UseService<AgentChatSelection>();
+  const auto service = OptionalChatService<AgentChatSelection>();
   const auto tasks = UseTaskScope();
-  const auto dialogs = UseDialog();
+  const auto dialogs = UseOptionalChatDialogs();
   const auto question_focus = UseViewHandle();
   const auto busy = UseState(false);
   const auto error = UseState(std::string{});
@@ -2046,7 +2066,8 @@ View AgentChatSourceActions(std::shared_ptr<Conversation> conversation, std::opt
       if (!text.Succeeded()) { error = text.Error().message; co_return; }
       if (!origin.HasAccess()) { error = "Selection access changed"; co_return; }
       if (ask) {
-        OpenSideChat(dialogs, service, origin, {{source}, {{0, std::move(text).Value()}}}, draft, question_focus, {}, cited);
+        if (!dialogs) { error = "Dialog host is unavailable"; co_return; }
+        OpenSideChat(*dialogs, service, origin, {{source}, {{0, std::move(text).Value()}}}, draft, question_focus, {}, cited);
       } else {
         auto sources = draft.Get();
         sources.quote = AgentChatCitation{source, std::move(text).Value()};
@@ -2328,6 +2349,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   const auto side_service = OptionalChatService<AgentChatSelection>();
   const auto links = OptionalChatService<AgentChatLinkHandler>();
   const auto send_menu = UseMenu();
+  const auto dialogs = UseOptionalChatDialogs();
   const auto send_mode = UseViewHandle();
   const auto composer_focused = UseState(false);
   const auto drop_hover = UseState(false);
@@ -2808,7 +2830,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
        opened_steps, opened_groups, disclosure, tasks, error, history_controller, keep_reading, focused_request = focused_interaction.Get(),
        attachment_label = options.labels.review_attachment,
        history_loading, history_window, loading = history_loading.Get(), theme, action_style, restore,
-       vacant, recovering, regenerate_source, sending, history_owner, reply_toolbar,
+       vacant, recovering, regenerate_source, sending, history_owner, reply_toolbar, side_service, dialogs,
        agent_label = options.labels.agent, avatar_for, links, selected, draft_sources, selection_focus, focus_cited_draft,
        inline_summary = std::move(inline_summary), render_block = options.renderers.block,
        activity, host_selection = options.selection.has_value(), tool_label = options.labels.tool, bubbles = layout_style.chat_bubbles, narrow = compact || side_chat](std::size_t index) -> View {
@@ -2846,7 +2868,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
     if (!host_selection && !side_chat && selected && selected->source.source == SourceRef{message.ref} &&
         range_anchor.Get() != SelectionBounds(*selected) && (!selected->toolbar_anchor || !selected->toolbar_anchor->pointer_selecting)) {
       selection_actions = MessageSelectionActions(conversation, snapshot, *selected, selection, range_anchor, draft_sources, selection_focus,
-          focus_cited_draft);
+          side_service, dialogs, focus_cited_draft);
     }
     const auto assistant_avatar = [&](const auto& entry, const std::optional<RunId>& run_id) -> std::optional<View> {
       if (!bubbles || (activity && !activity->assistant_starts.contains(entry))) return std::nullopt;
@@ -3015,7 +3037,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
     };
     auto heading = custom_header.render ? (*custom_header.render)(*reviewed, std::get<AgentChatReviewRequest>(active_page),
         review_only ? std::function<void()>{} : std::function<void()>{return_to_chat}) : make_default_heading();
-    std::vector<View> details{std::move(heading).With(LayoutPriority(3.0F)).Key("artifact-review-heading")};
+    std::vector<View> details{Stack{std::move(heading)}.With(LayoutPriority(3.0F)).Key("artifact-review-heading")};
     if (approval) {
       const auto item = std::ranges::find(current->interactions, approval->id, &InteractionSnapshot::id);
       const auto* plan = item != current->interactions.end() && item->version == approval->version
@@ -3039,11 +3061,12 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
       }
     }
     if (review_loading.Get()) details.push_back(Text(huxerui_agentkit::strings::ui_opening_attachment, TextRole::Label));
-    auto body = std::move(*review_body).With(Grow());
-    if (approval) body = std::move(body).With(Frame{.min_height = 96.0F});
+    auto body = std::move(*review_body);
     if (!review_only)
       body = ProvideEnvironment(CitationNavigation{review_citation.Get(), review_ticket.Get()}, std::move(body));
-    details.push_back(std::move(body));
+    auto review_content = Stack{std::move(body)}.With(Grow());
+    if (approval) review_content = std::move(review_content).With(Frame{.min_height = 96.0F});
+    details.push_back(std::move(review_content));
     if (approval) {
       details.push_back(ReviewedApproval(*current, reviewed->artifact, *approval, conversation, tasks, error,
           review_loading.Get(), action_style, theme.colors).With(LayoutPriority(2.0F)));

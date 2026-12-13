@@ -2641,7 +2641,7 @@ View PreviewConversation(kit::AgentId agent, std::shared_ptr<kit::Conversation> 
     return agentkit_preview::PreviewChat(conversation, std::move(options));
   }();
   if (review_header.render) {
-    chat = Column{ProvideEnvironment(std::move(review_header), std::move(chat).With(Grow()))}
+    chat = Column{Stack{ProvideEnvironment(std::move(review_header), std::move(chat))}.With(Grow())}
         .With(CrossAlign(CrossAxisAlignment::Stretch));
   }
   return agentkit_preview::PreviewSideChatWorkspace(std::move(chat), std::move(conversation), selection, draft, focus);
@@ -2795,7 +2795,7 @@ View DetachedArtifactReview(std::shared_ptr<kit::Conversation> conversation, std
   auto chat = PreviewConversation(std::move(agent), std::move(conversation), std::move(runtime), std::move(options),
       std::move(workspace), service ? service->workspace_evidence : std::nullopt, agentkit_preview::PreviewArtifactHeader(theme));
   return MaterialTheme(theme, agentkit_preview::PreviewControlsTheme(
-      ProvideEnvironment(preview_chat_layout, std::move(chat).With(Background(theme.colors.surface)))));
+      ProvideEnvironment(preview_chat_layout, Stack{std::move(chat)}.With(Background(theme.colors.surface)))));
 }
 
 WindowHandle OpenPreviewArtifactReview(const ApplicationHandle& application, std::shared_ptr<kit::Conversation> conversation,
@@ -3074,7 +3074,6 @@ public:
   }
 };
 
-[[huxerui::composable]]
 static View SplitPaneTheme(ThemeSpec theme, View child) {
   return ProvideEnvironment(theme,
       ProvideEnvironment(DividerStyle{agentkit_preview::PreviewHairline(theme.colors), 1.0F},
@@ -3095,16 +3094,16 @@ static View WorkbenchColumns(View sidebar, View pages, ViewportClass viewport, f
   sizing[1].first.min_width = hide_sidebar ? std::nullopt : std::optional{viewport == ViewportClass::Medium ? 360.0F : 600.0F};
   auto invisible_split = theme;
   invisible_split.colors.outline = Color::Transparent();
-  return ProvideEnvironment(std::move(invisible_split),
+  return Stack{ProvideEnvironment(std::move(invisible_split),
       ProvideEnvironment(DividerStyle{Color::Transparent(), 1.0F}, SplitLayout({
-          hide_sidebar ? View{} : SplitPaneTheme(theme, std::move(sidebar))
+          hide_sidebar ? View{} : Stack{SplitPaneTheme(theme, std::move(sidebar))}
               .With(sizing[0].first, sizing[0].second).Key("workbench-sidebar-pane"),
-          SplitPaneTheme(theme, std::move(pages))
+          Stack{SplitPaneTheme(theme, std::move(pages))}
               .With(sizing[1].first, sizing[1].second).Key("workbench-pages-pane"),
       }).OnChanged([split, sizing](const std::vector<SplitChange>& changes) mutable {
         for (const auto& change : changes) sizing[change.index] = {change.frame, change.grow};
         split = sizing;
-      })));
+      })))}.With(Grow()).Key("workbench-columns");
 }
 
 #if defined(AGENTKIT_PREVIEW_TEST)
@@ -4568,17 +4567,15 @@ View PreviewShell() {
   auto pages = IndexedPages({Column(std::move(content)).With(CrossAlign(CrossAxisAlignment::Stretch)),
       std::move(settings)}, showing_settings.Get() ? 1U : 0U).Key("workbench-main");
   auto main_with_right_panel = agentkit_preview::WorkbenchRightSplit(
-      std::move(pages), workbench_state, active_workspace_root, workbench_scratch, showing_settings.Get())
-      .Key("workbench-right-split");
-  auto columns = WorkbenchColumns(sidebar, std::move(main_with_right_panel), viewport_class, sidebar_width, sidebar_visible.Get())
-      .Key("workbench-columns");
+      std::move(pages), workbench_state, active_workspace_root, workbench_scratch, showing_settings.Get());
+  auto columns = WorkbenchColumns(sidebar, std::move(main_with_right_panel), viewport_class, sidebar_width, sidebar_visible.Get());
   View right_edge = compact
       ? View(Spacer().With(Frame{.width = 0.0F, .max_width = 0.0F}, Grow(0.0F)))
       : showing_settings.Get()
       ? View(Spacer().With(Frame{.width = 8.0F, .max_width = 8.0F}, Grow(0.0F)))
       : agentkit_preview::StudioEdgeDock(workbench_state, active_workspace_root);
   View framed_columns = Row{
-      Column{std::move(columns).With(Grow())}
+      Column{std::move(columns)}
           .With(Grow(), Padding(EdgeInsets{.top = 0.0F, .right = 0.0F, .bottom = compact ? 0.0F : 8.0F,
               .left = (!compact && !sidebar_visible.Get()) ? 8.0F : 0.0F}),
               CrossAlign(CrossAxisAlignment::Stretch)),
