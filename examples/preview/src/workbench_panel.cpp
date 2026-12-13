@@ -1,6 +1,7 @@
 #include "workbench_panel.h"
 #include "git_process.h"
 #include "link_navigation.h"
+#include "office_documents.h"
 #include "pdf_documents.h"
 #include "preview_theme.h"
 
@@ -90,6 +91,9 @@ std::string_view FileKindBadge(WorkbenchFileKind kind) {
     case WorkbenchFileKind::Video: return "VID";
     case WorkbenchFileKind::Audio: return "AUD";
     case WorkbenchFileKind::Pdf: return "PDF";
+    case WorkbenchFileKind::Word: return "DOCX";
+    case WorkbenchFileKind::Spreadsheet: return "XLSX";
+    case WorkbenchFileKind::Presentation: return "PPTX";
     case WorkbenchFileKind::Markdown: return "MD";
     case WorkbenchFileKind::Code: return "CODE";
   }
@@ -382,6 +386,9 @@ View FilesTabView(std::optional<std::filesystem::path> workspace_root, State<Wor
   const auto folder_tint = dark ? Color::Rgb(218, 178, 118) : Color::Rgb(168, 114, 42);
   const auto image_tint = dark ? Color::Rgb(142, 204, 168) : Color::Rgb(34, 128, 84);
   const auto doc_tint = dark ? Color::Rgb(152, 182, 232) : Color::Rgb(54, 102, 178);
+  const auto word_tint = dark ? Color::Rgb(124, 176, 248) : Color::Rgb(34, 96, 198);
+  const auto sheet_tint = dark ? Color::Rgb(118, 214, 154) : Color::Rgb(26, 134, 74);
+  const auto slide_tint = dark ? Color::Rgb(242, 166, 114) : Color::Rgb(198, 92, 34);
 
   TreeViewStyle tree_style = UseEnvironment<TreeViewStyle>();
   tree_style.background = Color::Transparent();
@@ -421,7 +428,7 @@ View FilesTabView(std::optional<std::filesystem::path> workspace_root, State<Wor
             .Style({Font::System(12.5F), colors.on_surface_variant}).With(Padding(16.0F)))
       : View(TreeView<FileTreeNode>(
             std::move(roots),
-            [colors, folder_tint, image_tint, doc_tint, sel, filtering = !query.empty()](const FileTreeNode& node) -> View {
+            [colors, folder_tint, image_tint, doc_tint, word_tint, sheet_tint, slide_tint, sel, filtering = !query.empty()](const FileTreeNode& node) -> View {
               const bool is_selected = sel == node.full_path;
               ImageResource icon = ::app::images::code;
               Color tint = colors.on_surface_variant;
@@ -438,6 +445,18 @@ View FilesTabView(std::optional<std::filesystem::path> workspace_root, State<Wor
                   case WorkbenchFileKind::Image:
                     icon = ::app::images::design;
                     tint = image_tint;
+                    break;
+                  case WorkbenchFileKind::Word:
+                    icon = ::app::images::code;
+                    tint = word_tint;
+                    break;
+                  case WorkbenchFileKind::Spreadsheet:
+                    icon = ::app::images::code;
+                    tint = sheet_tint;
+                    break;
+                  case WorkbenchFileKind::Presentation:
+                    icon = ::app::images::slides;
+                    tint = slide_tint;
                     break;
                   case WorkbenchFileKind::Markdown:
                   case WorkbenchFileKind::Pdf:
@@ -1194,6 +1213,10 @@ View FilePreviewTabView(std::string path) {
       kit::ArtifactRef ref{.id = {"workbench-pdf/" + path}, .version = 1};
       return RenderPdfArtifactReview(std::move(ref), File(path));
     }
+    case WorkbenchFileKind::Word:
+    case WorkbenchFileKind::Spreadsheet:
+    case WorkbenchFileKind::Presentation:
+      return RenderOfficeWorkbenchView(std::move(path));
     case WorkbenchFileKind::Markdown:
       return TextOrMarkdownPreviewView(std::move(path), true);
     case WorkbenchFileKind::Code:
@@ -1243,6 +1266,7 @@ View WorkbenchPanel(State<WorkbenchState> state, std::optional<std::filesystem::
       case WorkbenchTabKind::FilePreview: {
         const auto kind = ClassifyWorkbenchFile(tab.path);
         if (kind == WorkbenchFileKind::Video || kind == WorkbenchFileKind::Audio) return ::app::images::media_play;
+        if (kind == WorkbenchFileKind::Presentation) return ::app::images::slides;
         return ::app::images::code;
       }
     }
@@ -1467,6 +1491,15 @@ WorkbenchFileKind ClassifyWorkbenchFile(std::string_view path) {
   }
   if (ext == ".pdf") {
     return WorkbenchFileKind::Pdf;
+  }
+  if (ext == ".docx") {
+    return WorkbenchFileKind::Word;
+  }
+  if (ext == ".xlsx") {
+    return WorkbenchFileKind::Spreadsheet;
+  }
+  if (ext == ".pptx") {
+    return WorkbenchFileKind::Presentation;
   }
   if (ext == ".md" || ext == ".markdown" || ext == ".mdx") {
     return WorkbenchFileKind::Markdown;

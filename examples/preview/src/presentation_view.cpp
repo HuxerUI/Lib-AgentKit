@@ -5,6 +5,7 @@
 #include "presentation_view.h"
 
 #include "general_workflow.h"
+#include "office_documents.h"
 #include "pdf_documents.h"
 #include "presentation_export.h"
 #include "presentation_tools.h"
@@ -2395,6 +2396,12 @@ void ConfigurePreviewArtifactReview(kit::AgentChatOptions& options, std::shared_
               open({session_id, ref, {}});
             });
       }
+      if (IsOfficeDocumentArtifact(artifact->artifact)) {
+        return RenderOfficeArtifactInline(artifact->artifact, runtime, snapshot->access_revision,
+            [open, session_id = snapshot->summary.id, ref = artifact->artifact] {
+              open({session_id, ref, {}});
+            });
+      }
       if (!artifact->artifact.id.value.starts_with("presentation:") || HasLaterVersion(*snapshot, artifact->artifact))
         return fallback ? fallback(message, block, std::move(session)) : std::nullopt;
       return InlinePresentation(snapshot->summary.id, artifact->artifact, std::move(session), runtime, snapshot->access_revision, pages, open);
@@ -2405,6 +2412,7 @@ void ConfigurePreviewArtifactReview(kit::AgentChatOptions& options, std::shared_
       State<kit::AgentChatDraftSources> draft) -> std::optional<View> {
     if (IsVerificationScreenshot(preview.artifact)) return ScreenshotPreview(runtime, preview.artifact).Key(preview.artifact.id.value);
     if (IsReportDocumentArtifact(preview.artifact)) return RenderReportDocumentReview(preview);
+    if (IsOfficeDocumentArtifact(preview.artifact)) return RenderOfficeArtifactReview(preview);
     if (preview.structured) {
       if (const auto* fields = std::get_if<JsonValue::Object>(&preview.structured->value)) {
         const auto kind = fields->find("kind");

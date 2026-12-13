@@ -28,6 +28,7 @@
 #include "release_skill.h"
 #include "report_chart.h"
 #include "report_document.h"
+#include "office_documents.h"
 #include "reply_actions.h"
 #include "side_chat.h"
 #include "workbench_panel.h"
@@ -58,6 +59,9 @@
 #include <nlohmann/json.hpp>
 #if defined(AGENTKIT_PREVIEW_HAS_MEDIA)
 #include <huxerui/media_player.h>
+#endif
+#if defined(AGENTKIT_PREVIEW_HAS_OFFICE)
+#include <huxerui/office/view.h>
 #endif
 
 #ifdef _WIN32
@@ -1440,6 +1444,7 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
                                               std::weak_ptr<PreviewService> host) {
   const auto designs = files.staging.Parent()->Child("designs");
   const auto reports = files.staging.Parent()->Child("reports");
+  const auto office_docs = files.staging.Parent()->Child("office-documents");
   const auto evidence = files.staging.Parent()->Child("workspace-evidence");
   const auto local_pages = evidence.Child("local-pages");
   const auto selectable = [&settings](const kit::ModelRegistration& model) { return !settings->IsRetired(model.ref.id); };
@@ -1544,6 +1549,8 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
             tool != agentkit_preview::SaveUserMemory &&
             tool != agentkit_preview::DeleteUserMemory &&
             tool != agentkit_preview::PublishReportDocument &&
+            tool != agentkit_preview::CreateWordDocument &&
+            tool != agentkit_preview::CreateExcelWorkbook &&
             tool != agentkit_preview::GeneratePresentation && tool != agentkit_preview::ReadCodeFiles && !workspace_read &&
             tool != agentkit_preview::ReadDesign && tool != agentkit_preview::PublishDesign &&
             tool != agentkit_preview::ReadReport && tool != agentkit_preview::PrepareReleaseOutline &&
@@ -1596,10 +1603,11 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
           co_return co_await agentkit_preview::VerifyCodeGoal(runtime_ref->lock(), *workspaces, std::move(request));
         co_return co_await agentkit_preview::VerifyWorkspaceRelease(runtime_ref->lock(), workspaces, files, std::move(request));
       },
-      .artifact_store = agentkit_preview::WithReportDocumentArtifacts(
-          agentkit_preview::WithLocalPages(agentkit_preview::WithAttachmentImports(agentkit_preview::WithWorkspaceEvidence(
-              agentkit_preview::WithDesignArtifacts(agentkit_preview::PresentationArtifactStore(files), designs), evidence),
-              std::move(attachments)), local_pages), reports),
+      .artifact_store = agentkit_preview::WithOfficeDocumentArtifacts(
+          agentkit_preview::WithReportDocumentArtifacts(
+              agentkit_preview::WithLocalPages(agentkit_preview::WithAttachmentImports(agentkit_preview::WithWorkspaceEvidence(
+                  agentkit_preview::WithDesignArtifacts(agentkit_preview::PresentationArtifactStore(files), designs), evidence),
+                  std::move(attachments)), local_pages), reports), office_docs),
       .changes = agentkit_preview::WithDesignChanges(
           agentkit_preview::WithCodeChanges(agentkit_preview::PresentationChanges(files, runtime_ref), evidence, workspaces, runtime_ref),
           designs, runtime_ref),
@@ -1775,6 +1783,9 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
   Require(agentkit_preview::RegisterGeneralTools(registered));
   Require(agentkit_preview::RegisterReportChart(registered, files.exports));
   Require(agentkit_preview::RegisterReportDocumentTools(registered, reports));
+#if defined(AGENTKIT_PREVIEW_HAS_OFFICE)
+  Require(agentkit_preview::RegisterOfficeDocumentTools(registered, office_docs));
+#endif
   Require(registered->RegisterSkillSource(agentkit_preview::PreviewSkills, agentkit_preview::MakePreviewSkills()));
   std::vector<kit::ContentTypeRef> presentation_content;
 #ifdef __EMSCRIPTEN__
@@ -1924,8 +1935,10 @@ std::shared_ptr<PreviewService> InstallPreview(ApplicationContext& context, std:
       }}));
   context.Provide(std::make_shared<State<agentkit_preview::PreviewSettings>>(service->settings));
   context.Provide(selection);
-#if defined(AGENTKIT_PREVIEW_HAS_MEDIA)
-  huxerui::media::Install(context);
+#if defined(AGENTKIT_PREVIEW_HAS_OFFICE)
+  office::Install(context);
+#elif defined(AGENTKIT_PREVIEW_HAS_MEDIA)
+  media::Install(context);
 #endif
   const auto tasks = UseApplicationTaskScope();
   context.OnActivation([service, tasks](ApplicationActivation activation) {
@@ -2782,6 +2795,10 @@ View DetachedArtifactReview(std::shared_ptr<kit::Conversation> conversation, std
                             agentkit_preview::PresentationReviewPages initial_pages,
                             std::optional<State<kit::AgentChatDraftSources>> draft_sources) {
   const auto pages = UseState(std::move(initial_pages));
+  const auto picker = agentkit_preview::UseOptionalPreviewFilePicker();
+  const auto window_services = UseState(agentkit_preview::PreviewWindowServices{
+      .file_picker = picker,
+  });
   kit::AgentChatOptions options{
       .composer = {.sources = draft_sources},
       .navigation = {.review_request = std::move(request), .review_only = true}};
@@ -2795,7 +2812,8 @@ View DetachedArtifactReview(std::shared_ptr<kit::Conversation> conversation, std
   auto chat = PreviewConversation(std::move(agent), std::move(conversation), std::move(runtime), std::move(options),
       std::move(workspace), service ? service->workspace_evidence : std::nullopt, agentkit_preview::PreviewArtifactHeader(theme));
   return MaterialTheme(theme, agentkit_preview::PreviewControlsTheme(
-      ProvideEnvironment(preview_chat_layout, Stack{std::move(chat)}.With(Background(theme.colors.surface)))));
+      ProvideEnvironment(window_services.Get(),
+          ProvideEnvironment(preview_chat_layout, Stack{std::move(chat)}.With(Background(theme.colors.surface))))));
 }
 
 WindowHandle OpenPreviewArtifactReview(const ApplicationHandle& application, std::shared_ptr<kit::Conversation> conversation,
@@ -3231,6 +3249,10 @@ View PreviewShell() {
     };
   }());
   const auto toast = UseToast();
+  const auto window_services = UseState(agentkit_preview::PreviewWindowServices{
+      .file_picker = picker,
+      .temporary_directory = service->temp_dir,
+  });
   const auto viewport_class = UseViewportClass();
   const bool compact = viewport_class == ViewportClass::Compact;
   const bool medium = viewport_class == ViewportClass::Medium;
@@ -4041,6 +4063,8 @@ View PreviewShell() {
         if (tool.id == SaveUserMemory) return resources->GetString(::app::strings::ui_activity_save_memory);
         if (tool.id == DeleteUserMemory) return resources->GetString(::app::strings::ui_activity_delete_memory);
         if (tool.id == PublishReportDocument) return resources->GetString(::app::strings::ui_activity_publish_report);
+        if (tool.id == CreateWordDocument) return resources->GetString(::app::strings::ui_activity_create_word);
+        if (tool.id == CreateExcelWorkbook) return resources->GetString(::app::strings::ui_activity_create_excel);
         if (const auto label = LocalFileToolLabel(tool.id)) return resources->GetString(*label);
         if (const auto label = agentkit_preview::HostToolLabel(tool.id)) return resources->GetString(*label);
 #ifdef _WIN32
@@ -4581,11 +4605,11 @@ View PreviewShell() {
               CrossAlign(CrossAxisAlignment::Stretch)),
       std::move(right_edge),
   }.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch), Background(colors.surface_container_low));
-  auto workbench = ProvideEnvironment(preview_chat_layout,
+  auto workbench = ProvideEnvironment(window_services.Get(), ProvideEnvironment(preview_chat_layout,
       ProvideEnvironment(workbench_host.Get(), ProvideEnvironment(drawer_style, (compact
           ? DrawerLayout(std::move(framed_columns), StartDrawer(std::move(sidebar)).Open(navigation_open.Get())
               .OnOpenChanged([navigation_open](bool open) { navigation_open = open; }))
-          : DrawerLayout(std::move(framed_columns))).With(Grow(), Background(colors.surface_container_low)))));
+          : DrawerLayout(std::move(framed_columns))).With(Grow(), Background(colors.surface_container_low))))));
   const auto exported_config_msg = UseString(::app::strings::ui_config_exported);
   const auto export_config_menu = [service, picker, tasks, toast, exported_config_msg] {
     if (!picker || !picker->CanSaveFiles()) return;
@@ -5250,6 +5274,19 @@ ApplicationHook MakeProjectInstructionsTestInstaller(File database, File first, 
   };
 }
 #endif
+
+namespace agentkit_preview {
+
+std::shared_ptr<FilePicker> UseOptionalPreviewFilePicker() {
+  if (auto picker = UseEnvironment<PreviewWindowServices>().file_picker) return picker;
+  try {
+    return UseService<FilePicker>();
+  } catch (const std::logic_error&) {
+    return {};
+  }
+}
+
+} // namespace agentkit_preview
 
 #if !defined(AGENTKIT_PREVIEW_TEST)
 const Application application{

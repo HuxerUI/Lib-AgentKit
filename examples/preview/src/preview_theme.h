@@ -5,6 +5,8 @@
 
 #include <array>
 #include <cmath>
+#include <memory>
+#include <optional>
 
 namespace agentkit_preview {
 
@@ -382,5 +384,15 @@ inline huxerui::View PreviewControlsTheme(huxerui::View content) {
     return Theme(std::move(overrides), content);
   });
 }
+
+struct PreviewWindowServices {
+  std::shared_ptr<huxerui::FilePicker> file_picker;
+  std::optional<huxerui::File> temporary_directory;
+
+  static PreviewWindowServices Default() { return {}; }
+  bool operator==(const PreviewWindowServices&) const = default;
+};
+
+std::shared_ptr<huxerui::FilePicker> UseOptionalPreviewFilePicker();
 
 } // namespace agentkit_preview

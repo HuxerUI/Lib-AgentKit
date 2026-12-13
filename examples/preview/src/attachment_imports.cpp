@@ -3,6 +3,7 @@
 #include <huxerui/theme.h>
 
 #include "attachment_imports.h"
+#include "office_documents.h"
 #include "pdf_documents.h"
 #include "preview_json.h"
 
@@ -21,6 +22,7 @@ constexpr std::string_view prefix = "preview-attachment:";
 constexpr std::size_t max_bytes = 4 << 20;
 constexpr std::size_t max_inline_text_bytes = 256 << 10;
 constexpr std::size_t max_pdf_extract_bytes = 16 << 20;
+constexpr std::size_t max_office_extract_bytes = 24 << 20;
 constexpr std::array<std::pair<std::string_view, std::string_view>, 7> formats{{
     {"png", "image/png"}, {"jpg", "image/jpeg"}, {"jpeg", "image/jpeg"}, {"webp", "image/webp"}, {"heic", "image/heic"},
     {"heif", "image/heif"}, {"pdf", "application/pdf"},
@@ -151,16 +153,18 @@ kit::Async<std::shared_ptr<const kit::AgentChatAttachment>> AttachmentImports::S
   using Entry = std::shared_ptr<const kit::AgentChatAttachment>;
   auto media_type = MediaType(source);
   const bool pdf_file = IsPdfFile(source.Name(), source.ContentType());
+  const bool office_file = !pdf_file && IsOfficeFile(source.Name(), source.ContentType());
   const bool native_pdf = pdf_file && capabilities.file_input;
   const bool extract_pdf = pdf_file && !native_pdf;
-  const bool text_file = !extract_pdf && media_type.empty();
+  const bool text_file = !extract_pdf && !office_file && media_type.empty();
   if (text_file) media_type = TextAttachmentMediaType(source);
-  if (!extract_pdf && (media_type.empty() || (!text_file && !Supports(capabilities, media_type))))
+  if (!extract_pdf && !office_file && (media_type.empty() || (!text_file && !Supports(capabilities, media_type))))
     co_return Fail<Entry>(kit::ErrorCode::Unsupported, "The selected model does not accept this file type.");
   auto opened = co_await source.OpenReadAsync();
   if (!opened.Succeeded()) co_return Fail<Entry>(kit::ErrorCode::ProviderFailure, "Could not read the selected file.");
   auto stream = std::move(opened).Value();
   const std::size_t budget = extract_pdf ? max_pdf_extract_bytes
+      : office_file ? max_office_extract_bytes
       : text_file ? max_inline_text_bytes : max_bytes;
   Bytes bytes;
   for (;;) {
@@ -170,6 +174,8 @@ kit::Async<std::shared_ptr<const kit::AgentChatAttachment>> AttachmentImports::S
     if (read.Value().size() > budget - bytes.size()) {
       co_return Fail<Entry>(kit::ErrorCode::BudgetExceeded, extract_pdf
           ? "PDF documents for text extraction may use up to 16 MB."
+          : office_file
+          ? "Office documents may use up to 24 MB."
           : text_file
           ? "Text attachments may use up to 256 KB."
           : "The selected file exceeds the Preview attachment budget.");
@@ -198,6 +204,16 @@ kit::Async<std::shared_ptr<const kit::AgentChatAttachment>> AttachmentImports::S
       if (!doc.thumbnail_png.empty()) preview = TryMakeImagePreview("image/png", doc.thumbnail_png);
       detail = std::move(doc.summary_detail);
     }
+  } else if (office_file) {
+    auto extracted = co_await RunWorker(ExtractOfficeDocument, std::string(source.Name()), std::move(bytes),
+        static_cast<std::size_t>(200 * 1024));
+    if (!extracted.Succeeded()) co_return kit::AgentResult<Entry>::Failure(extracted.Error());
+    auto doc = std::move(extracted).Value();
+    const auto& md = doc.markdown;
+    bytes.assign(reinterpret_cast<const std::byte*>(md.data()),
+                 reinterpret_cast<const std::byte*>(md.data() + md.size()));
+    media_type = "text/markdown";
+    detail = std::move(doc.summary_detail);
   } else if (text_file) {
     std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     if (text.starts_with("\xEF\xBB\xBF")) text.remove_prefix(3);
@@ -449,7 +465,7 @@ View ComposerAddMenu(std::shared_ptr<AttachmentImports> imports, State<kit::Agen
         filter.extensions.emplace_back(ext);
         if (std::ranges::find(filter.content_types, mime) == filter.content_types.end()) filter.content_types.emplace_back(mime);
       }
-      for (const auto ext : {"pdf", "txt", "md", "csv", "json", "log", "xml", "yaml", "yml"}) {
+      for (const auto ext : {"pdf", "docx", "xlsx", "pptx", "txt", "md", "csv", "json", "log", "xml", "yaml", "yml"}) {
         if (std::ranges::find(filter.extensions, ext) == filter.extensions.end()) {
           filter.extensions.emplace_back(ext);
         }

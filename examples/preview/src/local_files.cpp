@@ -2,6 +2,7 @@
 
 #include <app_resources.h>
 
+#include "office_documents.h"
 #include "preview_json.h"
 #include "run_settings.h"
 
@@ -41,7 +42,7 @@ struct FileTool {
 const std::array tools{
     FileTool{Operation::List, "list_directory", "List entries in a local directory by path.", app::strings::ui_local_list_directory},
     FileTool{Operation::Find, "find_files", "Search within a local directory by file name or literal text.", app::strings::ui_local_find_files},
-    FileTool{Operation::Read, "read_file", "Read UTF-8 text from a local file. Line numbers start at 1.", app::strings::ui_local_read_file},
+    FileTool{Operation::Read, "read_file", "Read UTF-8 text (or extracted Markdown from .docx/.xlsx/.pptx) from a local file. Line numbers start at 1.", app::strings::ui_local_read_file},
     FileTool{Operation::MakeDirectory, "create_directory", "Create one directory. Its parent must exist.", app::strings::ui_local_create_directory},
     FileTool{Operation::Create, "create_file", "Create a new UTF-8 file. Fails if the path already exists.", app::strings::ui_local_create_file},
     FileTool{Operation::Edit, "edit_file", "Replace one exact occurrence of old_text with new_text in an existing UTF-8 file.",
@@ -264,7 +265,14 @@ Json ReadLines(const fs::path& path, const Json& args) {
   const auto begin = args.value("start_line", 1);
   const auto end = args.value("end_line", begin + 499);
   if (end < begin) throw std::runtime_error("The last line precedes the first line");
-  const auto text = ReadText(path);
+  std::string text;
+  if (IsOfficeFile(TextPath(path))) {
+    auto extracted = ExtractOfficeFileMarkdown(path);
+    if (!extracted.Succeeded()) throw std::runtime_error(extracted.Error().message);
+    text = std::move(extracted).Value().markdown;
+  } else {
+    text = ReadText(path);
+  }
   std::string result;
   int last = begin - 1;
   std::size_t offset = 0;

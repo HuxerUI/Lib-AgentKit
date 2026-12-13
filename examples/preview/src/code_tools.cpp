@@ -1,4 +1,5 @@
 #include "code_tools.h"
+#include "office_documents.h"
 #include "report_document.h"
 #include "workspace_index.h"
 #include "run_plan.h"
@@ -1158,6 +1159,10 @@ std::vector<kit::ToolId> WorkspaceModelTools(bool tests_configured) {
   tools.insert(tools.end(), local.begin(), local.end());
 #endif
   tools.push_back(PublishReportDocument);
+#if defined(AGENTKIT_PREVIEW_HAS_OFFICE)
+  tools.push_back(CreateWordDocument);
+  tools.push_back(CreateExcelWorkbook);
+#endif
   return tools;
 }
 
@@ -1200,6 +1205,10 @@ kit::Async<kit::RunCompletion> AnswerWithWorkspaceTools(kit::RunContext run, boo
           "and give the user their paths. If the task must use an existing project and its location is unclear, use choose_directory. "
           "Use run_powershell for Windows commands, web_search for online research, and web_fetch to read a page when these tools are available. "
           "For substantial structured reports, analyses, comparisons, or specifications, call publish_report_document so the user receives a reviewable, exportable deliverable card with an outline, then reply with a concise executive summary.";
+#if defined(AGENTKIT_PREVIEW_HAS_OFFICE)
+  instruction += " When the user asks for a Word (.docx) document or Excel (.xlsx) workbook, call create_word_document or "
+                 "create_excel_workbook to generate a file they can preview, export, or edit as a copy in the workbench.";
+#endif
   if (with_plan) {
     tools.push_back(UpdateRunPlan);
     instruction += " For work with distinct phases, such as investigation, code changes and verification, your first response "

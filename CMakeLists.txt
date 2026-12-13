@@ -229,6 +229,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
     include(examples/preview/cmake/Archive.cmake)
     include(examples/preview/cmake/Pdf.cmake)
     include(examples/preview/cmake/Media.cmake)
+    include(examples/preview/cmake/Office.cmake)
     include(cmake/HostTerminal.cmake)
     include(examples/preview/cmake/Skills.cmake)
     add_executable(huxerui_agentkit_preview_tests
@@ -237,6 +238,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
             examples/preview/src/app.cpp
             examples/preview/src/attachment_imports.cpp
             examples/preview/src/pdf_documents.cpp
+            examples/preview/src/office_documents.cpp
             examples/preview/src/imported_skills.cpp
             examples/preview/src/mcp_connections.cpp
             examples/preview/src/mcp_stdio.cpp
@@ -324,6 +326,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
     agentkit_preview_link_archive(huxerui_agentkit_preview_tests)
     agentkit_preview_link_pdf(huxerui_agentkit_preview_tests)
     agentkit_preview_link_media(huxerui_agentkit_preview_tests)
+    agentkit_preview_link_office(huxerui_agentkit_preview_tests)
     agentkit_host_link_terminal(huxerui_agentkit_preview_tests)
     include(examples/preview/cmake/CodeEditor.cmake)
     agentkit_preview_link_code_editor(huxerui_agentkit_preview_tests)
@@ -394,6 +397,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
     add_test(NAME huxerui_agentkit_run_settings_tests COMMAND huxerui_agentkit_preview_tests --run-settings)
     add_test(NAME huxerui_agentkit_settings_transfer_tests COMMAND huxerui_agentkit_preview_tests --settings-transfer)
     add_test(NAME huxerui_agentkit_pdf_documents_tests COMMAND huxerui_agentkit_preview_tests --pdf-documents)
+    add_test(NAME huxerui_agentkit_office_documents_tests COMMAND huxerui_agentkit_preview_tests --office-documents)
     add_test(NAME huxerui_agentkit_m3_workflows_tests COMMAND huxerui_agentkit_preview_tests --m3-workflows)
     add_test(NAME huxerui_agentkit_memory_index_tests COMMAND huxerui_agentkit_preview_tests --memory-index)
     add_test(NAME huxerui_agentkit_p13_p14_tests COMMAND huxerui_agentkit_preview_tests --p13-p14)

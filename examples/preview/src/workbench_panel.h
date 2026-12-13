@@ -21,6 +21,9 @@ enum class WorkbenchFileKind {
   Video,
   Audio,
   Pdf,
+  Word,
+  Spreadsheet,
+  Presentation,
   Markdown,
   Code,
 };

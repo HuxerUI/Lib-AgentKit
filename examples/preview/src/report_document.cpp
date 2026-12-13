@@ -1142,6 +1142,7 @@ kit::ArtifactStore WithReportDocumentArtifacts(kit::ArtifactStore fallback, File
         }
         co_return kit::AgentResult<std::string>::Success(std::move(text));
       },
+      .resolve_staged_attachment = std::move(fallback.resolve_staged_attachment),
   };
 }
 

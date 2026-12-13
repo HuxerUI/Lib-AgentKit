@@ -29,6 +29,7 @@
 #include "../examples/preview/src/preview_json.h"
 #include "../examples/preview/src/preview_settings.h"
 #include "../examples/preview/src/design_to_code.h"
+#include "../examples/preview/src/office_documents.h"
 #include "../examples/preview/src/pdf_documents.h"
 #include "../examples/preview/src/report_document.h"
 #include "../examples/preview/src/presentation_export.h"
@@ -12740,6 +12741,264 @@ void VerifyWorkbenchPanels() {
   }
 }
 
+#if defined(AGENTKIT_PREVIEW_HAS_OFFICE)
+class OfficeArtifactModel final : public kit::ModelProvider {
+ public:
+  kit::ModelCapabilities Capabilities() const override {
+    return {.text_stream = true, .tool_calls = true, .structured_output = true};
+  }
+
+  kit::Async<std::unique_ptr<kit::ModelTurnStream>> StartTurnAsync(kit::ModelTurnRequest request) override {
+    using Result = kit::AgentResult<std::unique_ptr<kit::ModelTurnStream>>;
+    using namespace agentkit_preview;
+    std::vector<kit::ModelEvent> events;
+    auto finish = kit::ModelFinishReason::Completed;
+    if (request.output_schema) {
+      events.emplace_back(kit::ModelStructuredOutput{DecodeJson({{"route", "answer"}})});
+    } else if (const auto tool = std::ranges::find_if(request.items, [](const auto& item) {
+                 const auto* result = std::get_if<kit::ModelToolResult>(&item);
+                 return result && result->provider_call_id == "office-word";
+               }); tool != request.items.end()) {
+      const auto& result = std::get<kit::ModelToolResult>(*tool);
+      if (result.error) co_return Result::Failure(*result.error);
+      if (!result.value || EncodeJson(*result.value).contains("file"))
+        co_return Result::Failure({.code = kit::ErrorCode::InvalidState, .message = "Invalid Word artifact tool result"});
+      events.emplace_back(kit::ModelTextDelta{"Word document is ready."});
+    } else {
+      if (std::ranges::find(request.tools, CreateWordDocument.value, &kit::ModelToolSpec::name) == request.tools.end())
+        co_return Result::Failure({.code = kit::ErrorCode::InvalidState, .message = "Word tool was not offered"});
+      events.emplace_back(kit::ModelToolStarted{"office-word", CreateWordDocument.value});
+      events.emplace_back(kit::ModelToolArguments{"office-word", R"({"title":"Word deliverable","sections":[{"paragraphs":["Review the original and edit a copy."]}]})"});
+      events.emplace_back(kit::ModelToolFinished{"office-word"});
+      finish = kit::ModelFinishReason::ToolCalls;
+    }
+    events.emplace_back(kit::ModelFinished{finish, {}});
+    co_return Result::Success(std::make_unique<WorkspaceToolStream>(std::move(events)));
+  }
+};
+#endif
+
+void VerifyOfficeDocuments() {
+  using namespace agentkit_preview;
+
+  if (!IsOfficeFile("quarterly.docx") || DetectOfficeKind("quarterly.docx") != OfficeFileKind::Word) {
+    throw std::runtime_error("DetectOfficeKind failed for .docx");
+  }
+  if (!IsOfficeFile("budget.XLSX") || DetectOfficeKind("budget.XLSX") != OfficeFileKind::Spreadsheet) {
+    throw std::runtime_error("DetectOfficeKind failed for .xlsx");
+  }
+  if (!IsOfficeFile("deck.pptx") || DetectOfficeKind("deck.pptx") != OfficeFileKind::Presentation) {
+    throw std::runtime_error("DetectOfficeKind failed for .pptx");
+  }
+  if (IsOfficeFile("notes.md") || IsOfficeFile("doc.pdf")) {
+    throw std::runtime_error("IsOfficeFile matched non-Office file");
+  }
+  if (ClassifyWorkbenchFile("a.docx") != WorkbenchFileKind::Word ||
+      ClassifyWorkbenchFile("b.xlsx") != WorkbenchFileKind::Spreadsheet ||
+      ClassifyWorkbenchFile("c.pptx") != WorkbenchFileKind::Presentation) {
+    throw std::runtime_error("ClassifyWorkbenchFile did not classify Office extensions");
+  }
+
+#if defined(AGENTKIT_PREVIEW_HAS_OFFICE) && AGENTKIT_PREVIEW_HAS_OFFICE
+  const nlohmann::json word_spec = {
+      {"title", "GanWork Q4 Architecture"},
+      {"subtitle", "Native Office Integration"},
+      {"sections", {
+          {
+              {"heading", "Overview"},
+              {"level", 1},
+              {"paragraphs", {"GanWork integrates Lib-Office for reading, previewing, and authoring.",
+                  "\xe5\x8a\x9e\xe5\x85\xac\xe6\x96\x87\xe6\xa1\xa3"}},
+              {"bullets", {"Streaming Markdown extraction", "Interactive OfficeView workbench"}},
+              {"table", {
+                  {"headers", nlohmann::json::array({"Format", "Mode"})},
+                  {"rows", nlohmann::json::array({
+                      nlohmann::json::array({"Word", "Read + Edit + Create"}),
+                      nlohmann::json::array({"Excel", "Read + Edit + Create"}),
+                  })},
+              }},
+          },
+      }},
+  };
+  const auto word_bytes = BuildWordDocumentBytes(DecodeJson(word_spec));
+  if (!word_bytes.Succeeded() || word_bytes.Value().empty()) {
+    throw std::runtime_error("BuildWordDocumentBytes failed: " +
+        (word_bytes.Succeeded() ? std::string("empty") : word_bytes.Error().message));
+  }
+  const auto word_extracted = ExtractOfficeDocument("architecture.docx", word_bytes.Value(), 128 * 1024);
+  if (!word_extracted.Succeeded()) {
+    throw std::runtime_error("ExtractOfficeDocument (.docx) failed: " + word_extracted.Error().message);
+  }
+  const auto& word_md = word_extracted.Value().markdown;
+  if (word_md.find("GanWork Q4 Architecture") == std::string::npos ||
+      word_md.find("Overview") == std::string::npos ||
+      word_md.find("Streaming Markdown extraction") == std::string::npos ||
+      word_md.find("Read + Edit + Create") == std::string::npos) {
+    throw std::runtime_error("Extracted .docx Markdown missed expected document content:\n" + word_md);
+  }
+
+  const auto chinese = word_md.find("\xe5\x8a\x9e\xe5\x85\xac\xe6\x96\x87\xe6\xa1\xa3");
+  if (chinese == std::string::npos) throw std::runtime_error("Word extraction missed the Chinese paragraph");
+  const auto limit = chinese + 1;
+  const auto limited = LiveTake(ExtractOfficeDocument("architecture.docx", word_bytes.Value(), limit));
+  if (!limited.truncated || limited.markdown.size() > limit)
+    throw std::runtime_error("Word extraction exceeded the Markdown byte budget");
+  static_cast<void>(nlohmann::json(limited.markdown).dump());
+
+  const auto sheet_name = std::string("\xe6\x94\xb6\xe5\x85\xa5\xe9\xa2\x84\xe6\xb5\x8b") +
+      "\xe6\x94\xb6\xe5\x85\xa5\xe9\xa2\x84\xe6\xb5\x8b\xe6\x94\xb6\xe5\x85\xa5\xe9\xa2\x84\xe6\xb5\x8b";
+  const nlohmann::json excel_spec = {
+      {"title", "Revenue Forecast"},
+      {"sheets", nlohmann::json::array({
+          {
+              {"name", "Summary"},
+              {"headers", nlohmann::json::array({"Quarter", "Revenue"})},
+              {"rows", nlohmann::json::array({
+                  nlohmann::json::array({"Q1", 120}),
+                  nlohmann::json::array({"Q2", 180}),
+                  nlohmann::json::array({"Total", "=SUM(B2:B3)"}),
+              })},
+          },
+          {
+              {"name", sheet_name},
+              {"headers", nlohmann::json::array({"Item", "Detail"})},
+              {"rows", nlohmann::json::array({
+                  nlohmann::json::array({"Currency", "USD"}),
+              })},
+          },
+      })},
+  };
+  const auto excel_bytes = BuildExcelWorkbookBytes(DecodeJson(excel_spec));
+  if (!excel_bytes.Succeeded() || excel_bytes.Value().empty()) {
+    throw std::runtime_error("BuildExcelWorkbookBytes failed: " +
+        (excel_bytes.Succeeded() ? std::string("empty") : excel_bytes.Error().message));
+  }
+  const auto excel_extracted = ExtractOfficeDocument("forecast.xlsx", excel_bytes.Value(), 128 * 1024);
+  if (!excel_extracted.Succeeded()) {
+    throw std::runtime_error("ExtractOfficeDocument (.xlsx) failed: " + excel_extracted.Error().message);
+  }
+  const auto& excel_md = excel_extracted.Value().markdown;
+  if (excel_md.find("Summary") == std::string::npos ||
+      excel_md.find("Q1") == std::string::npos ||
+      excel_md.find("180") == std::string::npos ||
+      excel_md.find(sheet_name) == std::string::npos || excel_md.find("USD") == std::string::npos) {
+    throw std::runtime_error("Extracted .xlsx Markdown missed expected workbook content:\n" + excel_md);
+  }
+
+  const auto root_path = std::filesystem::temp_directory_path() /
+      ("agentkit-office-" + agentkit::NewCommandId().value);
+  const auto workspace_path = root_path / "workspace";
+  std::filesystem::create_directories(workspace_path);
+  const auto docx_path = workspace_path / "architecture.docx";
+  const auto xlsx_path = workspace_path / "forecast.xlsx";
+  {
+    const auto ws = File(workspace_path.u8string());
+    static_cast<void>(ws.Child("architecture.docx").WriteBytes(word_bytes.Value()));
+    static_cast<void>(ws.Child("forecast.xlsx").WriteBytes(excel_bytes.Value()));
+  }
+  const auto cleanup = [&] {
+    std::error_code ec;
+    std::filesystem::remove_all(root_path, ec);
+  };
+  try {
+    const auto disk_md = ExtractOfficeFileMarkdown(docx_path);
+    if (!disk_md.Succeeded() || disk_md.Value().markdown.find("GanWork Q4 Architecture") == std::string::npos) {
+      throw std::runtime_error("ExtractOfficeFileMarkdown failed on disk .docx");
+    }
+    const auto disk_xlsx = ExtractOfficeFileMarkdown(xlsx_path);
+    if (!disk_xlsx.Succeeded() || disk_xlsx.Value().markdown.find("Summary") == std::string::npos) {
+      throw std::runtime_error("ExtractOfficeFileMarkdown failed on disk .xlsx");
+    }
+
+    const auto root = File(root_path.u8string());
+    const auto documents = root.Child("documents");
+    const auto stored = documents.Child("fixture.docx");
+    if (!documents.CreateDirectories() || !stored.WriteBytes(word_bytes.Value()) ||
+        !documents.Child("fixture.meta.json").WriteString(nlohmann::json{
+            {"format", "docx"}, {"title", "Pinned Office version"}, {"file", File(xlsx_path.u8string()).Path()}}.dump()))
+      throw std::runtime_error("Could not seed the pinned Office version");
+    std::optional<kit::ArtifactPreview> review;
+    std::optional<kit::ArtifactRef> published;
+    std::exception_ptr failure;
+    const kit::ModelProviderRef model{{"office-fixture"}, 1};
+    constexpr auto conversation_title = "Office integration fixture";
+    Application application{App, {.application_hooks = {MakeRunSettingsTestInstaller(
+        root.Child("sessions.sqlite3"), File(workspace_path.u8string()),
+        {{model, {"fixture", "office", "script", {}}, std::make_shared<OfficeArtifactModel>()}},
+        [&](auto started, std::optional<kit::WorkspaceId> workspace, kit::ProjectId project) -> Task<void> {
+          try {
+            const auto store = WithOfficeDocumentArtifacts({}, documents);
+            kit::ArtifactResolveRequest request{.artifact = {{"office:fixture"}, 1}, .storage_handle = "fixture"};
+            auto preview = LiveTake(co_await store.preview(request));
+            if (!preview.structured || EncodeJson(*preview.structured).at("file") != stored.Path())
+              throw std::runtime_error("Office version resolution used the file path in metadata");
+            request.storage_handle = "../fixture";
+            if ((co_await store.open(request)).Succeeded())
+              throw std::runtime_error("Office artifact resolver accepted a path in place of a storage handle");
+            review = std::move(preview);
+            auto runtime = LiveTake(std::move(started));
+            if (!workspace) throw std::runtime_error("Office fixture workspace did not start");
+            auto session = co_await LiveConversation(runtime, project, *workspace, GeneralAgent, conversation_title,
+                "Create a Word document.", false, model);
+            const auto watching = co_await LiveObserve(session);
+            co_await LiveRunCompleted(session);
+            const auto snapshot = session->Snapshot();
+            if (snapshot->artifacts.size() != 1 || !IsOfficeDocumentArtifact(snapshot->artifacts.front()))
+              throw std::runtime_error("Word generation did not publish an artifact");
+            published = snapshot->artifacts.front();
+          } catch (...) { failure = std::current_exception(); }
+        })}}};
+    {
+      UiTest ui(application, {.viewport = {1200.0F, 820.0F}});
+      auto dock_files = ui.Find(UiSelector::Key("studio-dock-files"));
+      Wait(ui, [&] { return dock_files.Exists() && dock_files.One().in_viewport; },
+          "Studio Dock Files button did not appear");
+      ClickPreviewMouse(ui, dock_files.One().visible_bounds);
+      auto docx_row = ui.Find(UiSelector::Key("workbench-file/architecture.docx"));
+      Wait(ui, [&] { return docx_row.Exists() && docx_row.One().in_viewport; },
+          "Files tree did not list architecture.docx");
+      ClickPreviewMouse(ui, docx_row.One().visible_bounds);
+      Wait(ui, [&] { return ui.Find(UiSelector::Key("workbench-office-canvas")).Exists() &&
+          ui.Find(UiSelector::Key("workbench-office-edit-toggle")).Exists(); },
+          "Opening architecture.docx did not render an editable Office workbench");
+      Wait(ui, [&] { return published.has_value() || failure; }, "Word artifact did not publish", 35s);
+      if (failure) std::rethrow_exception(failure);
+      auto conversation = ConversationRow(ui, conversation_title);
+      Wait(ui, [&] { return conversation.Exists() && conversation.One().in_viewport; }, "Office conversation did not appear");
+      conversation.Tap();
+      auto card = ui.Find(UiSelector::Key("office-artifact-inline/" + published->id.value));
+      Wait(ui, [&] { return card.Exists(); }, "Word artifact did not render in the timeline");
+      auto edit_copy = card.Find(UiSelector::Key("office-artifact-open-workbench"));
+      Wait(ui, [&] { return edit_copy.Exists() && edit_copy.One().in_viewport; }, "Word copy action did not appear");
+      edit_copy.Tap();
+      const auto workbench = ui.Find(UiSelector::Key("workbench-panel"));
+      Wait(ui, [&] { return workbench.Find(UiSelector::Key("workbench-office-canvas")).Exists() &&
+          workbench.Find(UiSelector::Text("Word deliverable.docx")).Exists(); },
+          "Word artifact copy did not open in Workbench");
+    }
+    {
+      const Application review_app{[]() -> View {
+        return RenderOfficeArtifactReview(*UseService<kit::ArtifactPreview>());
+      }, {.application_hooks = {[preview = *review](ApplicationContext& context) {
+        context.Provide(std::make_shared<kit::ArtifactPreview>(preview));
+      }}}};
+      UiTest ui(review_app, {.viewport = {1200.0F, 820.0F}});
+      Wait(ui, [&] { return ui.Find(UiSelector::Key("workbench-office-canvas")).Exists(); },
+          "Published Office version did not render");
+      if (ui.Find(UiSelector::Key("workbench-office-edit-toggle")).Exists())
+        throw std::runtime_error("Published Office version exposed editing controls");
+      ui.Find(UiSelector::Key("workbench-office-search-toggle")).Tap();
+      Wait(ui, [&] { return ui.Find(UiSelector::Key("workbench-office-search-bar")).Exists(); },
+          "Published Office version did not show the read-only search bar");
+    }
+    cleanup();
+  } catch (...) {
+    cleanup();
+    throw;
+  }
+#endif
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -12747,6 +13006,13 @@ int main(int argc, char** argv) {
     try {
       VerifyPdfDocuments();
       std::cout << "Preview Lib-PDF document extraction checks passed\n";
+      return 0;
+    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
+  }
+  if (argc == 2 && std::string_view(argv[1]) == "--office-documents") {
+    try {
+      VerifyOfficeDocuments();
+      std::cout << "Preview Lib-Office document extraction, authoring, and workbench checks passed\n";
       return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
   }
