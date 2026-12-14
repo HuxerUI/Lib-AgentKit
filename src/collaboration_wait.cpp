@@ -49,20 +49,20 @@ Async<ReplyOutcome> RuntimeState::WaitMessage(CollaborationMessageId id, WaitOpt
   auto latest = [&]() -> Async<std::optional<ReplyOutcome>> {
     auto updated = co_await ReadMessage(id, actor, Capability::WaitForResult);
     if (!updated.Succeeded()) co_return Event::Failure(updated.Error());
-    if (updated.Value().outcome) co_return Event::Success(updated.Value().outcome);
+    if (updated->outcome) co_return Event::Success(updated->outcome);
     if (deadline && Now() >= *deadline) {
-      co_return Event::Success(ReplyOutcome{id, ReplyEnd::WaitTimedOut, {}, updated.Value().summary.target_run});
+      co_return Event::Success(ReplyOutcome{id, ReplyEnd::WaitTimedOut, {}, updated->summary.target_run});
     }
     if (actor && WaitCycle(*actor, id)) {
-      co_return Event::Success(ReplyOutcome{id, ReplyEnd::WaitCycle, {}, updated.Value().summary.target_run});
+      co_return Event::Success(ReplyOutcome{id, ReplyEnd::WaitCycle, {}, updated->summary.target_run});
     }
     auto next = deadline;
-    const auto& request = *updated.Value().request;
+    const auto& request = *updated->request;
     const auto& work = std::get<WorkRequest>(request.body);
     auto consider = [&](std::optional<TimePoint> point) {
       if (point && (!next || *point < *next)) next = point;
     };
-    if (updated.Value().summary.delivery == DeliveryState::Queued) consider(request.deliver_by);
+    if (updated->summary.delivery == DeliveryState::Queued) consider(request.deliver_by);
     if (work.reply) consider(work.reply->reply_by);
     auto lease = std::make_shared<std::optional<Subscription>>();
     TaskHandle observer;

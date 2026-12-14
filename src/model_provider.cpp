@@ -139,12 +139,12 @@ Async<std::map<ModelMediaKey, InlineModelMedia>> ReadInlineModelMedia(const Mode
       if (request.stop.stop_requested()) co_return Fail<Parts>(ErrorCode::AlreadyClosed, "Model turn cancelled");
       auto read = co_await stream.ReadAsync(std::min<std::size_t>(32 * 1024, remaining / copies + 1));
       if (!read.Succeeded()) co_return Fail<Parts>(ErrorCode::ProviderFailure, "Model attachment could not be read");
-      if (read.Value().empty()) break;
-      if (read.Value().size() > remaining / copies) {
+      if (read->empty()) break;
+      if (read->size() > remaining / copies) {
         co_return Fail<Parts>(ErrorCode::BudgetExceeded, "Model inline attachments exceed their byte limit");
       }
-      remaining -= read.Value().size() * copies;
-      bytes.insert(bytes.end(), read.Value().begin(), read.Value().end());
+      remaining -= read->size() * copies;
+      bytes.insert(bytes.end(), read->begin(), read->end());
     }
     if (bytes.empty()) co_return Fail<Parts>(ErrorCode::InvalidArgument, "Model attachment is empty");
     parts.emplace(key, InlineModelMedia{attachment.media_type, Base64(bytes)});
@@ -386,8 +386,8 @@ Async<std::optional<AgentError>> ReadHttpContextError(const ModelBodyReader& rea
   std::string body;
   while (body.size() < limit) {
     auto bytes = co_await read(limit - body.size());
-    if (!bytes.Succeeded() || bytes.Value().size() > limit - body.size()) break;
-    if (bytes.Value().empty()) {
+    if (!bytes.Succeeded() || bytes->size() > limit - body.size()) break;
+    if (bytes->empty()) {
       auto doc = nlohmann::json::parse(body, nullptr, false);
       if (doc.is_object()) {
         const auto* error = Member(doc, "error");
@@ -395,7 +395,7 @@ Async<std::optional<AgentError>> ReadHttpContextError(const ModelBodyReader& rea
       }
       break;
     }
-    body.append(reinterpret_cast<const char*>(bytes.Value().data()), bytes.Value().size());
+    body.append(reinterpret_cast<const char*>(bytes->data()), bytes->size());
   }
   co_return AgentResult<std::optional<AgentError>>::Success({});
 }
@@ -422,7 +422,7 @@ Async<std::unique_ptr<ModelTurnStream>> OpenModelStream(ModelHttpRequest call, T
   if (credential) {
     auto token = co_await credential();
     if (!token.Succeeded()) co_return Opened::Failure(token.Error());
-    if (token.Value().empty() || token.Value().find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
+    if (token->empty() || token->find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
       co_return Fail<std::unique_ptr<ModelTurnStream>>(ErrorCode::PermissionDenied, "Model credentials are missing or invalid");
     }
     switch (method) {

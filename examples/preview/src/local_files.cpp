@@ -213,7 +213,7 @@ std::optional<fs::path> CurrentPage(const kit::ResourceRef& source) {
 std::optional<File> PageSnapshot(const File& pages, const kit::ArtifactRef& ref) {
   if (!IsLocalPageArtifact(ref)) return {};
   const auto path = ResolvePath(pages.Child(ref.id.value.substr(page_prefix.size()) + ".html").Path());
-  return path.Succeeded() ? std::optional{File(path.Value().u8string())} : std::nullopt;
+  return path.Succeeded() ? std::optional{File(path->u8string())} : std::nullopt;
 }
 
 Json FindEntries(Operation operation, const fs::path& directory, const Json& args,
@@ -269,7 +269,7 @@ Json ReadLines(const fs::path& path, const Json& args) {
   if (IsOfficeFile(TextPath(path))) {
     auto extracted = ExtractOfficeFileMarkdown(path);
     if (!extracted.Succeeded()) throw std::runtime_error(extracted.Error().message);
-    text = std::move(extracted).Value().markdown;
+    text = std::move(extracted->markdown);
   } else {
     text = ReadText(path);
   }
@@ -655,7 +655,7 @@ kit::ArtifactStore WithLocalPages(kit::ArtifactStore store, File pages) {
     if (file) {
       const auto stat = co_await file->StatAsync();
       const auto source = Json::parse(request.storage_handle, nullptr, false);
-      if (stat.Succeeded() && stat.Value().type == huxerui::FileType::File && stat.Value().size <= max_text &&
+      if (stat.Succeeded() && stat->type == huxerui::FileType::File && stat->size <= max_text &&
           source.is_object() && source.contains("path") && source.at("path").is_string() &&
           source.contains("version") && source.at("version").is_string()) {
         co_return kit::AgentResult<kit::ArtifactPreview>::Success({

@@ -708,7 +708,7 @@ public:
   template<class T>
   Async<Receipt<T>> SaveReceipt(const SessionData& session, PrincipalId user, CommandId command, bool order = false) {
     auto receipt = ReceiptFor<T>(user, command);
-    auto committed = co_await WhenSaved(Persist(session, order, receipt.Value().stamp.commit));
+    auto committed = co_await WhenSaved(Persist(session, order, receipt->stamp.commit));
     if (!committed.Succeeded()) co_return AgentResult<Receipt<T>>::Failure(committed.Error());
     co_return receipt;
   }
@@ -716,7 +716,7 @@ public:
   template<class T>
   Async<Receipt<T>> ReplayReceipt(AgentResult<Receipt<T>> receipt) {
     if (!receipt.Succeeded()) co_return receipt;
-    const auto& stamp = receipt.Value().stamp;
+    const auto& stamp = receipt->stamp;
     if (const auto pending = std::ranges::find(saves, stamp.commit, &SaveChange::id); pending != saves.end()) {
       auto committed = co_await WhenSaved(pending->ticket);
       if (!committed.Succeeded()) co_return AgentResult<Receipt<T>>::Failure(committed.Error());
@@ -851,7 +851,7 @@ public:
         stamp.project_revision = project->revision;
       }
       auto receipt = ReceiptFor<T>(principal, command);
-      auto saved = co_await WhenSaved(Persist(target, order, receipt.Value().stamp.commit, nullptr, project, additional));
+      auto saved = co_await WhenSaved(Persist(target, order, receipt->stamp.commit, nullptr, project, additional));
       if (!saved.Succeeded()) co_return AgentResult<Receipt<T>>::Failure(saved.Error());
       co_return receipt;
     }

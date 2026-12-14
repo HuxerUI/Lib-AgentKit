@@ -78,7 +78,7 @@ kit::Async<kit::RunCompletion> Implement(kit::RunContext run, const kit::GoalRef
       co_return Failed(kit::ErrorCode::ResultUnknown, "Check the issued workspace changes before resuming this goal");
     if (call.state != kit::ToolCallState::Succeeded) continue;
     for (const auto& ref : call.artifacts) {
-      if (std::ranges::find(reply.Value().artifacts, ref) != reply.Value().artifacts.end()) artifacts.push_back(ref);
+      if (std::ranges::find(reply->artifacts, ref) != reply->artifacts.end()) artifacts.push_back(ref);
     }
     if (call.tool.id.value == "create_directory") continue;
     for (const auto& effect : call.effects) {
@@ -122,17 +122,17 @@ kit::Async<kit::RunCompletion> Verify(kit::RunContext run, const kit::GoalRef& g
   for (const auto& call : snapshot->tools) {
     if (!IsVerificationCall(*snapshot, goal, call) || call.artifacts.size() != 1) continue;
     auto artifact = co_await conversation->PreviewArtifactAsync(call.artifacts.front());
-    if (artifact.Succeeded() && MatchesReport(artifact.Value(), manifest)) report = artifact.Value().artifact;
+    if (artifact.Succeeded() && MatchesReport(artifact.Value(), manifest)) report = artifact->artifact;
   }
   if (!report) {
     auto receipt = co_await run.StartToolAsync({"code-goal:" + run.Id().value + "/ctest"}, {RunCodeTests, VerifyCodeGoalTests});
     if (!receipt.Succeeded()) co_return Completion::Failure(receipt.Error());
-    auto tested = co_await run.WaitForToolAsync(std::get<kit::ToolCallAccepted>(receipt.Value().outcome).call);
+    auto tested = co_await run.WaitForToolAsync(std::get<kit::ToolCallAccepted>(receipt->outcome).call);
     if (!tested.Succeeded()) co_return Completion::Failure(tested.Error());
-    if (tested.Value().outcome != kit::ToolOutcome::Succeeded || tested.Value().published_artifacts.size() != 1)
-      co_return Completion::Failure(tested.Value().reason.value_or(kit::AgentError{
+    if (tested->outcome != kit::ToolOutcome::Succeeded || tested->published_artifacts.size() != 1)
+      co_return Completion::Failure(tested->reason.value_or(kit::AgentError{
           .code = kit::ErrorCode::InvalidState, .message = "The tests did not produce passing verification evidence"}));
-    report = tested.Value().published_artifacts.front();
+    report = tested->published_artifacts.front();
   }
   plan[0].status = "completed";
   plan[1].status = "in_progress";
@@ -173,10 +173,10 @@ kit::Async<kit::RunCompletion> RunCodeGoal(kit::RunContext run, kit::GoalRef goa
     co_return Failed(kit::ErrorCode::Unsupported, "Unknown code goal checkpoint");
   auto owner = co_await FindRunSession(run, CodeAgent);
   if (!owner.Succeeded()) co_return Completion::Failure(owner.Error());
-  auto workspace = owner.Value().workspace ? workspaces.Find(*owner.Value().workspace) : std::nullopt;
+  auto workspace = owner->workspace ? workspaces.Find(*owner->workspace) : std::nullopt;
   if (!workspace || !workspace->NativeFolder())
     co_return Failed(kit::ErrorCode::InvalidArgument, "Open the code goal in a linked workspace");
-  auto opened = co_await runtime->Sessions().OpenAsync(owner.Value().id);
+  auto opened = co_await runtime->Sessions().OpenAsync(owner->id);
   if (!opened.Succeeded()) co_return Completion::Failure(opened.Error());
   auto conversation = std::move(opened).Value();
   std::optional<kit::RunId> implementation;
@@ -227,10 +227,10 @@ kit::Async<kit::VerificationResult> VerifyCodeGoal(std::shared_ptr<kit::AgentRun
   if (!report || request.stop.stop_requested()) co_return missing("A workspace test report is required");
   auto record = co_await runtime->Artifacts().ReadAsync(*report);
   if (!record.Succeeded()) co_return Result::Failure(record.Error());
-  if (record.Value().session != *request.session || record.Value().metadata.type != VerificationEvidence || !record.Value().call)
+  if (record->session != *request.session || record->metadata.type != VerificationEvidence || !record->call)
     co_return missing("The test report does not belong to this goal");
-  const auto call = std::ranges::find(snapshot->tools, *record.Value().call, &kit::ToolCallSnapshot::id);
-  if (call == snapshot->tools.end() || call->run != record.Value().run || !IsVerificationCall(*snapshot, *goal, *call) ||
+  const auto call = std::ranges::find(snapshot->tools, *record->call, &kit::ToolCallSnapshot::id);
+  if (call == snapshot->tools.end() || call->run != record->run || !IsVerificationCall(*snapshot, *goal, *call) ||
       std::ranges::find(call->artifacts, *report) == call->artifacts.end())
     co_return missing("The goal has no successful test call for this report");
   const auto implementation = std::ranges::find_if(snapshot->runs | std::views::reverse, [&](const auto& prior) {
@@ -240,7 +240,7 @@ kit::Async<kit::VerificationResult> VerifyCodeGoal(std::shared_ptr<kit::AgentRun
   std::vector<kit::SourceSlice> expected;
   for (const auto& ref : implementation->result->artifacts) {
     expected.push_back({ref});
-    if (std::ranges::none_of(record.Value().dependencies, [&](const auto& dependency) { return dependency.input == expected.back(); }))
+    if (std::ranges::none_of(record->dependencies, [&](const auto& dependency) { return dependency.input == expected.back(); }))
       co_return missing("The report did not verify the submitted implementation artifacts");
   }
   expected.push_back({*report});

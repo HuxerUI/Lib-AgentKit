@@ -126,8 +126,8 @@ kit::AgentResult<std::string> GitValue(const File& storage, const fs::path& repo
   using Result = kit::AgentResult<std::string>;
   auto result = RunGit(storage, repo, std::move(arguments));
   if (!result.Succeeded()) return Result::Failure(result.Error());
-  auto output = Unline(std::move(result.Value().output));
-  if (result.Value().exit_code != 0)
+  auto output = Unline(std::move(result->output));
+  if (result->exit_code != 0)
     return Fail<std::string>(kit::ErrorCode::Conflict, output.empty() ? "Git rejected the worktree operation" : std::move(output));
   return Result::Success(std::move(output));
 }
@@ -147,7 +147,7 @@ std::int64_t Now() {
 
 std::optional<Json> ReadRecord(const File& file) {
   auto data = file.Stat();
-  if (!data.Succeeded() || data.Value().size > 64 * 1024) return {};
+  if (!data.Succeeded() || data->size > 64 * 1024) return {};
   auto text = file.ReadString();
   if (!text.Succeeded()) return {};
   auto parsed = Json::parse(text.Value(), nullptr, false);
@@ -213,10 +213,10 @@ kit::AgentResult<std::optional<Checkout>> Inspect(const File& storage, const fs:
   using Result = kit::AgentResult<std::optional<Checkout>>;
   auto list = RunGit(storage, repo, {"worktree", "list", "--porcelain", "-z"});
   if (!list.Succeeded()) return Result::Failure(list.Error());
-  if (list.Value().exit_code != 0) return Fail<std::optional<Checkout>>(kit::ErrorCode::Conflict, "Could not read registered worktrees");
+  if (list->exit_code != 0) return Fail<std::optional<Checkout>>(kit::ErrorCode::Conflict, "Could not read registered worktrees");
 
   std::optional<Checkout> found;
-  std::string_view data(list.Value().output);
+  std::string_view data(list->output);
   while (!data.empty()) {
     const auto end = data.find('\0');
     if (end == data.npos) return Fail<std::optional<Checkout>>(kit::ErrorCode::Conflict, "Invalid Git worktree list");
@@ -330,8 +330,8 @@ kit::AgentResult<File> Allocate(const File& storage, CodeWorkspace source, const
     if (Occupied(destination)) return Fail<File>(kit::ErrorCode::Conflict, "The worktree destination is already occupied");
     auto existing_branch = RunGit(storage, repo, {"show-ref", "--verify", "--quiet", "refs/heads/" + branch});
     if (!existing_branch.Succeeded()) return Result::Failure(existing_branch.Error());
-    if (existing_branch.Value().exit_code == 0) return Fail<File>(kit::ErrorCode::Conflict, "The target branch already exists");
-    if (existing_branch.Value().exit_code != 1) return Fail<File>(kit::ErrorCode::Conflict, "Could not check the target branch");
+    if (existing_branch->exit_code == 0) return Fail<File>(kit::ErrorCode::Conflict, "The target branch already exists");
+    if (existing_branch->exit_code != 1) return Fail<File>(kit::ErrorCode::Conflict, "Could not check the target branch");
     auto pinned = GitValue(storage, repo, {"rev-parse", "--verify", "--end-of-options", commit + "^{commit}"});
     if (!pinned.Succeeded()) return Result::Failure(pinned.Error());
     if (pinned.Value() != commit) return Fail<File>(kit::ErrorCode::Conflict, "The approved Git commit changed");
@@ -339,7 +339,7 @@ kit::AgentResult<File> Allocate(const File& storage, CodeWorkspace source, const
       return Fail<File>(kit::ErrorCode::Conflict, "Could not claim the worktree preview");
     auto added = RunGit(storage, repo, {"worktree", "add", "--lock", "--reason", lock, "-b", branch, "--", Utf8(destination), commit});
     if (!added.Succeeded()) return Result::Failure(added.Error());
-    if (added.Value().exit_code != 0) return Fail<File>(kit::ErrorCode::Conflict, Unline(std::move(added.Value().output)));
+    if (added->exit_code != 0) return Fail<File>(kit::ErrorCode::Conflict, Unline(std::move(added->output)));
     checkout = Inspect(storage, repo, destination);
     if (!checkout.Succeeded()) return Result::Failure(checkout.Error());
   } else if (!prior) {
@@ -351,7 +351,7 @@ kit::AgentResult<File> Allocate(const File& storage, CodeWorkspace source, const
 
   auto clean = GitValue(storage, destination, {"status", "--porcelain", "-z", "--untracked-files=all"});
   if (!clean.Succeeded()) return Result::Failure(clean.Error());
-  if (!clean.Value().empty()) return Fail<File>(kit::ErrorCode::Conflict, "The allocated worktree contains changes");
+  if (!clean->empty()) return Fail<File>(kit::ErrorCode::Conflict, "The allocated worktree contains changes");
   const auto scope = source.root == repo ? destination : destination / source.root.lexically_relative(repo);
   if (!Descendant(scope, destination) || Canonical(scope) != scope)
     return Fail<File>(kit::ErrorCode::NotFound, "The selected workspace folder is unavailable at the approved commit");
@@ -467,7 +467,7 @@ kit::AgentResult<std::optional<DiscardCheckout>> CheckDiscard(const File& storag
     if (plan.preview.comparison) {
       auto branch = RunGit(storage, plan.repo, {"show-ref", "--verify", "--quiet", "refs/heads/" + plan.preview.branch});
       if (!branch.Succeeded()) return Result::Failure(branch.Error());
-      if (branch.Value().exit_code == 1) return Result::Success(std::nullopt);
+      if (branch->exit_code == 1) return Result::Success(std::nullopt);
     }
     return Fail<std::optional<DiscardCheckout>>(kit::ErrorCode::ResultUnknown, "The checkout ownership could not be verified");
   }
@@ -489,7 +489,7 @@ kit::AgentResult<std::optional<DiscardCheckout>> CheckDiscard(const File& storag
   auto clean = GitValue(storage, location,
       {"status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none"});
   if (!clean.Succeeded()) return Result::Failure(clean.Error());
-  if (!clean.Value().empty()) {
+  if (!clean->empty()) {
     auto message = std::string("The checkout contains changes or extra files and was kept");
     if (location != plan.destination) message += " at " + Utf8(location);
     return Fail<std::optional<DiscardCheckout>>(kit::ErrorCode::Conflict, std::move(message));
@@ -592,10 +592,10 @@ kit::Async<std::vector<WorktreePreview>> WorktreeForks::PendingAsync(
     for (auto& copy : candidates) {
       if (copy.comparison) {
         auto progress = co_await runtime->Commands().ReadAsync(*copy.comparison);
-        if (!progress.Succeeded() || progress.Value().accepted.session != copy.request.from.session ||
-            progress.Value().state == kit::CommandState::Applied || progress.Value().state == kit::CommandState::Scheduled ||
-            progress.Value().state == kit::CommandState::AwaitingApproval) continue;
-        copy.recovery_error = progress.Value().failure;
+        if (!progress.Succeeded() || progress->accepted.session != copy.request.from.session ||
+            progress->state == kit::CommandState::Applied || progress->state == kit::CommandState::Scheduled ||
+            progress->state == kit::CommandState::AwaitingApproval) continue;
+        copy.recovery_error = progress->failure;
       }
       result.push_back(std::move(copy));
     }

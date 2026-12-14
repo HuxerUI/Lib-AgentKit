@@ -317,7 +317,7 @@ void VerifyReportChart(const File& root) {
     Wait(preview, [&] { return ShowsText(preview, "Saved " + output.Path()); }, "The approved chart export receipt was not visible");
     const auto bytes = output.ReadBytes();
     if (!bytes.Succeeded()) throw std::runtime_error(bytes.Error().message);
-    const std::string_view csv(reinterpret_cast<const char*>(bytes.Value().data()), bytes.Value().size());
+    const std::string_view csv(reinterpret_cast<const char*>(bytes->data()), bytes->size());
     if (csv != "Category,Value\r\n\"Operations\",6\r\n\"Product\",2\r\n")
       throw std::runtime_error("CSV did not match the selection that was approved");
   }
@@ -688,7 +688,7 @@ void PreparePresentation(const Application& application, const File& output) {
 std::string ReadPart(archive::ArchiveReader& source, std::string_view path) {
   auto bytes = source.ReadEntry(path);
   if (!bytes.Succeeded()) throw std::runtime_error(bytes.Error().message);
-  return {reinterpret_cast<const char*>(bytes.Value().data()), bytes.Value().size()};
+  return {reinterpret_cast<const char*>(bytes->data()), bytes->size()};
 }
 
 void RestartAndExport(const Application& application, const File& output, const std::filesystem::path& staging) {
@@ -915,8 +915,8 @@ void ApproveAndReviseDesign(const Application& application, const std::filesyste
   for (const auto& entry : std::filesystem::directory_iterator(storage)) {
     if (!entry.is_regular_file()) continue;
     auto data = File(entry.path().u8string()).ReadString();
-    if (!data.Succeeded() || data.Value().find("\"id\":\"theme\"") == std::string::npos ||
-        data.Value().find("\"id\":\"save\"") == std::string::npos) throw std::runtime_error("Saved design lost stable node IDs");
+    if (!data.Succeeded() || data->find("\"id\":\"theme\"") == std::string::npos ||
+        data->find("\"id\":\"save\"") == std::string::npos) throw std::runtime_error("Saved design lost stable node IDs");
     ++documents;
   }
   if (documents != 2) throw std::runtime_error("Design approvals did not publish exactly two versioned documents");
@@ -1911,7 +1911,7 @@ Task<void> RunConfiguredPreview(std::shared_ptr<kit::AgentRuntime> runtime, kit:
     if (!deck.Succeeded()) throw std::runtime_error(deck.Error().message);
     if (ReadPart(deck.Value(), "ppt/slides/slide1.xml").find("Approved Settings Changes") == std::string::npos ||
         ReadPart(deck.Value(), "ppt/slides/slide2.xml").find("Approved Verification Results") == std::string::npos ||
-        deck.Value().ReadEntry("ppt/slides/slide3.xml").Succeeded())
+        deck->ReadEntry("ppt/slides/slide3.xml").Succeeded())
       throw std::runtime_error("The exported PowerPoint does not match the approved outline");
     std::cout << "Live Preview code, CTest and PowerPoint workflows passed\n";
   } else {
@@ -2082,7 +2082,7 @@ Task<void> RunConfiguredRelease(std::shared_ptr<kit::AgentRuntime> runtime, kit:
       auto deck = archive::ArchiveReader::Open(output);
       if (!deck.Succeeded()) throw std::runtime_error(deck.Error().message);
       if (ReadPart(deck.Value(), "ppt/slides/slide5.xml").find("Release Test Evidence") == std::string::npos ||
-          deck.Value().ReadEntry("ppt/slides/slide6.xml").Succeeded() || old_output.Exists())
+          deck->ReadEntry("ppt/slides/slide6.xml").Succeeded() || old_output.Exists())
         throw std::runtime_error("The exported PowerPoint does not match the revised release");
       CheckReleaseScreenshot(deck.Value(), data, "slide5");
       CheckText(files.Child("config.txt"), "mode=enabled\n");
@@ -5230,7 +5230,7 @@ void FinishWorkspaceRelease(const Application& application, const File& tested, 
   if (!deck.Succeeded()) throw std::runtime_error(deck.Error().message);
   if (ReadPart(deck.Value(), "ppt/slides/slide1.xml").find("Save changes") == std::string::npos ||
       ReadPart(deck.Value(), "ppt/slides/slide5.xml").find("Workspace tests passed") == std::string::npos ||
-      deck.Value().ReadEntry("ppt/slides/slide6.xml").Succeeded() || old_output.Exists()) {
+      deck->ReadEntry("ppt/slides/slide6.xml").Succeeded() || old_output.Exists()) {
     throw std::runtime_error("Release PPTX does not reflect the approved design and verification");
   }
   CheckReleaseScreenshot(deck.Value(), *output.Parent()->Parent(), "slide5");
@@ -5471,7 +5471,7 @@ void VerifyForkReview(const File& directory, PublicationInterruption scenario = 
             auto summaries = co_await runtime->ForkReviews().ListComparisonsAsync(source_id);
             if (summaries.Succeeded()) {
               const auto found = std::ranges::find(summaries.Value(), kit::JsonValue{criteria}, &kit::ForkReviewSummary::criteria);
-              if (found != summaries.Value().end() && (!ready || found->state == kit::ForkReviewState::Ready)) {
+              if (found != summaries->end() && (!ready || found->state == kit::ForkReviewState::Ready)) {
                 auto loaded = co_await runtime->ForkReviews().ReadComparisonAsync(found->id);
                 if (loaded.Succeeded()) { review = std::move(loaded).Value(); co_return; }
                 if (loaded.Error().code != kit::ErrorCode::CursorExpired) LiveTake(std::move(loaded));
@@ -5979,7 +5979,7 @@ void VerifyCandidateWorktreeRecovery(const File& directory, bool requires_approv
     open_source(ui);
     Wait(ui, [&] { return ui.Find(ButtonText(retry_criteria)).Exists(); }, "The committed command did not resume automatically");
     auto restored = checkouts.ListChildren();
-    if (!restored.Succeeded() || restored.Value().size() != 2 ||
+    if (!restored.Succeeded() || restored->size() != 2 ||
         !plan_named("Original first option").path.Exists() || !plan_named("Original second option").path.Exists())
       throw std::runtime_error("Resuming the comparison duplicated its checkouts");
     if (requires_approval) {
@@ -6128,9 +6128,9 @@ file(WRITE "tested.txt" "${mode}")
         try {
           for (int attempt = 0; attempt < 120; ++attempt) {
             auto listed = co_await runtime->ForkReviews().ListComparisonsAsync(source_id);
-            if (listed.Succeeded() && !listed.Value().empty() &&
-                (!ready || listed.Value().front().state == kit::ForkReviewState::Ready)) {
-              auto read = co_await runtime->ForkReviews().ReadComparisonAsync(listed.Value().front().id);
+            if (listed.Succeeded() && !listed->empty() &&
+                (!ready || listed->front().state == kit::ForkReviewState::Ready)) {
+              auto read = co_await runtime->ForkReviews().ReadComparisonAsync(listed->front().id);
               if (read.Succeeded()) { result = std::move(read).Value(); co_return; }
               if (read.Error().code != kit::ErrorCode::CursorExpired) LiveTake(std::move(read));
             }
@@ -6156,7 +6156,7 @@ file(WRITE "tested.txt" "${mode}")
     TapFormButton(ui, "Review worktrees");
     Wait(ui, [&] { return ShowsText(ui, "Base commit " + commit); }, "The common Git commit was not available for review");
     const auto plans = checkouts.ListChildren();
-    if (!plans.Succeeded() || !plans.Value().empty()) throw std::runtime_error("Reviewing the candidates created a checkout");
+    if (!plans.Succeeded() || !plans->empty()) throw std::runtime_error("Reviewing the candidates created a checkout");
     TapFormButton(ui, "Start comparison");
     try {
       Wait(ui, [&] { return ui.Find(ButtonText("Close comparison")).Exists(); }, "The code comparison did not open");
@@ -6166,7 +6166,7 @@ file(WRITE "tested.txt" "${mode}")
     }
     const auto created = read_review(false);
     const auto branches = checkouts.ListChildren();
-    if (created.candidates.size() != 2 || !branches.Succeeded() || branches.Value().size() != 2 ||
+    if (created.candidates.size() != 2 || !branches.Succeeded() || branches->size() != 2 ||
         !created.candidates[0].validation || !created.candidates[1].validation ||
         created.candidates[0].validation->workspace == created.candidates[1].validation->workspace)
       throw std::runtime_error("The comparison did not allocate two distinct working trees");
@@ -6196,7 +6196,7 @@ file(WRITE "tested.txt" "${mode}")
     for (const auto& checkout : branches.Value()) {
       const auto mode = checkout.Child("config.txt").ReadString();
       if (!mode.Succeeded()) throw std::runtime_error("Could not read the isolated change");
-      CheckText(checkout.Child("tested.txt"), std::string_view(mode.Value()).substr(0, mode.Value().find('\n')));
+      CheckText(checkout.Child("tested.txt"), std::string_view(mode.Value()).substr(0, mode->find('\n')));
       modes.insert(mode.Value());
     }
     if (modes != std::set<std::string>{"mode=enabled\n", "mode=staged\n"})
@@ -7366,7 +7366,7 @@ void VerifyCodeFailure(const File& directory, CodeFailureCase scenario) {
     });
     if (!has_diagnostics) throw std::runtime_error("CTest diagnostics were unavailable after restart");
     const auto raw = directory.Child("test-logs").Child(test->id.value + ".log").ReadString();
-    if (!raw.Succeeded() || raw.Value().find("\x1b[31mFixture verification failed\x1b[0m") == std::string::npos)
+    if (!raw.Succeeded() || raw->find("\x1b[31mFixture verification failed\x1b[0m") == std::string::npos)
       throw std::runtime_error("The original CTest log did not preserve the process diagnostic");
     CheckCTestDisclosure(reopened, "Fixture verification failed", test->reason->message);
   }
@@ -7546,8 +7546,8 @@ void VerifyReleaseCompletionRevision(const File& root, bool complete_automatical
           auto before = archive::ArchiveReader::Open(old_deck);
           auto after = archive::ArchiveReader::Open(new_deck);
           if (!before.Succeeded() || !after.Succeeded() ||
-              before.Value().ReadEntry("ppt/slides/slide11.xml").Succeeded() ||
-              after.Value().ReadEntry("ppt/slides/slide6.xml").Succeeded()) {
+              before->ReadEntry("ppt/slides/slide11.xml").Succeeded() ||
+              after->ReadEntry("ppt/slides/slide6.xml").Succeeded()) {
             throw std::runtime_error("The two exports did not match their approved slide counts");
           }
           CheckReleaseScreenshot(before.Value(), root, "slide10");
@@ -8028,7 +8028,7 @@ void VerifyTaskPlan(const File& root, const kit::AgentId& agent, bool live) {
           }
           if (!completed_steps) throw std::runtime_error("The model did not close the task plan after the test passed");
           const auto contents = source.ReadString();
-          if (!contents.Succeeded() || contents.Value().find("string(TOLOWER") == std::string::npos)
+          if (!contents.Succeeded() || contents->find("string(TOLOWER") == std::string::npos)
             throw std::runtime_error("The source change was not applied");
           verified = true;
           std::cout << "Task plan verified using " << after->runs.back().model.id.value << " with " << successful(UpdateRunPlan)
@@ -8854,9 +8854,9 @@ void VerifyLocalFiles(const File& root, bool launch_page = false) {
   SendNewConversation(ui, "Local files: temporary output");
   Wait(ui, [&] { return ShowsText(ui, "Local file request completed."); }, "The run could not create private temporary output");
   const auto folders = root.Child("ganwork-task-files").ListChildren();
-  if (!folders.Succeeded() || folders.Value().size() != 1)
+  if (!folders.Succeeded() || folders->size() != 1)
     throw std::runtime_error("The run did not get a private temporary directory");
-  CheckText(folders.Value().front().Child("draft.txt"), "temporary output");
+  CheckText(folders->front().Child("draft.txt"), "temporary output");
 
   StartProjectDraft(ui, project);
   SendNewConversation(ui, "Local files: build in an empty project");
@@ -9185,7 +9185,7 @@ void VerifyHostTools(const File& root, std::string url, bool full_access = false
   if (!workspace.Child("approved.txt").Exists() || workspace.Child("denied.txt").Exists() || workspace.Child("too-late.txt").Exists())
     throw std::runtime_error("PowerShell did not respect approval, the working directory, or its process timeout");
   const auto folders = root.Child("ganwork-task-files").ListChildren();
-  if (!folders.Succeeded() || folders.Value().size() != 1 || !folders.Value().front().Child("isolated.txt").Exists())
+  if (!folders.Succeeded() || folders->size() != 1 || !folders->front().Child("isolated.txt").Exists())
     throw std::runtime_error("Standalone PowerShell did not write to its own task directory");
 }
 
@@ -9337,7 +9337,7 @@ void VerifySshWorkspace(const File& root) {
       for (const auto& entry : entries.Value()) {
         if (!entry.Name().ends_with(".workspace")) continue;
         const auto data = entry.ReadString();
-        if (data.Succeeded() && data.Value().find("fixture-remote") != std::string::npos) {
+        if (data.Succeeded() && data->find("fixture-remote") != std::string::npos) {
           ssh = kit::WorkspaceId{entry.Name().substr(0, entry.Name().find('.'))};
           return true;
         }
@@ -9356,7 +9356,7 @@ void VerifySshWorkspace(const File& root) {
   const auto edited = remote.Child("created.txt").ReadString();
   const auto command = remote.Child("single-write.txt").ReadString();
   if (remote.Child("denied.txt").Exists() || local.Child("created.txt").Exists() || !edited.Succeeded() ||
-      edited.Value() != "second line\n" || !command.Succeeded() || command.Value().find("once") != command.Value().rfind("once"))
+      edited.Value() != "second line\n" || !command.Succeeded() || command->find("once") != command->rfind("once"))
     throw std::runtime_error("SSH wrote outside the approved workspace or reissued a command");
 }
 
@@ -9963,7 +9963,7 @@ void CodeRoundTrip(const File& database, const File& workspace, const File& logs
     bool has_result = false;
     for (const auto& entry : std::filesystem::directory_iterator(std::filesystem::u8path(logs.Path()))) {
       auto text = File(entry.path().u8string()).ReadString();
-      has_result |= text.Succeeded() && text.Value().find("100% tests passed") != std::string::npos;
+      has_result |= text.Succeeded() && text->find("100% tests passed") != std::string::npos;
     }
     if (!has_result) throw std::runtime_error("The test process did not report success");
   }
@@ -11108,7 +11108,7 @@ void VerifyLiveSettings(const File& root, const std::string& url, const std::str
     bool environment_key = false;
     for (const auto& profile : profiles.Value()) {
       const auto raw = profile.ReadString();
-      if (!raw.Succeeded() || raw.Value().find(fixture_key) != std::string::npos) {
+      if (!raw.Succeeded() || raw->find(fixture_key) != std::string::npos) {
         throw std::runtime_error("The model profile contained an unprotected API key or was unreadable");
       }
       const auto record = nlohmann::json::parse(raw.Value());
@@ -11478,7 +11478,7 @@ void VerifyModelEditing(const File& root, const std::string& server) {
     for (const auto& file : profiles.Value()) {
       if (!file.Name().ends_with(".json")) continue;
       const auto raw = file.ReadString();
-      if (!raw.Succeeded() || raw.Value().find("revision-fixture-key") != std::string::npos)
+      if (!raw.Succeeded() || raw->find("revision-fixture-key") != std::string::npos)
         throw std::runtime_error("Model credentials were not protected on disk");
       const auto record = nlohmann::json::parse(raw.Value());
       records.emplace(record.at("revision").get<kit::Revision>(), record);
@@ -11969,7 +11969,7 @@ void VerifyM3Workflows() {
     require(pdf.Succeeded(), "Expected multi-page slide PDF build to succeed");
 #if defined(AGENTKIT_PREVIEW_HAS_PDF) && AGENTKIT_PREVIEW_HAS_PDF
     auto doc = huxerui::pdf::PdfDocument::FromBytes(
-        std::span<const std::byte>(pdf.Value().data(), pdf.Value().size()));
+        std::span<const std::byte>(pdf->data(), pdf->size()));
     require(doc.PageCount() == 2, "Expected PDFium to read 2 slide pages");
     const auto sz = doc.Size(0);
     require(sz.width == 960.0 && sz.height == 540.0, "Expected 16:9 widescreen PDF page size (960x540 pt)");
@@ -12072,7 +12072,7 @@ void VerifyMemoryAndWorkspaceIndex() {
               require(ws_a_ctx.find("HuxerUI SDK") != std::string::npos, "ws_a memory missing in ws_a context");
               require(ws_a_ctx.find("Rust nightly") == std::string::npos, "ws_b memory leaked into ws_a context");
 
-              auto disabled = co_await store->SetEnabledAsync(m2.Value().id, false);
+              auto disabled = co_await store->SetEnabledAsync(m2->id, false);
               require(disabled.Succeeded(), "Failed to disable memory");
               require(store->FormatContext(ws_a).find("HuxerUI SDK") == std::string::npos, "Disabled memory should not be injected");
 
@@ -12379,7 +12379,7 @@ void VerifyP13AndP14() {
       {"sources", {{{"title", "Design Doc"}, {"url", "https://example.com/design"}}}},
   }));
   require(parsed.Succeeded(), "Expected valid ReportDocument to parse");
-  require(parsed.Value().sections.size() == 3 && parsed.Value().sources.size() == 1,
+  require(parsed->sections.size() == 3 && parsed->sources.size() == 1,
       "Parsed ReportDocument missing sections or sources");
 
   auto rejected_empty = ParseReportDocument(DecodeJson(nlohmann::json{{"title", ""}, {"markdown", "x"}}));
@@ -12463,11 +12463,11 @@ void VerifyP23PdfAndMcp() {
 
   auto with_vision = ExtractPdfDocument("scan.pdf", pdf_bytes, 200 * 1024, true);
   require(with_vision.Succeeded(), "Expected scanned PDF with vision fallback to succeed");
-  require(with_vision.Value().visual_fallback, "Expected visual_fallback flag set");
-  require(with_vision.Value().page_count == 1, "Expected 1 page");
-  require(is_png(with_vision.Value().visual_fallback_png), "Expected valid PNG bytes for visual fallback");
-  require(is_png(with_vision.Value().thumbnail_png), "Expected valid PNG bytes for thumbnail");
-  require(with_vision.Value().summary_detail.find("visual") != std::string::npos,
+  require(with_vision->visual_fallback, "Expected visual_fallback flag set");
+  require(with_vision->page_count == 1, "Expected 1 page");
+  require(is_png(with_vision->visual_fallback_png), "Expected valid PNG bytes for visual fallback");
+  require(is_png(with_vision->thumbnail_png), "Expected valid PNG bytes for thumbnail");
+  require(with_vision->summary_detail.find("visual") != std::string::npos,
       "Expected visual indicator in summary_detail");
 
   const auto thumb = RenderPdfThumbnailPng(pdf_bytes, 240);
@@ -12821,7 +12821,7 @@ void VerifyOfficeDocuments() {
       }},
   };
   const auto word_bytes = BuildWordDocumentBytes(DecodeJson(word_spec));
-  if (!word_bytes.Succeeded() || word_bytes.Value().empty()) {
+  if (!word_bytes.Succeeded() || word_bytes->empty()) {
     throw std::runtime_error("BuildWordDocumentBytes failed: " +
         (word_bytes.Succeeded() ? std::string("empty") : word_bytes.Error().message));
   }
@@ -12829,7 +12829,7 @@ void VerifyOfficeDocuments() {
   if (!word_extracted.Succeeded()) {
     throw std::runtime_error("ExtractOfficeDocument (.docx) failed: " + word_extracted.Error().message);
   }
-  const auto& word_md = word_extracted.Value().markdown;
+  const auto& word_md = word_extracted->markdown;
   if (word_md.find("GanWork Q4 Architecture") == std::string::npos ||
       word_md.find("Overview") == std::string::npos ||
       word_md.find("Streaming Markdown extraction") == std::string::npos ||
@@ -12869,7 +12869,7 @@ void VerifyOfficeDocuments() {
       })},
   };
   const auto excel_bytes = BuildExcelWorkbookBytes(DecodeJson(excel_spec));
-  if (!excel_bytes.Succeeded() || excel_bytes.Value().empty()) {
+  if (!excel_bytes.Succeeded() || excel_bytes->empty()) {
     throw std::runtime_error("BuildExcelWorkbookBytes failed: " +
         (excel_bytes.Succeeded() ? std::string("empty") : excel_bytes.Error().message));
   }
@@ -12877,7 +12877,7 @@ void VerifyOfficeDocuments() {
   if (!excel_extracted.Succeeded()) {
     throw std::runtime_error("ExtractOfficeDocument (.xlsx) failed: " + excel_extracted.Error().message);
   }
-  const auto& excel_md = excel_extracted.Value().markdown;
+  const auto& excel_md = excel_extracted->markdown;
   if (excel_md.find("Summary") == std::string::npos ||
       excel_md.find("Q1") == std::string::npos ||
       excel_md.find("180") == std::string::npos ||
@@ -12902,11 +12902,11 @@ void VerifyOfficeDocuments() {
   };
   try {
     const auto disk_md = ExtractOfficeFileMarkdown(docx_path);
-    if (!disk_md.Succeeded() || disk_md.Value().markdown.find("GanWork Q4 Architecture") == std::string::npos) {
+    if (!disk_md.Succeeded() || disk_md->markdown.find("GanWork Q4 Architecture") == std::string::npos) {
       throw std::runtime_error("ExtractOfficeFileMarkdown failed on disk .docx");
     }
     const auto disk_xlsx = ExtractOfficeFileMarkdown(xlsx_path);
-    if (!disk_xlsx.Succeeded() || disk_xlsx.Value().markdown.find("Summary") == std::string::npos) {
+    if (!disk_xlsx.Succeeded() || disk_xlsx->markdown.find("Summary") == std::string::npos) {
       throw std::runtime_error("ExtractOfficeFileMarkdown failed on disk .xlsx");
     }
 

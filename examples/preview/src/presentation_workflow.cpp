@@ -39,23 +39,23 @@ kit::CommandId StageCommand(const kit::RunContext& context, std::string_view sta
 kit::Async<JsonValue> Confirm(kit::RunContext context, std::string_view stage, kit::FormRequest form) {
   auto receipt = co_await context.RequestInputAsync(StageCommand(context, stage), std::move(form));
   if (!receipt.Succeeded()) co_return kit::AgentResult<JsonValue>::Failure(receipt.Error());
-  auto reply = co_await context.WaitForInputAsync(std::get<kit::InputRequested>(receipt.Value().outcome).id);
+  auto reply = co_await context.WaitForInputAsync(std::get<kit::InputRequested>(receipt->outcome).id);
   if (!reply.Succeeded()) co_return kit::AgentResult<JsonValue>::Failure(reply.Error());
-  if (reply.Value().state != kit::InteractionState::Submitted || !reply.Value().value) {
+  if (reply->state != kit::InteractionState::Submitted || !reply->value) {
     co_return kit::AgentResult<JsonValue>::Failure({
-        .code = reply.Value().state == kit::InteractionState::Expired ? kit::ErrorCode::DeadlineExceeded
+        .code = reply->state == kit::InteractionState::Expired ? kit::ErrorCode::DeadlineExceeded
                                                                      : kit::ErrorCode::AlreadyClosed,
         .message = "Presentation form was not confirmed"});
   }
-  co_return kit::AgentResult<JsonValue>::Success(std::move(*reply.Value().value));
+  co_return kit::AgentResult<JsonValue>::Success(std::move(*reply->value));
 }
 
 kit::Async<kit::ToolResult> Invoke(kit::RunContext context, std::string_view stage, kit::ToolRequest tool) {
   auto receipt = co_await context.StartToolAsync(StageCommand(context, stage), std::move(tool));
   if (!receipt.Succeeded()) co_return kit::AgentResult<kit::ToolResult>::Failure(receipt.Error());
-  auto outcome = co_await context.WaitForToolAsync(std::get<kit::ToolCallAccepted>(receipt.Value().outcome).call);
-  if (outcome.Succeeded() && outcome.Value().outcome != kit::ToolOutcome::Succeeded) {
-    co_return kit::AgentResult<kit::ToolResult>::Failure(outcome.Value().reason.value_or(kit::AgentError{
+  auto outcome = co_await context.WaitForToolAsync(std::get<kit::ToolCallAccepted>(receipt->outcome).call);
+  if (outcome.Succeeded() && outcome->outcome != kit::ToolOutcome::Succeeded) {
+    co_return kit::AgentResult<kit::ToolResult>::Failure(outcome->reason.value_or(kit::AgentError{
         .code = kit::ErrorCode::ProviderFailure, .message = "Presentation tool did not succeed"}));
   }
   co_return outcome;
@@ -131,7 +131,7 @@ kit::AgentResult<SlideOutline> ReadSingleSlide(const JsonValue& value) {
       {"slides", JsonValue{JsonValue::Array{value}}}}};
   auto parsed = ReadPresentationOutline(wrapped);
   if (!parsed.Succeeded()) return kit::AgentResult<SlideOutline>::Failure(parsed.Error());
-  return kit::AgentResult<SlideOutline>::Success(std::move(parsed.Value().slides.front()));
+  return kit::AgentResult<SlideOutline>::Success(std::move(parsed->slides.front()));
 }
 
 JsonValue WithBaseArtifact(JsonValue outline_json, const kit::ArtifactRef& base) {
@@ -231,12 +231,12 @@ kit::Async<kit::RunCompletion> RunPresentation(
       co_return Completion::Failure({.code = kit::ErrorCode::Unsupported, .message = "Unknown restyle checkpoint"});
     auto preview = co_await context.Artifacts().PreviewAsync(action.artifact);
     if (!preview.Succeeded()) co_return Completion::Failure(preview.Error());
-    if (!preview.Value().structured)
+    if (!preview->structured)
       co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "The staged presentation has no slide outline"});
-    auto deck = ReadPresentationOutline(*preview.Value().structured);
+    auto deck = ReadPresentationOutline(*preview->structured);
     if (!deck.Succeeded()) co_return Completion::Failure(deck.Error());
-    deck.Value().theme = *target_theme;
-    deck.Value().custom_palette.reset();
+    deck->theme = *target_theme;
+    deck->custom_palette.reset();
     auto request = WithBaseArtifact(WritePresentationOutline(deck.Value()), action.artifact);
     if (!checkpoint) {
       auto saved = co_await context.SaveCheckpointAsync({.stage = "restyle", .schema_version = 1});
@@ -244,9 +244,9 @@ kit::Async<kit::RunCompletion> RunPresentation(
     }
     auto generated = co_await Invoke(context, "restyle-generate", {GeneratePresentation, std::move(request)});
     if (!generated.Succeeded()) co_return Completion::Failure(generated.Error());
-    if (generated.Value().published_artifacts.size() != 1)
+    if (generated->published_artifacts.size() != 1)
       co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "Restyle did not return one staged PPTX"});
-    co_return Completion::Success({.summary = "Presentation restyled", .artifacts = generated.Value().published_artifacts});
+    co_return Completion::Success({.summary = "Presentation restyled", .artifacts = generated->published_artifacts});
   }
   if (input.artifact_action && input.artifact_action->action == UpdatePresentationOutline) {
     const auto& action = *input.artifact_action;
@@ -259,12 +259,12 @@ kit::Async<kit::RunCompletion> RunPresentation(
     if (checkpoint && (checkpoint->stage != "direct-edit" || checkpoint->schema_version != 1))
       co_return Completion::Failure({.code = kit::ErrorCode::Unsupported, .message = "Unknown presentation edit checkpoint"});
     auto preview = co_await context.Artifacts().PreviewAsync(action.artifact);
-    if (preview.Succeeded() && preview.Value().structured) {
-      if (auto existing = ReadPresentationOutline(*preview.Value().structured); existing.Succeeded()) {
-        if (!updated.Value().supplied_data) updated.Value().supplied_data = existing.Value().supplied_data;
-        if (!updated.Value().custom_palette && !updated.Value().theme) {
-          updated.Value().custom_palette = existing.Value().custom_palette;
-          updated.Value().theme = existing.Value().theme;
+    if (preview.Succeeded() && preview->structured) {
+      if (auto existing = ReadPresentationOutline(*preview->structured); existing.Succeeded()) {
+        if (!updated->supplied_data) updated->supplied_data = existing->supplied_data;
+        if (!updated->custom_palette && !updated->theme) {
+          updated->custom_palette = existing->custom_palette;
+          updated->theme = existing->theme;
         }
       }
     }
@@ -275,7 +275,7 @@ kit::Async<kit::RunCompletion> RunPresentation(
     }
     auto generated = co_await Invoke(context, "direct-edit-generate", {GeneratePresentation, std::move(request)});
     if (!generated.Succeeded()) co_return Completion::Failure(generated.Error());
-    if (generated.Value().published_artifacts.size() != 1)
+    if (generated->published_artifacts.size() != 1)
       co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "Direct edit did not return one staged PPTX"});
     std::string summary = "Presentation updated";
     if (const auto sit = fields->find("summary"); sit != fields->end()) {
@@ -284,7 +284,7 @@ kit::Async<kit::RunCompletion> RunPresentation(
         summary = *text;
       }
     }
-    co_return Completion::Success({.summary = std::move(summary), .artifacts = generated.Value().published_artifacts});
+    co_return Completion::Success({.summary = std::move(summary), .artifacts = generated->published_artifacts});
   }
   if (input.artifact_action && input.artifact_action->action == RevisePresentationSlide) {
     const auto& action = *input.artifact_action;
@@ -303,9 +303,9 @@ kit::Async<kit::RunCompletion> RunPresentation(
     } else {
       auto preview = co_await context.Artifacts().PreviewAsync(action.artifact);
       if (!preview.Succeeded()) co_return Completion::Failure(preview.Error());
-      if (!preview.Value().structured)
+      if (!preview->structured)
         co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "The staged presentation has no slide outline"});
-      auto deck_result = ReadPresentationOutline(*preview.Value().structured);
+      auto deck_result = ReadPresentationOutline(*preview->structured);
       if (!deck_result.Succeeded()) co_return Completion::Failure(deck_result.Error());
       auto deck = std::move(deck_result).Value();
       const auto current_json = EncodeJson(WritePresentationOutline(deck)).dump();
@@ -329,19 +329,19 @@ kit::Async<kit::RunCompletion> RunPresentation(
         instruction += "Return a single slide JSON object with title, bullets (0 to 6 concise items), layout, media, table, and chart.";
         auto response = co_await context.CompleteAsync({.instruction = std::move(instruction), .output_schema = SingleSlideSchema()});
         if (!response.Succeeded()) co_return Completion::Failure(response.Error());
-        if (!response.Value().structured)
+        if (!response->structured)
           co_return Completion::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "The model returned no revised slide"});
-        auto revised = ReadSingleSlide(*response.Value().structured);
+        auto revised = ReadSingleSlide(*response->structured);
         if (!revised.Succeeded()) co_return Completion::Failure(revised.Error());
-        if (revised.Value().layout == SlideLayout::Image) {
+        if (revised->layout == SlideLayout::Image) {
           const bool had_embedded = previous.media && previous.media->starts_with("embedded");
-          if (had_embedded && (!revised.Value().media || revised.Value().media->empty() || revised.Value().media->starts_with("embedded"))) {
-            revised.Value().media = previous.media;
-          } else if (!image_generation || !revised.Value().media || revised.Value().media->empty()) {
+          if (had_embedded && (!revised->media || revised->media->empty() || revised->media->starts_with("embedded"))) {
+            revised->media = previous.media;
+          } else if (!image_generation || !revised->media || revised->media->empty()) {
             co_return Completion::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "The model chose an image without a configured image service and prompt"});
           }
         }
-        if (revised.Value().layout == SlideLayout::Chart && !ChartFor(deck, revised.Value()))
+        if (revised->layout == SlideLayout::Chart && !ChartFor(deck, revised.Value()))
           co_return Completion::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "The model chose a chart without an available dataset"});
         deck.slides[index] = std::move(revised).Value();
       } else {
@@ -356,13 +356,13 @@ kit::Async<kit::RunCompletion> RunPresentation(
             .instruction = std::move(instruction),
             .output_schema = PresentationOutlineSchema(SlideLayoutField::Visual)});
         if (!response.Succeeded()) co_return Completion::Failure(response.Error());
-        if (!response.Value().structured)
+        if (!response->structured)
           co_return Completion::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "The model returned no revised presentation outline"});
-        auto revised = ReadPresentationOutline(*response.Value().structured);
+        auto revised = ReadPresentationOutline(*response->structured);
         if (!revised.Succeeded()) co_return Completion::Failure(revised.Error());
-        if (!revised.Value().supplied_data) revised.Value().supplied_data = deck.supplied_data;
-        for (std::size_t i = 0; i < revised.Value().slides.size(); ++i) {
-          auto& slide = revised.Value().slides[i];
+        if (!revised->supplied_data) revised->supplied_data = deck.supplied_data;
+        for (std::size_t i = 0; i < revised->slides.size(); ++i) {
+          auto& slide = revised->slides[i];
           if (slide.layout == SlideLayout::Image) {
             const bool had_embedded = i < deck.slides.size() && deck.slides[i].media && deck.slides[i].media->starts_with("embedded");
             if (had_embedded && (!slide.media || slide.media->empty() || slide.media->starts_with("embedded"))) {
@@ -382,9 +382,9 @@ kit::Async<kit::RunCompletion> RunPresentation(
     }
     auto generated = co_await Invoke(context, "revise-generate", {GeneratePresentation, std::move(request)});
     if (!generated.Succeeded()) co_return Completion::Failure(generated.Error());
-    if (generated.Value().published_artifacts.size() != 1)
+    if (generated->published_artifacts.size() != 1)
       co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "Revision did not return one staged PPTX"});
-    co_return Completion::Success({.summary = "Presentation updated", .artifacts = generated.Value().published_artifacts});
+    co_return Completion::Success({.summary = "Presentation updated", .artifacts = generated->published_artifacts});
   }
   const auto stage = checkpoint ? std::string_view(checkpoint->stage) : std::string_view{};
   if (checkpoint && (checkpoint->schema_version != 1 ||
@@ -395,7 +395,7 @@ kit::Async<kit::RunCompletion> RunPresentation(
   if (input.goal) {
     auto definition = co_await context.Goals().ReadDefinitionAsync(*input.goal);
     if (!definition.Succeeded()) co_return Completion::Failure(definition.Error());
-    slide_count = ReleaseSlideCount(definition.Value().completion_conditions);
+    slide_count = ReleaseSlideCount(definition->completion_conditions);
   }
   const bool managed = slide_count.has_value() || skill.has_value() || input.work_request.has_value() ||
       input.trigger == kit::RunTrigger::ForkComparison;
@@ -454,20 +454,20 @@ kit::Async<kit::RunCompletion> RunPresentation(
         .instruction = std::move(instruction),
         .output_schema = PresentationOutlineSchema(needs_brief ? SlideLayoutField::Omit : SlideLayoutField::Visual)});
     if (!response.Succeeded()) co_return Completion::Failure(response.Error());
-    if (!response.Value().structured) co_return Completion::Failure({
+    if (!response->structured) co_return Completion::Failure({
         .code = kit::ErrorCode::ProviderFailure, .message = "The model returned no structured presentation outline"});
-    auto verified = ReadPresentationOutline(*response.Value().structured);
+    auto verified = ReadPresentationOutline(*response->structured);
     if (!verified.Succeeded()) co_return Completion::Failure(verified.Error());
-    if (slide_count && verified.Value().slides.size() != *slide_count) co_return Completion::Failure({
+    if (slide_count && verified->slides.size() != *slide_count) co_return Completion::Failure({
         .code = kit::ErrorCode::InvalidArgument, .message = "The model did not return the slide count required by this goal"});
-    verified.Value().supplied_data = data;
-    for (const auto& slide : verified.Value().slides) {
+    verified->supplied_data = data;
+    for (const auto& slide : verified->slides) {
       if (slide.layout == SlideLayout::Chart && !ChartFor(verified.Value(), slide))
         co_return Completion::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "The model chose a chart without an available dataset"});
       if (slide.layout == SlideLayout::Image && (!image_generation || !slide.media || slide.media->empty()))
         co_return Completion::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "The model chose an image without a configured image service and prompt"});
     }
-    outline = std::move(*response.Value().structured);
+    outline = std::move(*response->structured);
     auto saved = co_await context.SaveCheckpointAsync({
         .stage = managed ? "outline" : review_outline ? "review-outline" : "generate", .schema_version = 1, .state = outline});
     if (!saved.Succeeded()) co_return Completion::Failure(saved.Error());
@@ -496,22 +496,22 @@ kit::Async<kit::RunCompletion> RunPresentation(
   }
   auto approved_deck = ReadPresentationOutline(outline);
   if (!approved_deck.Succeeded()) co_return Completion::Failure(approved_deck.Error());
-  if (slide_count && approved_deck.Value().slides.size() != *slide_count)
+  if (slide_count && approved_deck->slides.size() != *slide_count)
     co_return Completion::Failure({.code = kit::ErrorCode::Conflict, .message = "The approved outline does not have the goal's slide count"});
-  approved_deck.Value().supplied_data = data;
+  approved_deck->supplied_data = data;
   auto generated = co_await Invoke(context, "generate", {GeneratePresentation, WritePresentationOutline(approved_deck.Value())});
   if (!generated.Succeeded()) co_return Completion::Failure(generated.Error());
-  if (generated.Value().published_artifacts.size() != 1) {
+  if (generated->published_artifacts.size() != 1) {
     co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "Generation did not return one staged PPTX"});
   }
-  const auto artifact = generated.Value().published_artifacts.front();
+  const auto artifact = generated->published_artifacts.front();
   if (input.trigger == kit::RunTrigger::ForkComparison)
     co_return Completion::Success({.summary = "Presentation candidate staged", .artifacts = {artifact}});
   if (!managed && stage != "outline")
     co_return Completion::Success({.summary = "Presentation ready to preview", .artifacts = {artifact}});
-  if (!generated.Value().model_value) co_return Completion::Failure({
+  if (!generated->model_value) co_return Completion::Failure({
       .code = kit::ErrorCode::InvalidState, .message = "The staged presentation has no slide preview"});
-  auto preview_outline = std::move(*generated.Value().model_value);
+  auto preview_outline = std::move(*generated->model_value);
   JsonValue::Object preview{{"kind", JsonValue{std::string(PresentationExport)}}, {"outline", std::move(preview_outline)},
       {"directory", JsonValue{std::move(export_directory)}}, {"pptx_id", JsonValue{artifact.id.value}},
       {"pptx_version", JsonValue{static_cast<std::int64_t>(artifact.version)}}};
@@ -534,7 +534,7 @@ kit::Async<kit::RunCompletion> RunPresentation(
     auto reply = co_await context.Collaboration().ReplyAsync(StageCommand(context, "reply"), *input.work_request,
         {.status = kit::ReplyStatus::Succeeded, .summary = "Presentation exported", .artifacts = {artifact}});
     if (!reply.Succeeded()) co_return Completion::Failure(reply.Error());
-    if (!std::holds_alternative<kit::MessageAccepted>(reply.Value().outcome)) {
+    if (!std::holds_alternative<kit::MessageAccepted>(reply->outcome)) {
       co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "PPT reply is waiting for approval"});
     }
   }

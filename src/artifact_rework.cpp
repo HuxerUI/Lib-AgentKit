@@ -179,13 +179,13 @@ Async<ArtifactRecord> ReworkBaseline(RuntimeState& state, const ReworkRequest& r
   using Result = AgentResult<ArtifactRecord>;
   auto artifact = co_await state.ReadArtifact(request.baseline, actor);
   if (!artifact.Succeeded()) co_return Result::Failure(artifact.Error());
-  if (artifact.Value().record.session != request.session)
+  if (artifact->record.session != request.session)
     co_return Fail<ArtifactRecord>(ErrorCode::PermissionDenied, "Rework must target the artifact's owning conversation");
   const auto& session = state.sessions.at(request.session);
   const auto epoch = state.access_revision;
   auto readable = co_await state.ValidateInputSources(session, actor, ReworkSources(request));
   if (!readable.Succeeded()) co_return Result::Failure(readable.Error());
-  auto& record = artifact.Value().record;
+  auto& record = artifact->record;
   if (std::ranges::any_of(request.parts, [&](const auto& id) {
         return std::ranges::find(record.parts, id, &ArtifactPart::id) == record.parts.end();
       })) co_return Fail<ArtifactRecord>(ErrorCode::NotFound, "The selected artifact part is unavailable");
@@ -254,7 +254,7 @@ AgentResult<void> RuntimeState::BindArtifactChangeInvocation(ToolInvocation& inv
   if (!record) return Fail<void>(ErrorCode::AlreadyClosed, "The artifact change has ended");
   auto actor = Actor(BoundActor(record->input), ChangeCapability(record->input));
   if (!actor.Succeeded()) return AgentResult<void>::Failure(actor.Error());
-  if (actor.Value().principal != invocation.actor.principal)
+  if (actor->principal != invocation.actor.principal)
     return Fail<void>(ErrorCode::PermissionDenied, "The acting principal changed");
   invocation.actor = std::move(actor).Value();
   invocation.prepared_targets = ChangeTargets(record->input);
@@ -306,13 +306,13 @@ Async<PolicyDecision> RuntimeState::DecideToolExecution(PolicyRequest request) {
     if (!source.Succeeded()) co_return AgentResult<PolicyDecision>::Failure(source.Error());
   }
   auto access = co_await ArtifactChangeAccess(record->input, request.plan);
-  if (!access.Succeeded() || access.Value().decision == AccessDecision::Deny) co_return access;
+  if (!access.Succeeded() || access->decision == AccessDecision::Deny) co_return access;
   auto checked = co_await Decide(std::move(request));
-  if (!checked.Succeeded() || checked.Value().decision == AccessDecision::Deny) co_return checked;
-  if (access.Value().decision == AccessDecision::RequireConfirmation ||
-      (access.Value().decision == AccessDecision::AllowReview && checked.Value().decision == AccessDecision::Allow))
+  if (!checked.Succeeded() || checked->decision == AccessDecision::Deny) co_return checked;
+  if (access->decision == AccessDecision::RequireConfirmation ||
+      (access->decision == AccessDecision::AllowReview && checked->decision == AccessDecision::Allow))
     co_return access;
-  if (record->input.adoption && checked.Value().decision == AccessDecision::Allow) {
+  if (record->input.adoption && checked->decision == AccessDecision::Allow) {
     co_return AgentResult<PolicyDecision>::Success({AccessDecision::RequireConfirmation,
         "Review the selected candidate against the target baseline"});
   }
@@ -401,8 +401,8 @@ void RuntimeState::InstallArtifactChangeTools() {
           if (!lineage.Succeeded()) co_return reject(lineage.Error());
           if (context.StopToken().stop_requested()) co_return Result::Success({.outcome = ToolOutcome::Cancelled});
           auto output = co_await self->options.changes.execute_rework(std::move(context), std::move(call));
-          if (!output.Succeeded() || output.Value().outcome != ToolOutcome::Succeeded) co_return output;
-          auto& drafts = output.Value().new_artifacts;
+          if (!output.Succeeded() || output->outcome != ToolOutcome::Succeeded) co_return output;
+          auto& drafts = output->new_artifacts;
           if (drafts.size() != 1 || !ValidReplacementDraft(drafts.front(), baseline.Value(), request))
             co_return Fail<ToolExecutionResult>(ErrorCode::InvalidArgument, "Rework must publish the reviewed artifact version and stable parts");
           drafts.front().dependencies = std::move(lineage).Value();
@@ -445,7 +445,7 @@ Async<Receipt<ChangePlanAccepted>> RuntimeState::PrepareArtifactChange(CommandId
   const auto target = key.session;
   auto actor = Actor(bound, capability);
   if (!actor.Succeeded()) co_return Result::Failure(actor.Error());
-  const auto user = actor.Value().principal;
+  const auto user = actor->principal;
   auto shape = ValidateShape(key);
   if (!shape.Succeeded()) co_return Result::Failure(shape.Error());
   auto readable = co_await WithSession(target, user, Capability::ReadSession);
@@ -461,7 +461,7 @@ Async<Receipt<ChangePlanAccepted>> RuntimeState::PrepareArtifactChange(CommandId
   if (duplicate.Value()) {
     auto replay = co_await ReplayReceipt(ReceiptFor<ChangePlanAccepted>(user, command));
     if (replay.Succeeded() && bound) {
-      const auto& accepted = std::get<ChangePlanAccepted>(replay.Value().outcome);
+      const auto& accepted = std::get<ChangePlanAccepted>(replay->outcome);
       if (accepted.run == bound && accepted.call) ScheduleHostedTool(runs.at(*bound), *accepted.call);
     }
     co_return replay;
@@ -480,8 +480,8 @@ Async<Receipt<ChangePlanAccepted>> RuntimeState::PrepareArtifactChange(CommandId
     co_return Fail<Receipt<ChangePlanAccepted>>(ErrorCode::Unsupported, "The host does not support this artifact change");
   auto access = co_await ArtifactChangeAccess(key);
   if (!access.Succeeded()) co_return Result::Failure(access.Error());
-  if (access.Value().decision == AccessDecision::Deny)
-    co_return Fail<Receipt<ChangePlanAccepted>>(ErrorCode::PermissionDenied, access.Value().reason);
+  if (access->decision == AccessDecision::Deny)
+    co_return Fail<Receipt<ChangePlanAccepted>>(ErrorCode::PermissionDenied, access->reason);
   auto& session = sessions.at(target);
   const auto source_revision = ProjectSourceRevision(session);
   const auto same_run = bound && session.summary.active_run == bound;
@@ -554,9 +554,9 @@ Async<Receipt<ChangePlanAccepted>> RuntimeState::PrepareArtifactChange(CommandId
   };
   auto prepared = co_await build();
   if (!prepared.Succeeded()) co_return Result::Failure(prepared.Error());
-  if (prepared.Value().targets != ChangeTargets(key))
+  if (prepared->targets != ChangeTargets(key))
     co_return Fail<Receipt<ChangePlanAccepted>>(ErrorCode::Conflict, "The plan changed the requested write scope");
-  auto& inputs = prepared.Value().inputs;
+  auto& inputs = prepared->inputs;
   for (const auto& source : sources) {
     if (std::ranges::find(inputs, source) == inputs.end()) inputs.push_back(source);
   }
@@ -566,7 +566,7 @@ Async<Receipt<ChangePlanAccepted>> RuntimeState::PrepareArtifactChange(CommandId
     co_return Fail<Receipt<ChangePlanAccepted>>(ErrorCode::Conflict, "A source used by the change plan changed");
   auto current = Actor(bound, capability);
   if (!current.Succeeded()) co_return Result::Failure(current.Error());
-  if (current.Value().principal != user || revision != access_revision || (key.rework && !Latest(session, key.rework->baseline)) ||
+  if (current->principal != user || revision != access_revision || (key.rework && !Latest(session, key.rework->baseline)) ||
       session.summary.lifecycle != SessionLifecycle::Open)
     co_return Fail<Receipt<ChangePlanAccepted>>(ErrorCode::Conflict, "The target or authorization changed during preparation");
   duplicate = co_await Find(user, command, key);
@@ -603,7 +603,7 @@ Async<Receipt<ChangePlanAccepted>> RuntimeState::PrepareArtifactChange(CommandId
     ++session.summary.queued_inputs;
   }
   auto receipt = ReceiptFor<ChangePlanAccepted>(user, command);
-  auto saved = co_await WhenSaved(Persist(session, !same_run, receipt.Value().stamp.commit, nullptr, comparison));
+  auto saved = co_await WhenSaved(Persist(session, !same_run, receipt->stamp.commit, nullptr, comparison));
   if (!saved.Succeeded()) co_return Result::Failure(saved.Error());
   if (receipt.Succeeded() && same_run) ScheduleHostedTool(runs.at(run), call);
   if (receipt.Succeeded() && !same_run)
@@ -625,11 +625,11 @@ Task<void> RuntimeState::StartQueuedArtifactChange(SessionId id, QueueItemId ite
   ++session.sequence;
   const auto& plan = *record.artifact_change;
   const bool stale_sources = plan.source_revision && SourcesChanged(session, *plan.source_revision, plan.change.inputs);
-  if (!binding.Succeeded() || !access.Succeeded() || access.Value().decision == AccessDecision::Deny || stale_sources ||
+  if (!binding.Succeeded() || !access.Succeeded() || access->decision == AccessDecision::Deny || stale_sources ||
       (input.rework && !Latest(session, input.rework->baseline))) {
     queued->state = QueueItemState::Rejected;
     queued->reason = !binding.Succeeded() ? binding.Error() : !access.Succeeded() ? access.Error() :
-        access.Value().decision == AccessDecision::Deny ? Error(ErrorCode::PermissionDenied, access.Value().reason) :
+        access->decision == AccessDecision::Deny ? Error(ErrorCode::PermissionDenied, access->reason) :
         Error(ErrorCode::Conflict, stale_sources ? "A source used by the change plan changed" : "The artifact baseline changed while queued");
     Resolve(record, session, CommandState::Failed, queued->reason);
     Persist(session, false, record.progress.resolution->commit);
@@ -664,11 +664,11 @@ Task<void> RuntimeState::DriveArtifactChange(RunId id) {
   const auto call = run.tool_requests.begin()->second.call;
   auto result = co_await WaitForHostedTool(id, call);
   if (run.stop.stop_requested()) co_return;
-  if (result.Succeeded() && result.Value().outcome == ToolOutcome::Succeeded) {
+  if (result.Succeeded() && result->outcome == ToolOutcome::Succeeded) {
     Finish(run, RunState::Succeeded, RunEndReason::Completed, {},
-           RunCompletion{"", {}, result.Value().published_artifacts});
+           RunCompletion{"", {}, result->published_artifacts});
   } else {
-    auto reason = result.Succeeded() ? result.Value().reason.value_or(Error(ErrorCode::InvalidState, "The artifact change did not complete"))
+    auto reason = result.Succeeded() ? result->reason.value_or(Error(ErrorCode::InvalidState, "The artifact change did not complete"))
                                      : result.Error();
     Finish(run, RunState::Failed, reason.code == ErrorCode::ResultUnknown ? RunEndReason::ToolOutcomeUnknown : RunEndReason::Failed,
            std::move(reason));

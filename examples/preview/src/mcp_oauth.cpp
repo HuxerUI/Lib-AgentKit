@@ -163,8 +163,8 @@ std::string AuthParameter(std::string_view challenge, std::string_view key) {
 
 Json FetchMetadata(std::string url, std::stop_token stop) {
   auto reply = McpHttpExchange({.url = std::move(url), .headers = {{"Accept", "application/json"}}, .timeout = 8s}, {}, stop);
-  if (!reply.Succeeded() || reply.Value().status != 200) return {};
-  return Json::parse(reply.Value().body);
+  if (!reply.Succeeded() || reply->status != 200) return {};
+  return Json::parse(reply->body);
 }
 
 std::string CallbackValue(std::string_view query, std::string_view name) {
@@ -415,8 +415,8 @@ kit::AgentResult<std::string> AuthorizeMcp(std::string resource, std::string cli
     auto token = McpHttpExchange({.url = token_endpoint, .method = HttpMethod::Post,
         .headers = {{"Content-Type", "application/x-www-form-urlencoded"}, {"Accept", "application/json"}},
         .body = Bytes(bytes.begin(), bytes.end()), .timeout = 8s}, {}, stop);
-    if (!token.Succeeded() || token.Value().status != 200) return denied("The authorization server rejected the MCP sign-in");
-    auto credentials = Json::parse(token.Value().body);
+    if (!token.Succeeded() || token->status != 200) return denied("The authorization server rejected the MCP sign-in");
+    auto credentials = Json::parse(token->body);
     auto access = credentials.at("access_token").get<std::string>();
     const auto type = credentials.value("token_type", "");
     if (_stricmp(type.c_str(), "Bearer") != 0 || access.empty() || access.size() > 8192 ||

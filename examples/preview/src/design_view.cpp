@@ -75,8 +75,8 @@ kit::Async<DesignImpactReview> OpenDesignImpact(std::shared_ptr<kit::AgentRuntim
   }
   auto latest = co_await runtime->Artifacts().InspectImpactAsync(std::move(query));
   if (!latest.Succeeded()) co_return Result::Failure(latest.Error());
-  const auto matched = std::ranges::find(latest.Value().affected, artifact, &kit::ImpactItem::affected);
-  if (matched == latest.Value().affected.end() || matched->approximate != approximate ||
+  const auto matched = std::ranges::find(latest->affected, artifact, &kit::ImpactItem::affected);
+  if (matched == latest->affected.end() || matched->approximate != approximate ||
       (part ? std::ranges::find(matched->parts, *part) == matched->parts.end() : !matched->parts.empty())) {
     co_return Result::Failure({.code = kit::ErrorCode::Conflict, .message = "The affected scope changed. Inspect the design node again."});
   }
@@ -323,8 +323,8 @@ View InlineDesign(kit::ArtifactRef ref, std::shared_ptr<kit::Conversation> conve
     auto handle = tasks.Launch([conversation, ref, loaded, error]() -> Task<void> {
       auto preview = co_await conversation->PreviewArtifactAsync(ref);
       if (!preview.Succeeded()) { error = preview.Error().message; co_return; }
-      if (!preview.Value().structured) { error = "Design version has no artboard."; co_return; }
-      auto board = ParseDesign(*preview.Value().structured);
+      if (!preview->structured) { error = "Design version has no artboard."; co_return; }
+      auto board = ParseDesign(*preview->structured);
       if (!board.Succeeded()) { error = board.Error().message; co_return; }
       loaded = std::make_shared<const DesignBoard>(std::move(board).Value());
     });
@@ -669,17 +669,17 @@ View DesignChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr
         if (request_id.Get() != ticket) co_return;
         if (!matches.Succeeded()) { impact_message = matches.Error().message; co_return; }
         std::vector<DesignImpactItem> rows;
-        for (const auto& item : matches.Value().affected) {
+        for (const auto& item : matches->affected) {
           auto record = co_await runtime->Artifacts().ReadAsync(item.affected);
           if (request_id.Get() != ticket) co_return;
           if (!record.Succeeded()) continue;
-          DesignImpactItem row{item.affected, record.Value().metadata.name, item.approximate};
-          const auto& parts = record.Value().parts;
+          DesignImpactItem row{item.affected, record->metadata.name, item.approximate};
+          const auto& parts = record->parts;
           for (std::size_t index = 0; index < parts.size(); ++index) {
             const auto& part = parts[index];
             if (std::ranges::find(item.parts, part.id) == item.parts.end()) continue;
             auto label = part.label;
-            if (record.Value().metadata.type == "presentation/pptx")
+            if (record->metadata.type == "presentation/pptx")
               label = "slide " + std::to_string(index + 1) + " / " + label;
             row.parts.push_back({part.id, std::move(label)});
           }

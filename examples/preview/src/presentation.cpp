@@ -1025,9 +1025,9 @@ kit::AgentResult<void> ReworkPptxText(const huxerui::File& source, const std::op
   std::map<std::string, std::string> edited;
   for (const auto& [path, replacements] : by_entry) {
     if (stop.stop_requested()) return Fail<void>(kit::ErrorCode::AlreadyClosed, "Presentation rework cancelled");
-    auto input = reader.Value().ReadEntry(path);
+    auto input = reader->ReadEntry(path);
     if (!input.Succeeded()) return Fail<void>(kit::ErrorCode::NotFound, "The selected slide is unavailable");
-    std::string_view xml(reinterpret_cast<const char*>(input.Value().data()), input.Value().size());
+    std::string_view xml(reinterpret_cast<const char*>(input->data()), input->size());
     auto& output = edited[path];
     std::set<std::string_view> applied;
     const bool named = xml.find("name=\"GanWork text 0\"") != xml.npos;
@@ -1084,19 +1084,19 @@ kit::AgentResult<void> ReworkPptxText(const huxerui::File& source, const std::op
       return Fail<void>(kit::ErrorCode::Conflict, "The old conclusion does not match the selected slide text");
   }
   if (!destination) return kit::AgentResult<void>::Success();
-  const auto metadata = reader.Value().ReadEntry("ppt/ganwork/plan.json");
+  const auto metadata = reader->ReadEntry("ppt/ganwork/plan.json");
   if (metadata.Succeeded()) {
     auto plan = ReadPackedPresentationPlan(metadata.Value());
     if (!plan.Succeeded()) return kit::AgentResult<void>::Failure(plan.Error());
     for (const auto& change : changes) {
-      if (change.slide > plan.Value().slides.size())
+      if (change.slide > plan->slides.size())
         return Fail<void>(kit::ErrorCode::Conflict, "The staged plan does not contain the selected slide");
-      auto& bullets = plan.Value().slides[change.slide - 1].bullets;
+      auto& bullets = plan->slides[change.slide - 1].bullets;
       std::ranges::replace(bullets, change.previous, change.replacement);
     }
     edited.emplace("ppt/ganwork/plan.json", EncodeJson(WritePresentationOutline(plan.Value())).dump());
   }
-  auto entries = reader.Value().ListEntries();
+  auto entries = reader->ListEntries();
   if (!entries.Succeeded()) return Fail<void>(kit::ErrorCode::InvalidState, "The presentation package could not be listed");
   auto opened = archive::Create(*destination, packages::ArchiveFormat::Zip);
   if (!opened.Succeeded()) return Fail<void>(kit::ErrorCode::Conflict, "Could not create a new staged presentation version");
@@ -1111,7 +1111,7 @@ kit::AgentResult<void> ReworkPptxText(const huxerui::File& source, const std::op
           return Fail<void>(kit::ErrorCode::ProviderFailure, "Could not write the updated slide");
         continue;
       }
-      auto bytes = reader.Value().ReadEntry(entry.path);
+      auto bytes = reader->ReadEntry(entry.path);
       if (!bytes.Succeeded() || !writer.AddEntry(entry.path, bytes.Value()).Succeeded())
         return Fail<void>(kit::ErrorCode::ProviderFailure, "Could not copy an unchanged presentation entry");
     }

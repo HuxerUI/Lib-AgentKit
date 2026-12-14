@@ -223,8 +223,8 @@ public:
       for (;;) {
         auto read = co_await stream.ReadAsync(2);
         Check(read.Succeeded(), "The authorized model stream could not be read");
-        if (read.Value().empty()) break;
-        bytes.append(reinterpret_cast<const char*>(read.Value().data()), read.Value().size());
+        if (read->empty()) break;
+        bytes.append(reinterpret_cast<const char*>(read->data()), read->size());
       }
       seen.media.emplace_back(attachment.artifact, std::move(bytes));
     }
@@ -480,7 +480,7 @@ Task<void> VerifyHostResourceContext() {
         ModelInput input{.instruction = "Read scoped sources", .context = {editor, disk}};
         auto answer = co_await run.CompleteAsync(std::move(input));
         if (!answer.Succeeded()) co_return AgentResult<RunCompletion>::Failure(answer.Error());
-        co_return AgentResult<RunCompletion>::Success({.summary = answer.Value().text});
+        co_return AgentResult<RunCompletion>::Success({.summary = answer->text});
       }}));
   Take(co_await runtime->StartAsync());
   const auto create = [&](AgentId agent_id, std::vector<SourceSlice> context) -> Task<std::shared_ptr<Conversation>> {
@@ -692,7 +692,7 @@ Task<void> VerifyFormConstraints(std::shared_ptr<AgentRuntime> runtime) {
       [schema](RunContext run, RunInput) -> Async<RunCompletion> {
         auto answer = co_await run.AskAsync({.title = "Submit two values", .schema = schema});
         if (!answer.Succeeded()) co_return AgentResult<RunCompletion>::Failure(answer.Error());
-        co_return AgentResult<RunCompletion>::Success({.structured = std::move(answer.Value().value)});
+        co_return AgentResult<RunCompletion>::Success({.structured = std::move(answer->value)});
       }}));
   Take(co_await runtime->StartAsync());
   auto request = Request("Check field constraints");
@@ -1369,8 +1369,8 @@ public:
       const auto end = pending_.find('\n');
       if (end == std::string::npos) {
         auto bytes = co_await stream_.Body().ReadAsync(4096);
-        Check(bytes.Succeeded() && !bytes.Value().empty(), "MCP event stream ended before its next message");
-        pending_.append(reinterpret_cast<const char*>(bytes.Value().data()), bytes.Value().size());
+        Check(bytes.Succeeded() && !bytes->empty(), "MCP event stream ended before its next message");
+        pending_.append(reinterpret_cast<const char*>(bytes->data()), bytes->size());
         Check(pending_.size() + data.size() < 64 * 1024, "MCP test event is too large");
         continue;
       }
@@ -1438,8 +1438,8 @@ struct McpHttpPeer {
     while (true) {
       auto bytes = co_await response.Body().ReadAsync(4096);
       Check(bytes.Succeeded(), "could not read the MCP catalog response");
-      if (bytes.Value().empty()) break;
-      body.append(reinterpret_cast<const char*>(bytes.Value().data()), bytes.Value().size());
+      if (bytes->empty()) break;
+      body.append(reinterpret_cast<const char*>(bytes->data()), bytes->size());
       Check(body.size() < 64 * 1024, "MCP test response is too large");
     }
     co_return Result::Success(FromWireJson(WireJson::parse(body)));
@@ -1459,7 +1459,7 @@ struct McpHttpPeer {
 
   Task<void> ReleaseFirstReport() {
     auto result = co_await http.SendAsync({.url = endpoint + "/test/release-first", .timeout = 8s});
-    Check(result.Succeeded() && result.Value().StatusCode() == 200, "MCP fixture did not release the first report");
+    Check(result.Succeeded() && result->StatusCode() == 200, "MCP fixture did not release the first report");
   }
 };
 

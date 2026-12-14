@@ -555,8 +555,8 @@ View CheckSshToolReceipt(std::shared_ptr<kit::AgentRuntime> runtime, File eviden
         tasks.Launch([runtime, evidence, session, workspace, call, busy, error]() -> Task<void> {
           auto received = co_await agentkit_preview::ReadSshToolReceipt(evidence, call, workspace);
           if (!received.Succeeded()) error = received.Error().message;
-          else if (received.Value().outcome == kit::ToolOutcome::ResultUnknown)
-            error = received.Value().reason->message;
+          else if (received->outcome == kit::ToolOutcome::ResultUnknown)
+            error = received->reason->message;
           else {
             const kit::CommandId command{"ganwork:reconcile-ssh/" + call.value};
             auto reconciled = co_await runtime->ReconcileToolAsync(command, session, call, std::move(received).Value());
@@ -1087,7 +1087,7 @@ Task<void> LoadModelProfiles(const std::shared_ptr<PreviewService>& service, con
       auto raw = co_await file.ReadStringAsync();
       if (!raw.Succeeded()) throw std::runtime_error("Could not read model profile");
       if (name.ends_with(".removed")) {
-        if (raw.Value().empty() || raw.Value().size() > 4096) throw std::invalid_argument("Invalid removed model ID");
+        if (raw->empty() || raw->size() > 4096) throw std::invalid_argument("Invalid removed model ID");
         service->run_settings->RetireModel({std::move(raw).Value()});
         continue;
       }
@@ -1694,7 +1694,7 @@ std::shared_ptr<kit::AgentRuntime> MakeRuntime(TaskScope tasks, std::shared_ptr<
                   {"type", "object"}, {"required", {"route"}}, {"additionalProperties", false},
                   {"properties", {{"route", {{"type", "string"}, {"enum", {"specialist", "answer"}}}}}}})}});
           if (!route.Succeeded()) co_return Result::Failure(route.Error());
-          if (agentkit_preview::EncodeJson(*route.Value().structured).at("route") == "answer")
+          if (agentkit_preview::EncodeJson(*route->structured).at("route") == "answer")
             co_return co_await agentkit_preview::AnswerWithWorkspaceTools(run, workspace_tests, false);
         }
       }
@@ -1983,8 +1983,8 @@ std::shared_ptr<PreviewService> InstallPreview(ApplicationContext& context, std:
       if (!store.Succeeded()) {
         service->startup = PreviewService::Started::Failure(store.Error());
       } else {
-        service->preferences = std::move(store.Value().preferences);
-        service->navigation_store = std::move(store.Value().navigation);
+        service->preferences = std::move(store->preferences);
+        service->navigation_store = std::move(store->navigation);
         auto navigation = co_await service->navigation_store->LoadAsync(preview_user);
         if (navigation.Succeeded()) service->navigation = std::move(navigation).Value();
         else {
@@ -2012,7 +2012,7 @@ std::shared_ptr<PreviewService> InstallPreview(ApplicationContext& context, std:
         auto preferences = co_await agentkit_preview::ReadPreviewSettings(*service->settings_file, default_mode);
         if (preferences.Succeeded()) {
           service->settings = preferences.Value();
-          service->local_files->Apply(preferences.Value().file_access);
+          service->local_files->Apply(preferences->file_access);
           service->applied_settings = std::move(preferences).Value();
         } else {
           service->model_configuration_error = preferences.Error().message;
@@ -2080,7 +2080,7 @@ std::shared_ptr<PreviewService> InstallPreview(ApplicationContext& context, std:
         service->code_available = code_model.has_value() || std::ranges::any_of(models, [service](const auto& model) {
           return !service->run_settings->IsRetired(model.ref.id);
         });
-        auto persisted = std::move(store.Value().sessions);
+        auto persisted = std::move(store->sessions);
         if (adapt_store) persisted = adapt_store(std::move(persisted));
         service->attachments = std::make_shared<agentkit_preview::AttachmentImports>(data.Child("attachments"));
         service->memories = std::make_shared<agentkit_preview::UserMemoryStore>(data.Child("memories.json"));
@@ -2195,15 +2195,15 @@ kit::Async<kit::SessionId> CompleteWorktree(std::shared_ptr<PreviewService> serv
   auto commands = service->runtime->Commands();
   auto status = co_await commands.ReadAsync(prepared.command);
   if (status.Succeeded()) {
-    if (status.Value().state == kit::CommandState::Applied && status.Value().result) {
-      if (const auto* found = std::get_if<kit::SessionCreated>(&*status.Value().result))
+    if (status->state == kit::CommandState::Applied && status->result) {
+      if (const auto* found = std::get_if<kit::SessionCreated>(&*status->result))
         co_return co_await confirm(found->session);
     }
-    if (status.Value().state == kit::CommandState::Withdrawn) {
+    if (status->state == kit::CommandState::Withdrawn) {
       co_return Result::Failure({
           .code = kit::ErrorCode::AlreadyClosed, .message = "The copy was abandoned. Use cleanup to finish"});
     }
-    co_return Result::Failure(status.Value().failure.value_or(kit::AgentError{
+    co_return Result::Failure(status->failure.value_or(kit::AgentError{
         .code = kit::ErrorCode::Busy, .message = "The copy is awaiting a decision in the source conversation"}));
   }
   if (status.Error().code != kit::ErrorCode::NotFound) co_return Result::Failure(status.Error());
@@ -2211,13 +2211,13 @@ kit::Async<kit::SessionId> CompleteWorktree(std::shared_ptr<PreviewService> serv
   if (!receipt.Succeeded()) {
     if (receipt.Error().code != kit::ErrorCode::CommitUncertain) co_return Result::Failure(receipt.Error());
     auto reconciled = co_await commands.ReadAsync(prepared.command);
-    if (reconciled.Succeeded() && reconciled.Value().state == kit::CommandState::Applied && reconciled.Value().result) {
-      if (const auto* found = std::get_if<kit::SessionCreated>(&*reconciled.Value().result))
+    if (reconciled.Succeeded() && reconciled->state == kit::CommandState::Applied && reconciled->result) {
+      if (const auto* found = std::get_if<kit::SessionCreated>(&*reconciled->result))
         co_return co_await confirm(found->session);
     }
     co_return Result::Failure(receipt.Error());
   }
-  if (const auto* created = std::get_if<kit::SessionCreated>(&receipt.Value().outcome))
+  if (const auto* created = std::get_if<kit::SessionCreated>(&receipt->outcome))
     co_return co_await confirm(created->session);
   co_return Result::Failure({.code = kit::ErrorCode::Busy, .message = "Approve the copy in the source conversation"});
 }
@@ -2600,8 +2600,8 @@ View PendingRequests(std::shared_ptr<kit::AgentRuntime> runtime, State<std::shar
         if (!next.Succeeded()) { page_error = next.Error().message; co_return; }
         if (expired) { page = std::make_shared<const kit::PendingInteractionPage>(std::move(next).Value()); co_return; }
         auto merged = std::make_shared<kit::PendingInteractionPage>(*current);
-        merged->items.insert(merged->items.end(), next.Value().items.begin(), next.Value().items.end());
-        merged->next = next.Value().next;
+        merged->items.insert(merged->items.end(), next->items.begin(), next->items.end());
+        merged->next = next->next;
         page = std::move(merged);
       });
     }).With(Enabled(!loading_more.Get())));
@@ -2708,10 +2708,10 @@ View ProjectContextDialog(DialogContext dialog, std::shared_ptr<kit::AgentRuntim
       auto snapshot = co_await projects.ReadAsync(project);
       if (!snapshot.Succeeded()) { error = snapshot.Error().message; co_return; }
       std::vector<kit::AgentChatCitation> available;
-      for (const auto& ref : snapshot.Value().shared_context) {
+      for (const auto& ref : snapshot->shared_context) {
         auto item = co_await projects.ReadContextAsync(ref);
-        if (!item.Succeeded() || item.Value().state != kit::SharedContextState::Published) continue;
-        available.push_back({kit::SourceSlice{ref}, item.Value().data.title + " · v" + std::to_string(ref.version)});
+        if (!item.Succeeded() || item->state != kit::SharedContextState::Published) continue;
+        available.push_back({kit::SourceSlice{ref}, item->data.title + " · v" + std::to_string(ref.version)});
       }
       entries = std::move(available);
     });
@@ -2869,7 +2869,7 @@ View OpenSshWorkspaceDialog(DialogContext dialog, std::shared_ptr<agentkit_previ
       if (!resolved.Succeeded()) {
         error = resolved.Error().message;
       } else if (save) {
-        auto added = co_await workspaces->AddSshAsync(std::move(resolved).Value().workspace);
+        auto added = co_await workspaces->AddSshAsync(std::move(resolved->workspace));
         if (added.Succeeded()) {
           opened(std::move(added).Value());
           dialog.Dismiss();
@@ -2877,7 +2877,7 @@ View OpenSshWorkspaceDialog(DialogContext dialog, std::shared_ptr<agentkit_previ
           error = added.Error().message;
         }
       } else {
-        path = TextEditingValue::FromText(resolved.Value().workspace.root);
+        path = TextEditingValue::FromText(resolved->workspace.root);
         directory = std::move(resolved).Value();
       }
       busy = false;
@@ -3493,7 +3493,7 @@ View PreviewShell() {
           return kit::AgentResult<void>::Success();
         });
       }
-      const auto id = std::get<kit::SessionCreated>(result.Value().outcome).session;
+      const auto id = std::get<kit::SessionCreated>(result->outcome).session;
       service->composers.try_emplace(id).first->second.next = start;
       SaveComposerPreference(service, id);
       if (group) PlaceConversation(service, id, group);
@@ -3545,7 +3545,7 @@ View PreviewShell() {
       if (item.workspace) request.workspace = kit::WorkspaceChoice{kit::WorkspaceChoice::Kind::Existing, *item.workspace};
       auto result = co_await service->runtime->Sessions().ForkAsync(kit::NewCommandId(), std::move(request));
       if (!result.Succeeded()) { error = result.Error().message; co_return; }
-      if (const auto* created = std::get_if<kit::SessionCreated>(&result.Value().outcome)) {
+      if (const auto* created = std::get_if<kit::SessionCreated>(&result->outcome)) {
         if (auto group = GroupFor(service->navigation.Get(), item.id)) PlaceConversation(service, created->session, *group);
         open_session(created->session);
       } else error = "Approve the copy in the source conversation";
@@ -3608,7 +3608,7 @@ View PreviewShell() {
       if (!session.Succeeded()) { error = session.Error().message; co_return; }
       auto receipt = co_await session.Value()->TransferAsync(kit::NewCommandId(), {assistant, item.binding_revision});
       if (!receipt.Succeeded()) { error = receipt.Error().message; co_return; }
-      if (const auto* approval = std::get_if<kit::PendingApproval>(&receipt.Value().outcome))
+      if (const auto* approval = std::get_if<kit::PendingApproval>(&receipt->outcome))
         select_session(approval->session, std::nullopt, approval->interaction);
       else if (selected->id != item.id) select_session(item.id, std::nullopt);
       else error = "";
@@ -3749,8 +3749,8 @@ View PreviewShell() {
         if (!next.Succeeded()) { error = next.Error().message; co_return; }
         if (expired) { sessions = std::make_shared<const kit::SessionPage>(std::move(next).Value()); co_return; }
         auto merged = std::make_shared<kit::SessionPage>(*listing);
-        merged->sessions.insert(merged->sessions.end(), next.Value().sessions.begin(), next.Value().sessions.end());
-        merged->next = next.Value().next;
+        merged->sessions.insert(merged->sessions.end(), next->sessions.begin(), next->sessions.end());
+        merged->next = next->next;
         sessions = std::move(merged);
       });
     }).With(Enabled(!loading_sessions.Get())));
@@ -4194,7 +4194,7 @@ View PreviewShell() {
               .initial = std::move(initial), .user_start = start};
           auto created = co_await service->runtime->Sessions().CreateAsync(kit::NewCommandId(), std::move(create_req));
           if (!created.Succeeded()) co_return Result::Failure(created.Error());
-          const auto id = std::get<kit::SessionCreated>(created.Value().outcome).session;
+          const auto id = std::get<kit::SessionCreated>(created->outcome).session;
           service->composers.try_emplace(id).first->second.next = start;
           SaveComposerPreference(service, id);
           open_session(id);
@@ -4936,7 +4936,7 @@ kit::Async<std::string> ExportPreviewDiagnostics(std::shared_ptr<PreviewService>
   nlohmann::json sessions_json = nlohmann::json::array();
   auto listed = co_await service->runtime->Sessions().ListAsync({.include_archived = true, .page_size = 20}, {});
   if (listed.Succeeded()) {
-    for (const auto& summary : listed.Value().sessions) {
+    for (const auto& summary : listed->sessions) {
       nlohmann::json entry{
           {"session_id", summary.id.value},
           {"agent_id", summary.agent.id.value},

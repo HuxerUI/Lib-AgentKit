@@ -153,7 +153,7 @@ public:
     auto reply = co_await Request(database_, "findCommit", std::move(payload));
     if (!reply.Succeeded()) co_return Result::Failure(reply.Error());
     try {
-      co_return Result::Success(reply.Value().is_null() ? std::nullopt : std::optional{DecodeRevision(reply.Value())});
+      co_return Result::Success(reply->is_null() ? std::nullopt : std::optional{DecodeRevision(reply.Value())});
     } catch (const std::exception& error) {
       co_return Fail<std::optional<kit::Revision>>(kit::ErrorCode::PersistenceFailure, error.what());
     }
@@ -173,7 +173,7 @@ public:
     if (!reply.Succeeded()) co_return kit::AgentResult<Entries>::Failure(reply.Error());
     try {
       Entries entries;
-      for (const auto& value : reply.Value().get_ref<const Json::array_t&>()) {
+      for (const auto& value : reply->get_ref<const Json::array_t&>()) {
         kit::SessionId session{value.at("session").get<std::string>()};
         kit::UserRunOptions options;
         const auto& model = value.at("model");

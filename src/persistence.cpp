@@ -1384,13 +1384,13 @@ Async<std::vector<StoredSessionEvent>> RuntimeState::ReadStoredEvents(const Sess
   std::vector<StoreRead> reads{{collection_name, EventKey(after), session_event_page_size}};
   auto image = co_await options.store->LoadAsync(std::move(reads));
   if (!image.Succeeded()) co_return AgentResult<Events>::Failure(image.Error());
-  if (recovery_revision && image.Value().revision != *recovery_revision)
+  if (recovery_revision && image->revision != *recovery_revision)
     co_return Fail<Events>(ErrorCode::Conflict, "Store changed while recovering the streaming journal");
   Events result;
-  for (const auto& row : image.Value().records) {
+  for (const auto& row : image->records) {
     try {
       const auto* begin = reinterpret_cast<const std::uint8_t*>(row.data.data());
-      if (row.collection != collection_name || !row.revision || row.revision > image.Value().revision || row.data.empty())
+      if (row.collection != collection_name || !row.revision || row.revision > image->revision || row.data.empty())
         co_return Fail<Events>(ErrorCode::PersistenceFailure, "Invalid stored event record");
       const auto document = nlohmann::json::from_cbor(begin, begin + row.data.size());
       if (document.at("schema").get<unsigned>() != 1)
@@ -1467,16 +1467,16 @@ Async<SavedSession> RuntimeState::ReadSessionCheckpoint(const SessionId& id) {
   auto stored = co_await options.store->LoadAsync(std::move(reads));
   if (!stored.Succeeded()) co_return Result::Failure(stored.Error());
   if (stage == Stage::Closed) co_return Fail<SavedSession>(ErrorCode::RuntimeClosed, "Agent runtime closed");
-  const auto& records = stored.Value().records;
-  if (stored.Value().revision > store_revision && (records.empty() || records.front().revision > slot.revision)) {
+  const auto& records = stored->records;
+  if (stored->revision > store_revision && (records.empty() || records.front().revision > slot.revision)) {
     const auto error = Error(ErrorCode::Conflict, "Store changed before the session checkpoint could be loaded");
     if (stage == Stage::Started && !storage_error) storage_error = error;
     co_return Result::Failure(error);
   }
   if (records.size() != 1 || records.front().collection != collection || records.front().key != id.value ||
-      records.front().revision != slot.revision || records.front().revision > stored.Value().revision)
+      records.front().revision != slot.revision || records.front().revision > stored->revision)
     co_return Fail<SavedSession>(ErrorCode::PersistenceFailure, "Session checkpoint does not match its directory");
-  if (stage == Stage::Starting && stored.Value().revision != store_revision)
+  if (stage == Stage::Starting && stored->revision != store_revision)
     co_return Fail<SavedSession>(ErrorCode::Conflict, "Store changed while recovering sessions");
   auto decoded = DecodeStoredSession(records.front(), tools);
   if (!decoded.Succeeded()) co_return Result::Failure(decoded.Error());
@@ -1488,12 +1488,12 @@ Async<SavedSession> RuntimeState::ReadSessionCheckpoint(const SessionId& id) {
   auto& checkpoint = image.data;
   if (std::ranges::any_of(checkpoint.messages, [](const auto& message) { return message.state == MessageState::Streaming; })) {
     while (true) {
-      auto tail = co_await ReadStoredEvents(id, checkpoint.event_sequence, UINT64_MAX, stored.Value().revision);
+      auto tail = co_await ReadStoredEvents(id, checkpoint.event_sequence, UINT64_MAX, stored->revision);
       if (!tail.Succeeded()) co_return Result::Failure(tail.Error());
       for (const auto& event : tail.Value())
         if (!ReplayStreamDelta(checkpoint, event))
           co_return Fail<SavedSession>(ErrorCode::PersistenceFailure, "Invalid stream delta after the session checkpoint");
-      if (tail.Value().size() < session_event_page_size) break;
+      if (tail->size() < session_event_page_size) break;
     }
   }
   for (auto& run : image.runs) {
@@ -1528,7 +1528,7 @@ Task<void> RuntimeState::InstallLoadedSession(SessionId id, std::shared_ptr<Save
   auto result = Fail<void>(ErrorCode::PersistenceFailure, "Could not load the session checkpoint");
   try {
     auto loaded = co_await ReadSessionCheckpoint(id);
-    result = loaded.Succeeded() ? InstallSession(loaded.Value().image) : AgentResult<void>::Failure(loaded.Error());
+    result = loaded.Succeeded() ? InstallSession(loaded->image) : AgentResult<void>::Failure(loaded.Error());
     if (result.Succeeded()) {
       saved_sessions.emplace(id, std::move(loaded).Value());
       unloaded_sessions.erase(cold);
@@ -1629,11 +1629,11 @@ Async<void> RuntimeState::LoadStored() {
   std::vector<StoreRead> reads{{std::string(directory_collection)}, {std::string(project_collection)}};
   auto stored_image = co_await options.store->LoadAsync(std::move(reads));
   if (!stored_image.Succeeded()) co_return AgentResult<void>::Failure(stored_image.Error());
-  store_revision = stored_image.Value().revision;
+  store_revision = stored_image->revision;
   std::set<std::pair<PrincipalId, CommandId>> command_keys;
   std::set<RunId> run_ids;
   std::set<SessionId> recover;
-  for (const auto& row : stored_image.Value().records) {
+  for (const auto& row : stored_image->records) {
     if ((row.collection != directory_collection && row.collection != project_collection) ||
         !row.revision || row.revision > store_revision || row.data.empty()) {
       co_return Fail<void>(ErrorCode::PersistenceFailure, "Invalid stored record revision or data");
@@ -1689,7 +1689,7 @@ Async<void> RuntimeState::LoadStored() {
     std::vector<StoreRead> probe{{.collection = std::string(collection), .limit = 1}};
     auto previous = co_await options.store->LoadAsync(std::move(probe));
     if (!previous.Succeeded()) co_return AgentResult<void>::Failure(previous.Error());
-    if (!previous.Value().records.empty())
+    if (!previous->records.empty())
       co_return Fail<void>(ErrorCode::Unsupported, "Stored session checkpoints have no directory");
   }
   for (const auto& id : recover) {

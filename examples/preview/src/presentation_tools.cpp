@@ -157,7 +157,7 @@ kit::AgentResult<StagedSlides> ReadStagedSlides(File file, const std::vector<kit
   auto archive = archive::ArchiveReader::Open(file, {.max_entries = 256, .max_output_bytes = 256 * 1024});
   if (!archive.Succeeded())
     return Fail<StagedSlides>(kit::ErrorCode::InvalidState, "The staged PowerPoint package could not be read");
-  auto manifest = archive.Value().ReadEntry("ppt/presentation.xml");
+  auto manifest = archive->ReadEntry("ppt/presentation.xml");
   const auto count = manifest.Succeeded() ? SlideCount(Xml(manifest.Value())) : 0;
   if (count == 0 || count > 30)
     return Fail<StagedSlides>(kit::ErrorCode::InvalidState, "The staged PowerPoint package has an invalid slide list");
@@ -172,10 +172,10 @@ kit::AgentResult<StagedSlides> ReadStagedSlides(File file, const std::vector<kit
     }
   }
   std::optional<PresentationOutline> plan;
-  auto index = archive.Value().ReadEntry("ppt/ganwork/plan.json");
+  auto index = archive->ReadEntry("ppt/ganwork/plan.json");
   if (index.Succeeded()) {
     auto parsed = ReadPackedPresentationPlan(index.Value());
-    if (!parsed.Succeeded() || parsed.Value().slides.size() != count)
+    if (!parsed.Succeeded() || parsed->slides.size() != count)
       return Fail<StagedSlides>(kit::ErrorCode::InvalidState, "The staged presentation layout does not match its slides");
     plan = std::move(parsed).Value();
   }
@@ -188,7 +188,7 @@ kit::AgentResult<StagedSlides> ReadStagedSlides(File file, const std::vector<kit
   }
   for (const auto page : pages) {
     const auto stem = "slide" + std::to_string(page) + ".xml";
-    auto entry = archive.Value().ReadEntry("ppt/slides/" + stem);
+    auto entry = archive->ReadEntry("ppt/slides/" + stem);
     if (!entry.Succeeded())
       return Fail<StagedSlides>(kit::ErrorCode::NotFound, "The selected slide is missing from the PowerPoint package");
     auto xml = Xml(entry.Value());
@@ -252,16 +252,16 @@ kit::AgentResult<ImageAsset> ReadPackagePicture(Bytes bytes, File scratch, std::
   if (!output.Succeeded()) return Fail<ImageAsset>(kit::ErrorCode::ProviderFailure, "Could not open the presentation for review");
   const auto remove = [](const File* file) { static_cast<void>(file->Delete()); };
   const std::unique_ptr<const File, decltype(remove)> cleanup(&scratch, remove);
-  const auto written = output.Value().WriteAt(0, bytes);
-  const auto closed = output.Value().Close();
+  const auto written = output->WriteAt(0, bytes);
+  const auto closed = output->Close();
   if (!written.Succeeded() || !closed.Succeeded())
     return Fail<ImageAsset>(kit::ErrorCode::ProviderFailure, "Could not open the presentation for review");
   auto package = archive::ArchiveReader::Open(scratch, {.max_entries = 256, .max_output_bytes = 8 * 1024 * 1024});
   if (!package.Succeeded()) return Fail<ImageAsset>(kit::ErrorCode::InvalidState, "The staged PowerPoint package could not be read");
   if (generated) {
     const auto path = "ppt/media/slide-" + std::to_string(page);
-    auto image = package.Value().ReadEntry(path + ".jpg");
-    if (!image.Succeeded()) image = package.Value().ReadEntry(path + ".png");
+    auto image = package->ReadEntry(path + ".jpg");
+    if (!image.Succeeded()) image = package->ReadEntry(path + ".png");
     if (!image.Succeeded()) return Fail<ImageAsset>(kit::ErrorCode::NotFound, "The slide illustration is unavailable");
     try {
       return kit::AgentResult<ImageAsset>::Success(ImageAsset::FromEncoded(std::move(image).Value()));
@@ -270,10 +270,10 @@ kit::AgentResult<ImageAsset> ReadPackagePicture(Bytes bytes, File scratch, std::
     }
   }
   const auto stem = "slide" + std::to_string(page) + ".xml";
-  const auto slide = package.Value().ReadEntry("ppt/slides/" + stem);
+  const auto slide = package->ReadEntry("ppt/slides/" + stem);
   if (!slide.Succeeded() || !HasSlideScreenshot(package.Value(), stem, Xml(slide.Value())))
     return Fail<ImageAsset>(kit::ErrorCode::NotFound, "The implementation screenshot is unavailable on this slide");
-  auto image = package.Value().ReadEntry(screenshot_entry);
+  auto image = package->ReadEntry(screenshot_entry);
   if (!image.Succeeded()) return Fail<ImageAsset>(kit::ErrorCode::NotFound, "The embedded screenshot could not be read");
   return DecodeVerificationScreenshot(std::move(image).Value());
 }
@@ -342,11 +342,11 @@ kit::Async<std::string> ReportConclusion(std::shared_ptr<kit::AgentRuntime> runt
   if (!artifact) co_return Fail<std::string>(kit::ErrorCode::Unsupported, "Choose a verification report");
   auto record = co_await runtime->Artifacts().ReadAsync(*artifact);
   if (!record.Succeeded()) co_return kit::AgentResult<std::string>::Failure(record.Error());
-  if (record.Value().metadata.type != VerificationEvidence)
+  if (record->metadata.type != VerificationEvidence)
     co_return Fail<std::string>(kit::ErrorCode::Unsupported, "Choose a workspace verification report");
   auto rendered = co_await runtime->Artifacts().PreviewAsync(*artifact);
   if (!rendered.Succeeded()) co_return kit::AgentResult<std::string>::Failure(rendered.Error());
-  co_return kit::AgentResult<std::string>::Success(std::move(rendered).Value().summary);
+  co_return kit::AgentResult<std::string>::Success(std::move(rendered->summary));
 }
 
 JsonValue PptxPlan(const kit::ArtifactRef& baseline, const std::vector<PptxTextChange>& edits) {
@@ -440,8 +440,8 @@ kit::AgentResult<kit::ToolExecutionResult> CopyPresentation(
         .reason = kit::AgentError{.code = exists ? kit::ErrorCode::Conflict : kit::ErrorCode::ProviderFailure,
                                   .message = exists ? "Export target already exists" : "Export target could not be opened"}});
   }
-  auto written = opened.Value().WriteAt(0, bytes);
-  auto closed = opened.Value().Close();
+  auto written = opened->WriteAt(0, bytes);
+  auto closed = opened->Close();
   if (!written.Succeeded() || !closed.Succeeded()) {
     return Result::Success({.outcome = kit::ToolOutcome::PartiallyApplied,
         .effects = {{.resource = resource, .state = kit::ResourceEffectState::Unknown}},
@@ -519,19 +519,19 @@ static kit::Async<ImportedPresentationReport> PublishPresentationReport(
   if (!valid.Succeeded()) co_return Result::Failure(valid.Error());
   auto snapshot = co_await projects.ReadAsync(project);
   if (!snapshot.Succeeded()) co_return Result::Failure(snapshot.Error());
-  kit::ProposeSharedContext proposal{snapshot.Value().revision,
+  kit::ProposeSharedContext proposal{snapshot->revision,
       {name, JsonValue{JsonValue::Object{{"summary", JsonValue{conclusion}}}}, {}, std::string(imported_report)}};
   auto draft = co_await projects.UpdateContextAsync(project, kit::NewCommandId(), std::move(proposal));
   if (!draft.Succeeded()) co_return Result::Failure(draft.Error());
-  const auto* ref = std::get_if<kit::SharedContextRef>(&draft.Value().outcome);
+  const auto* ref = std::get_if<kit::SharedContextRef>(&draft->outcome);
   if (!ref) co_return Fail<ImportedPresentationReport>(kit::ErrorCode::InvalidState, "The report is waiting for approval");
   auto review = co_await projects.UpdateContextAsync(project, kit::NewCommandId(), kit::ChangeSharedContext{*ref, kit::RequestContextReview{}});
   if (!review.Succeeded()) co_return Result::Failure(review.Error());
-  if (!std::holds_alternative<kit::SharedContextRef>(review.Value().outcome))
+  if (!std::holds_alternative<kit::SharedContextRef>(review->outcome))
     co_return Fail<ImportedPresentationReport>(kit::ErrorCode::InvalidState, "The report is waiting for review approval");
   auto published = co_await projects.UpdateContextAsync(project, kit::NewCommandId(), kit::ChangeSharedContext{*ref, kit::PublishContext{}});
   if (!published.Succeeded()) co_return Result::Failure(published.Error());
-  const auto* ready = std::get_if<kit::SharedContextRef>(&published.Value().outcome);
+  const auto* ready = std::get_if<kit::SharedContextRef>(&published->outcome);
   if (!ready) co_return Fail<ImportedPresentationReport>(kit::ErrorCode::InvalidState, "The report is waiting for publication approval");
   co_return Result::Success({*ready, std::move(name), std::move(conclusion)});
 }
@@ -546,10 +546,10 @@ kit::Async<ImportedPresentationReport> ImportPresentationReport(kit::ProjectServ
   for (;;) {
     auto next = co_await stream.ReadAsync(4096);
     if (!next.Succeeded()) co_return Fail<ImportedPresentationReport>(kit::ErrorCode::ProviderFailure, "Could not read the selected report");
-    if (next.Value().empty()) break;
-    if (next.Value().size() > limit - text.size())
+    if (next->empty()) break;
+    if (next->size() > limit - text.size())
       co_return Fail<ImportedPresentationReport>(kit::ErrorCode::BudgetExceeded, "Choose a JSON report up to 64 KiB");
-    text.append(reinterpret_cast<const char*>(next.Value().data()), next.Value().size());
+    text.append(reinterpret_cast<const char*>(next->data()), next->size());
   }
   co_return co_await PublishPresentationReport(std::move(projects), std::move(project), file.Name(), std::move(text));
 }
@@ -608,11 +608,11 @@ kit::ArtifactStore PresentationArtifactStore(PresentationFiles files) {
         const std::vector<kit::PartId> whole;
         auto deck = co_await ReadPackageAsync(ReadStagedSlides, *file, whole);
         if (!deck.Succeeded()) co_return kit::AgentResult<kit::ArtifactPreview>::Failure(deck.Error());
-        auto outline = WritePresentationOutline(deck.Value().outline);
+        auto outline = WritePresentationOutline(deck->outline);
         auto& fields = std::get<JsonValue::Object>(outline.value);
-        const auto screenshot = std::ranges::find(deck.Value().screenshots, true);
-        if (screenshot != deck.Value().screenshots.end())
-          fields.emplace("screenshot_page", JsonValue{static_cast<std::int64_t>(screenshot - deck.Value().screenshots.begin() + 1)});
+        const auto screenshot = std::ranges::find(deck->screenshots, true);
+        if (screenshot != deck->screenshots.end())
+          fields.emplace("screenshot_page", JsonValue{static_cast<std::int64_t>(screenshot - deck->screenshots.begin() + 1)});
         co_return kit::AgentResult<kit::ArtifactPreview>::Success({.artifact = request.artifact,
             .structured = std::move(outline), .summary = "Staged PowerPoint presentation"});
       },
@@ -630,14 +630,14 @@ kit::ArtifactStore PresentationArtifactStore(PresentationFiles files) {
         auto deck = co_await ReadPackageAsync(ReadStagedSlides, *file, request.parts);
         if (!deck.Succeeded()) co_return kit::AgentResult<std::string>::Failure(deck.Error());
         std::string text;
-        for (std::size_t index = 0; index < deck.Value().outline.slides.size(); ++index) {
+        for (std::size_t index = 0; index < deck->outline.slides.size(); ++index) {
           if (!text.empty()) text += "\n\n";
           if (!request.parts.empty() && request.parts[index].value.ends_with(screenshot_part_suffix)) {
-            if (!deck.Value().screenshots[index])
+            if (!deck->screenshots[index])
               co_return Fail<std::string>(kit::ErrorCode::NotFound, "The selected screenshot is unavailable");
             text += PresentationScreenshotSelection;
           } else {
-            text += SlideSelectionText(deck.Value().outline.slides[index]);
+            text += SlideSelectionText(deck->outline.slides[index]);
           }
         }
         if (text.size() > request.byte_limit)
@@ -656,10 +656,10 @@ kit::Async<Bytes> ReadPresentationBytes(const std::shared_ptr<kit::AgentRuntime>
   for (;;) {
     auto chunk = co_await stream.ReadAsync(64 * 1024);
     if (!chunk.Succeeded()) co_return Fail<Bytes>(kit::ErrorCode::ProviderFailure, "Staged PPTX could not be read");
-    if (chunk.Value().empty()) break;
-    if (byte_limit && chunk.Value().size() > *byte_limit - bytes.size())
+    if (chunk->empty()) break;
+    if (byte_limit && chunk->size() > *byte_limit - bytes.size())
       co_return Fail<Bytes>(kit::ErrorCode::BudgetExceeded, "The staged PowerPoint package is too large for image review");
-    bytes.insert(bytes.end(), chunk.Value().begin(), chunk.Value().end());
+    bytes.insert(bytes.end(), chunk->begin(), chunk->end());
   }
   co_return Result::Success(std::move(bytes));
 }
@@ -674,7 +674,7 @@ kit::Async<PresentationScreenshot> LoadPresentationScreenshot(std::shared_ptr<ki
   if (!image.Succeeded()) co_return Result::Failure(image.Error());
   auto current = co_await runtime->Artifacts().ReadAsync(version);
   if (!current.Succeeded()) co_return Result::Failure(current.Error());
-  const auto& parts = current.Value().parts;
+  const auto& parts = current->parts;
   const auto selectable = std::ranges::find(parts, PresentationScreenshotPart(page), &kit::ArtifactPart::id) != parts.end();
   co_return Result::Success({std::move(image).Value(), selectable});
 }
@@ -764,7 +764,7 @@ kit::ChangeAdapters PresentationChanges(PresentationFiles files,
         if (!info.Succeeded()) co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::ProviderFailure, "Could not read the updated PPTX");
         const auto& original = baseline.Value();
         kit::ArtifactDraft draft{.id = updated.id, .expected_latest = plan.baseline.version, .type = original.metadata.type,
-            .name = original.metadata.name, .storage_handle = *to, .size_bytes = info.Value().size, .parts = original.parts};
+            .name = original.metadata.name, .storage_handle = *to, .size_bytes = info->size, .parts = original.parts};
         std::vector<kit::ArtifactDraft> drafts;
         drafts.push_back(std::move(draft));
         co_return Result::Success({.outcome = kit::ToolOutcome::Succeeded, .new_artifacts = std::move(drafts)});
@@ -788,16 +788,16 @@ kit::ChangeAdapters PresentationChanges(PresentationFiles files,
         if (!original.Succeeded()) co_return Result::Failure(original.Error());
         auto candidate = co_await owner->Artifacts().PreviewAsync(request.candidate_artifact);
         if (!candidate.Succeeded()) co_return Result::Failure(candidate.Error());
-        auto before = original.Value().structured ? ReadPresentationOutline(*original.Value().structured) :
+        auto before = original->structured ? ReadPresentationOutline(*original->structured) :
             Fail<PresentationOutline>(kit::ErrorCode::InvalidState, "The current deck has no reviewable outline");
         if (!before.Succeeded()) co_return Result::Failure(before.Error());
-        auto after = candidate.Value().structured ? ReadPresentationOutline(*candidate.Value().structured) :
+        auto after = candidate->structured ? ReadPresentationOutline(*candidate->structured) :
             Fail<PresentationOutline>(kit::ErrorCode::InvalidState, "The candidate has no reviewable outline");
         if (!after.Succeeded()) co_return Result::Failure(after.Error());
-        const auto summary = "Current v" + std::to_string(current->version) + " · " + before.Value().title +
-            " (" + std::to_string(before.Value().slides.size()) + " slides)\nSelected candidate v" +
-            std::to_string(request.candidate_artifact.version) + " · " + after.Value().title +
-            " (" + std::to_string(after.Value().slides.size()) + " slides)";
+        const auto summary = "Current v" + std::to_string(current->version) + " · " + before->title +
+            " (" + std::to_string(before->slides.size()) + " slides)\nSelected candidate v" +
+            std::to_string(request.candidate_artifact.version) + " · " + after->title +
+            " (" + std::to_string(after->slides.size()) + " slides)";
         co_return Result::Success({.preview = {.title = "Review PowerPoint adoption", .summary = summary,
             .artifacts = {*current, request.candidate_artifact}}, .targets = std::move(request.targets),
             .inputs = {{*current}, {request.candidate_artifact}}, .execution_data = PptxReference(request.candidate_artifact)});
@@ -827,7 +827,7 @@ kit::ChangeAdapters PresentationChanges(PresentationFiles files,
         auto source = co_await ReadPresentationBytes(owner, *selected);
         if (!source.Succeeded()) co_return reject(source.Error());
         if (context.StopToken().stop_requested()) co_return Result::Success({.outcome = kit::ToolOutcome::Cancelled});
-        const auto size = source.Value().size();
+        const auto size = source->size();
         const auto handle = std::string(adoption_handle) + context.CallId().value;
         if (!co_await PptxFile(files, handle).WriteBytesAsync(std::move(source).Value()))
           co_return reject({.code = kit::ErrorCode::ProviderFailure, .message = "The selected deck could not be staged"});
@@ -864,7 +864,7 @@ kit::AgentResult<void> VerifyPresentationExport(
   }
   const auto exported = files.exports.Child(name);
   const auto actual = exported.Stat();
-  if (!actual.Succeeded() || source.size() != actual.Value().size) {
+  if (!actual.Succeeded() || source.size() != actual->size) {
     return Fail<void>(kit::ErrorCode::Conflict, "The presentation export does not match the approved version");
   }
   const auto copy = exported.ReadBytes();
@@ -873,15 +873,15 @@ kit::AgentResult<void> VerifyPresentationExport(
   }
   auto archive = archive::ArchiveReader::Open(exported);
   if (!archive.Succeeded()) return Fail<void>(kit::ErrorCode::InvalidState, "The exported PowerPoint package cannot be opened");
-  auto presentation = archive.Value().ReadEntry("ppt/presentation.xml");
-  if (!presentation.Succeeded() || !archive.Value().ReadEntry("ppt/slides/slide1.xml").Succeeded()) {
+  auto presentation = archive->ReadEntry("ppt/presentation.xml");
+  if (!presentation.Succeeded() || !archive->ReadEntry("ppt/slides/slide1.xml").Succeeded()) {
     return Fail<void>(kit::ErrorCode::InvalidState, "The exported PowerPoint package cannot be opened");
   }
   if (required_slides) {
     if (SlideCount(Xml(presentation.Value())) != *required_slides)
       return Fail<void>(kit::ErrorCode::Conflict, "The export does not match the current goal's slide count");
   }
-  auto image = archive.Value().ReadEntry("ppt/media/implementation.png");
+  auto image = archive->ReadEntry("ppt/media/implementation.png");
   if (!image.Succeeded() || !std::ranges::equal(image.Value(), screenshot.EncodedBytes())) {
     return Fail<void>(kit::ErrorCode::Conflict, "The export does not contain the verified implementation screenshot");
   }
@@ -911,7 +911,7 @@ kit::ToolResourceResolver PresentationResources(PresentationFiles files,
         co_return Fail<std::vector<kit::ResourceAccess>>(kit::ErrorCode::NotFound, "Presentation unavailable in this session");
       auto record = co_await owner->Artifacts().ReadAsync(*current);
       if (!record.Succeeded()) co_return Result::Failure(record.Error());
-      if (record.Value().session != invocation.session || record.Value().metadata.type != PresentationArtifactType)
+      if (record->session != invocation.session || record->metadata.type != PresentationArtifactType)
         co_return Fail<std::vector<kit::ResourceAccess>>(kit::ErrorCode::PermissionDenied, "Presentation target is unavailable");
       const auto resource = PresentationTargetBaseline(*current);
       co_return Result::Success({{resource.target, resource.expected, invocation.phase == kit::ToolAccessPhase::Prepare
@@ -922,7 +922,7 @@ kit::ToolResourceResolver PresentationResources(PresentationFiles files,
     }
     auto export_to = ReadExport(files, invocation.arguments);
     if (!export_to.Succeeded()) co_return Result::Failure(export_to.Error());
-    const auto& target = export_to.Value().target;
+    const auto& target = export_to->target;
     if (invocation.prepared_targets.size() != 1 || invocation.prepared_targets.front().target.value != target.Path()) {
       co_return Fail<std::vector<kit::ResourceAccess>>(kit::ErrorCode::PermissionDenied, "Export scope does not match its plan");
     }
@@ -952,15 +952,15 @@ kit::AgentResult<BasePackageMedia> ReadBasePackageMedia(File file, std::size_t s
   auto package = archive::ArchiveReader::Open(file, {.max_entries = 256, .max_output_bytes = 12 * 1024 * 1024});
   if (!package.Succeeded()) return Fail<BasePackageMedia>(kit::ErrorCode::InvalidState, "Could not open previous PPTX version");
   BasePackageMedia media;
-  if (auto shot = package.Value().ReadEntry(screenshot_entry); shot.Succeeded()) {
+  if (auto shot = package->ReadEntry(screenshot_entry); shot.Succeeded()) {
     try {
       media.screenshot = ImageAsset::FromEncoded(std::move(shot).Value());
     } catch (const std::exception&) {}
   }
   for (std::size_t i = 0; i < slide_count; ++i) {
     const auto base = "ppt/media/slide-" + std::to_string(i + 1);
-    auto pic = package.Value().ReadEntry(base + ".jpg");
-    if (!pic.Succeeded()) pic = package.Value().ReadEntry(base + ".png");
+    auto pic = package->ReadEntry(base + ".jpg");
+    if (!pic.Succeeded()) pic = package->ReadEntry(base + ".png");
     if (!pic.Succeeded()) continue;
     try {
       media.illustrations.emplace(i, ImageAsset::FromEncoded(std::move(pic).Value()));
@@ -978,7 +978,7 @@ kit::AgentResult<void> RegisterPresentationTools(
         auto outline = ReadPresentationOutline(request.arguments);
         if (!outline.Succeeded()) co_return kit::AgentResult<kit::PreparedChange>::Failure(outline.Error());
         co_return kit::AgentResult<kit::PreparedChange>::Success({
-            .preview = {.title = "Generate presentation", .summary = outline.Value().title},
+            .preview = {.title = "Generate presentation", .summary = outline->title},
             .inputs = std::move(context.sources),
             .execution_data = std::move(request.arguments), .undo_support = kit::UndoSupport::None});
       },
@@ -1004,15 +1004,15 @@ kit::AgentResult<void> RegisterPresentationTools(
           kit::ArtifactRef candidate{{*id_str}, static_cast<kit::Revision>(*ver_num)};
           auto record = co_await owner->Artifacts().ReadAsync(candidate);
           if (!record.Succeeded()) co_return Result::Failure(record.Error());
-          if (record.Value().metadata.type != PresentationArtifactType || !Handle(candidate))
+          if (record->metadata.type != PresentationArtifactType || !Handle(candidate))
             co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::PermissionDenied, "Base presentation is unavailable");
           base_ref = candidate;
           const auto base_file = PptxFile(files, *Handle(candidate));
           if (auto base_media = co_await ReadPackageAsync(ReadBasePackageMedia, base_file,
-                  std::max<std::size_t>(outline.Value().slides.size(), 30));
+                  std::max<std::size_t>(outline->slides.size(), 30));
               base_media.Succeeded()) {
-            screenshot = std::move(base_media.Value().screenshot);
-            reused_illustrations = std::move(base_media.Value().illustrations);
+            screenshot = std::move(base_media->screenshot);
+            reused_illustrations = std::move(base_media->illustrations);
           }
         }
 
@@ -1042,9 +1042,9 @@ kit::AgentResult<void> RegisterPresentationTools(
           else slide.layout = SlideLayout::List;
           slide.media = "";
         };
-        for (std::size_t page = 0; page < outline.Value().slides.size(); ++page) {
-          auto& slide = outline.Value().slides[page];
-          const auto layout = ResolveSlideLayout(outline.Value(), page, screenshot && page + 1 == outline.Value().slides.size());
+        for (std::size_t page = 0; page < outline->slides.size(); ++page) {
+          auto& slide = outline->slides[page];
+          const auto layout = ResolveSlideLayout(outline.Value(), page, screenshot && page + 1 == outline->slides.size());
           if (layout != SlideLayout::Image) continue;
           if (slide.media && slide.media->starts_with("embedded")) {
             std::size_t source_page = page;
@@ -1061,7 +1061,7 @@ kit::AgentResult<void> RegisterPresentationTools(
             }
           }
           if (!image_warning.empty()) {
-            fallback_image_slide(slide, page, outline.Value().slides.size());
+            fallback_image_slide(slide, page, outline->slides.size());
             continue;
           }
           if (!slide.media || slide.media->empty())
@@ -1069,13 +1069,13 @@ kit::AgentResult<void> RegisterPresentationTools(
           if (!model) {
             if (!image_provider) {
               image_warning = "Presentation image model is not configured";
-              fallback_image_slide(slide, page, outline.Value().slides.size());
+              fallback_image_slide(slide, page, outline->slides.size());
               continue;
             }
             auto configured = co_await image_provider();
             if (!configured.Succeeded()) {
               image_warning = configured.Error().message;
-              fallback_image_slide(slide, page, outline.Value().slides.size());
+              fallback_image_slide(slide, page, outline->slides.size());
               continue;
             }
             model = std::move(configured).Value();
@@ -1083,12 +1083,12 @@ kit::AgentResult<void> RegisterPresentationTools(
           static_cast<void>(context.ReportProgress("Generating illustration for slide " + std::to_string(page + 1)));
           auto image = co_await GeneratePresentationImage(*model, *slide.media + "\n" +
               PresentationImageDirection(outline.Value()),
-              page + 1 != outline.Value().slides.size() || page == 0, context.StopToken());
+              page + 1 != outline->slides.size() || page == 0, context.StopToken());
           if (!image.Succeeded()) {
             if (context.StopToken().stop_requested() || image.Error().code == kit::ErrorCode::AlreadyClosed)
               co_return Result::Failure(image.Error());
             image_warning = image.Error().message;
-            fallback_image_slide(slide, page, outline.Value().slides.size());
+            fallback_image_slide(slide, page, outline->slides.size());
             continue;
           }
           illustrations.emplace(page, std::move(image).Value());
@@ -1131,25 +1131,25 @@ kit::AgentResult<void> RegisterPresentationTools(
         auto info = co_await destination.StatAsync();
         if (!info.Succeeded()) co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::ProviderFailure, "Staged PPTX metadata is unavailable");
         kit::ArtifactDraft draft{.id = artifact_id, .expected_latest = expected_latest, .type = "presentation/pptx",
-                                 .name = outline.Value().title + ".pptx", .storage_handle = storage_handle, .size_bytes = info.Value().size};
-        for (std::size_t i = 0; i < outline.Value().slides.size(); ++i) {
+                                 .name = outline->title + ".pptx", .storage_handle = storage_handle, .size_bytes = info->size};
+        for (std::size_t i = 0; i < outline->slides.size(); ++i) {
           const kit::PartId slide{"slide-" + std::to_string(i + 1)};
-          draft.parts.push_back({slide, outline.Value().slides[i].title});
+          draft.parts.push_back({slide, outline->slides[i].title});
           for (const auto& input : call.change.inputs) {
             const auto report = std::ranges::find_if(imported_summaries, [&](const auto& summary) { return summary.first == input; });
-            const auto& bullets = outline.Value().slides[i].bullets;
+            const auto& bullets = outline->slides[i].bullets;
             if (report != imported_summaries.end() && std::ranges::find(bullets, report->second) == bullets.end()) continue;
             const auto* ref = std::get_if<kit::ArtifactRef>(&input.source);
-            if (!ref || !IsVerificationScreenshot(*ref) || i + 1 == outline.Value().slides.size()) {
+            if (!ref || !IsVerificationScreenshot(*ref) || i + 1 == outline->slides.size()) {
               draft.dependencies.push_back({slide, input});
             }
           }
         }
         if (includes_screenshot)
-          draft.parts.push_back({PresentationScreenshotPart(outline.Value().slides.size()), std::string(PresentationScreenshotLabel)});
+          draft.parts.push_back({PresentationScreenshotPart(outline->slides.size()), std::string(PresentationScreenshotLabel)});
         auto preview = WritePresentationOutline(outline.Value());
-        if (outline.Value().custom_palette.has_value() || outline.Value().theme.has_value() ||
-            std::ranges::any_of(outline.Value().slides, [](const auto& slide) {
+        if (outline->custom_palette.has_value() || outline->theme.has_value() ||
+            std::ranges::any_of(outline->slides, [](const auto& slide) {
               return slide.layout && UsesSlideScene(*slide.layout, slide);
             })) {
           auto read = co_await ReadPackageAsync(ReadStagedSlides, destination, std::vector<kit::PartId>{});
@@ -1157,7 +1157,7 @@ kit::AgentResult<void> RegisterPresentationTools(
             static_cast<void>(co_await destination.DeleteAsync());
             co_return Result::Failure(read.Error());
           }
-          preview = WritePresentationOutline(read.Value().outline);
+          preview = WritePresentationOutline(read->outline);
         }
         kit::ToolExecutionResult result{.outcome = kit::ToolOutcome::Succeeded, .model_value = std::move(preview)};
         auto staged_note = "Staged " + draft.name;
@@ -1179,32 +1179,32 @@ kit::AgentResult<void> RegisterPresentationTools(
         if (!export_to.Succeeded()) co_return Result::Failure(export_to.Error());
         auto owner = weak.lock();
         if (!owner) co_return Fail<kit::PreparedChange>(kit::ErrorCode::RuntimeClosed, "Agent runtime closed");
-        auto source = co_await owner->Artifacts().ReadAsync(export_to.Value().source);
+        auto source = co_await owner->Artifacts().ReadAsync(export_to->source);
         if (!source.Succeeded()) co_return Result::Failure(source.Error());
         const bool explicitly_selected = std::ranges::any_of(context.sources, [&](const auto& input) {
-          return input.source == kit::SourceRef{export_to.Value().source} && input.parts.empty() && !input.text_range;
+          return input.source == kit::SourceRef{export_to->source} && input.parts.empty() && !input.text_range;
         });
         const auto& action = context.artifact_action;
-        const bool from_review = action && action->action == ExportStagedPresentation && action->artifact == export_to.Value().source &&
+        const bool from_review = action && action->action == ExportStagedPresentation && action->artifact == export_to->source &&
             action->payload == *Field(std::get<JsonValue::Object>(request.arguments.value), "file_name");
-        if (source.Value().metadata.type != "presentation/pptx" || source.Value().session != context.actor.session ||
-            (source.Value().run != context.actor.run && !explicitly_selected && !from_review)) {
+        if (source->metadata.type != "presentation/pptx" || source->session != context.actor.session ||
+            (source->run != context.actor.run && !explicitly_selected && !from_review)) {
           co_return Fail<kit::PreparedChange>(kit::ErrorCode::PermissionDenied, "Choose a staged version in this conversation");
         }
-        auto existed = co_await export_to.Value().target.StatAsync();
+        auto existed = co_await export_to->target.StatAsync();
         if (existed.Succeeded()) co_return Fail<kit::PreparedChange>(kit::ErrorCode::Conflict, "Export target already exists");
         if (existed.Error().code != IoErrorCode::NotFound) {
           co_return Fail<kit::PreparedChange>(kit::ErrorCode::ProviderFailure, "Export target could not be checked");
         }
-        std::vector<kit::SourceSlice> inputs{{export_to.Value().source}};
-        for (const auto& dependency : source.Value().dependencies) {
+        std::vector<kit::SourceSlice> inputs{{export_to->source}};
+        for (const auto& dependency : source->dependencies) {
           if (std::ranges::find(inputs, dependency.input) == inputs.end()) inputs.push_back(dependency.input);
         }
         co_return Result::Success({.preview = {.title = "Export PowerPoint",
-            .summary = source.Value().metadata.name + " (version " +
-                std::to_string(export_to.Value().source.version) + ")",
-            .artifacts = {export_to.Value().source}},
-            .targets = {{{export_to.Value().target.Path()}, {}}}, .inputs = std::move(inputs),
+            .summary = source->metadata.name + " (version " +
+                std::to_string(export_to->source.version) + ")",
+            .artifacts = {export_to->source}},
+            .targets = {{{export_to->target.Path()}, {}}}, .inputs = std::move(inputs),
             .execution_data = std::move(request.arguments), .undo_support = kit::UndoSupport::None});
       },
       .execute = [files, weak = std::weak_ptr<kit::AgentRuntime>(runtime)](
@@ -1212,28 +1212,28 @@ kit::AgentResult<void> RegisterPresentationTools(
         auto export_to = ReadExport(files, call.change.execution_data);
         if (!export_to.Succeeded()) co_return kit::AgentResult<kit::ToolExecutionResult>::Failure(export_to.Error());
         const auto grants = context.Resources();
-        const auto& destination = export_to.Value().target;
+        const auto& destination = export_to->target;
         if (grants.size() != 1 || grants.front().mode != kit::ResourceAccessMode::Write ||
             grants.front().resource.value != destination.Path()) {
           co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::PermissionDenied, "Export target was not granted");
         }
         auto owner = weak.lock();
         if (!owner) co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::RuntimeClosed, "Agent runtime closed");
-        auto allowed = co_await owner->Artifacts().ReadAsync(export_to.Value().source);
+        auto allowed = co_await owner->Artifacts().ReadAsync(export_to->source);
         if (!allowed.Succeeded()) {
           co_return kit::AgentResult<kit::ToolExecutionResult>::Success(
               {.outcome = kit::ToolOutcome::Failed, .reason = allowed.Error()});
         }
-        auto source = co_await ReadPresentationBytes(owner, export_to.Value().source);
+        auto source = co_await ReadPresentationBytes(owner, export_to->source);
         if (!source.Succeeded())
           co_return kit::AgentResult<kit::ToolExecutionResult>::Success(
               {.outcome = kit::ToolOutcome::Failed, .reason = source.Error()});
 #ifdef __EMSCRIPTEN__
         co_return co_await ExportBrowserPresentation(files, std::move(source).Value(), destination,
-                                                     export_to.Value().source, context.StopToken());
+                                                     export_to->source, context.StopToken());
 #else
         co_return co_await RunWorker(CopyPresentation, std::move(source).Value(), destination,
-                                     export_to.Value().source, context.StopToken());
+                                     export_to->source, context.StopToken());
 #endif
       }});
   if (!export_tool.Succeeded()) return export_tool;
@@ -1249,7 +1249,7 @@ kit::AgentResult<void> RegisterPresentationTools(
         if (!owner) co_return Fail<kit::SendInput>(kit::ErrorCode::RuntimeClosed, "Agent runtime closed");
         auto source = co_await owner->Artifacts().ReadAsync(context.artifact);
         if (!source.Succeeded()) co_return Result::Failure(source.Error());
-        if (source.Value().session != context.session)
+        if (source->session != context.session)
           co_return Fail<kit::SendInput>(kit::ErrorCode::PermissionDenied, "Open the conversation that owns this presentation to export it");
         auto opened = co_await owner->Sessions().OpenAsync(context.session);
         if (!opened.Succeeded()) co_return Result::Failure(opened.Error());
@@ -1267,7 +1267,7 @@ kit::AgentResult<void> RegisterPresentationTools(
     if (!owner) co_return Fail<void>(kit::ErrorCode::RuntimeClosed, "Agent runtime closed");
     auto source = co_await owner->Artifacts().ReadAsync(context.artifact);
     if (!source.Succeeded()) co_return kit::AgentResult<void>::Failure(source.Error());
-    if (source.Value().session != context.session)
+    if (source->session != context.session)
       co_return Fail<void>(kit::ErrorCode::PermissionDenied, "Open the conversation that owns this presentation");
     auto opened = co_await owner->Sessions().OpenAsync(context.session);
     if (!opened.Succeeded()) co_return kit::AgentResult<void>::Failure(opened.Error());

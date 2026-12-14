@@ -57,7 +57,7 @@ kit::Async<kit::TaskUpdated> PriorTask(kit::RunContext run, const kit::CommandId
   using Result = kit::AgentResult<kit::TaskUpdated>;
   auto receipt = co_await run.Commands().ReadAsync(id);
   if (!receipt.Succeeded()) co_return Result::Failure(receipt.Error());
-  const auto& result = receipt.Value().result;
+  const auto& result = receipt->result;
   if (!result || !std::holds_alternative<kit::TaskUpdated>(*result)) {
     co_return Fail<kit::TaskUpdated>(kit::ErrorCode::Conflict, "The command is not a task receipt");
   }
@@ -75,14 +75,14 @@ kit::Async<kit::ProjectTaskId> EnsureTask(kit::RunContext run, kit::ProjectId pr
     auto board = co_await run.Projects().ReadAsync(project);
     if (!board.Succeeded()) co_return Result::Failure(board.Error());
     const auto is_stage = [&](const auto& task) { return task.spec.goal == goal.id && task.spec.title == stage.name; };
-    const auto existing = std::ranges::find_if(board.Value().tasks, is_stage);
-    if (existing == board.Value().tasks.end()) {
+    const auto existing = std::ranges::find_if(board->tasks, is_stage);
+    if (existing == board->tasks.end()) {
       auto created = co_await run.Projects().UpdateTaskAsync(project, Key(run, stage.name, "task"),
-          kit::CreateTask{board.Value().revision, spec});
+          kit::CreateTask{board->revision, spec});
       if (!created.Succeeded()) co_return Result::Failure(created.Error());
-      co_return Result::Success(std::get<kit::TaskUpdated>(created.Value().outcome).task);
+      co_return Result::Success(std::get<kit::TaskUpdated>(created->outcome).task);
     }
-    if (std::find_if(std::next(existing), board.Value().tasks.end(), is_stage) != board.Value().tasks.end()) {
+    if (std::find_if(std::next(existing), board->tasks.end(), is_stage) != board->tasks.end()) {
       co_return Fail<kit::ProjectTaskId>(kit::ErrorCode::Conflict, "Multiple tasks have the same release stage");
     }
     if (existing->spec == spec) co_return Result::Success(existing->id);
@@ -92,7 +92,7 @@ kit::Async<kit::ProjectTaskId> EnsureTask(kit::RunContext run, kit::ProjectId pr
       continue;
     }
     auto edited = co_await run.Projects().UpdateTaskAsync(project, Key(run, stage.name, "revise"),
-        kit::ChangeTask{existing->id, existing->revision, kit::EditTask{spec, board.Value().revision}});
+        kit::ChangeTask{existing->id, existing->revision, kit::EditTask{spec, board->revision}});
     if (!edited.Succeeded()) co_return Result::Failure(edited.Error());
     co_return Result::Success(existing->id);
   }
@@ -119,9 +119,9 @@ kit::Async<std::vector<kit::ArtifactRef>> ExecuteStage(kit::RunContext run, kit:
     if (claimed.Error().code != kit::ErrorCode::NotFound) co_return Result::Failure(claimed.Error());
     auto current = co_await FindProjectTask(run, project, task);
     if (!current.Succeeded()) co_return Result::Failure(current.Error());
-    if (current.Value().outcome) co_return StageOutputs(*current.Value().outcome, stage);
-    if (current.Value().state == kit::ProjectTaskState::Running && current.Value().attempt) {
-      auto settled = co_await run.Projects().WaitForTaskAsync({project, task, *current.Value().attempt});
+    if (current->outcome) co_return StageOutputs(*current->outcome, stage);
+    if (current->state == kit::ProjectTaskState::Running && current->attempt) {
+      auto settled = co_await run.Projects().WaitForTaskAsync({project, task, *current->attempt});
       if (!settled.Succeeded()) co_return Result::Failure(settled.Error());
       co_return StageOutputs(settled.Value(), stage);
     }
@@ -130,7 +130,7 @@ kit::Async<std::vector<kit::ArtifactRef>> ExecuteStage(kit::RunContext run, kit:
     auto created = co_await run.Sessions().CreateAsync(Key(run, stage.name, "conversation"), {
         .options = {.agent = stage.agent, .project = project, .workspace = workspace, .title = stage.name}});
     if (!created.Succeeded()) co_return Result::Failure(created.Error());
-    const auto* session = std::get_if<kit::SessionCreated>(&created.Value().outcome);
+    const auto* session = std::get_if<kit::SessionCreated>(&created->outcome);
     if (!session) co_return Fail<std::vector<kit::ArtifactRef>>(kit::ErrorCode::PermissionDenied, "The release session needs approval");
     existing = session->session;
   }
@@ -139,24 +139,24 @@ kit::Async<std::vector<kit::ArtifactRef>> ExecuteStage(kit::RunContext run, kit:
     auto current = co_await FindProjectTask(run, project, task);
     if (!current.Succeeded()) co_return Result::Failure(current.Error());
     auto taken = co_await run.Projects().UpdateTaskAsync(project, claim,
-        kit::ChangeTask{task, current.Value().revision, kit::ClaimTask{*existing}});
+        kit::ChangeTask{task, current->revision, kit::ClaimTask{*existing}});
     if (!taken.Succeeded()) co_return Result::Failure(taken.Error());
-    claimed = kit::AgentResult<kit::TaskUpdated>::Success(std::get<kit::TaskUpdated>(taken.Value().outcome));
+    claimed = kit::AgentResult<kit::TaskUpdated>::Success(std::get<kit::TaskUpdated>(taken->outcome));
   }
-  if (!claimed.Value().attempt) co_return Fail<std::vector<kit::ArtifactRef>>(kit::ErrorCode::Conflict, "The release task has no claim");
+  if (!claimed->attempt) co_return Fail<std::vector<kit::ArtifactRef>>(kit::ErrorCode::Conflict, "The release task has no claim");
 
   auto sent = co_await run.Collaboration().SendMessageAsync(Key(run, stage.name, "dispatch"),
       {.to = *existing, .body = kit::WorkRequest{.input = stage.input, .request_start = true,
           .reply = kit::ReplyExpectation{.artifact_types = stage.output},
-          .task = kit::TaskExecutionRef{project, task, *claimed.Value().attempt},
+          .task = kit::TaskExecutionRef{project, task, *claimed->attempt},
           .cancel_on_goal_revision = stage.replace_on_revision}});
   if (!sent.Succeeded()) co_return Result::Failure(sent.Error());
-  const auto* request = std::get_if<kit::MessageAccepted>(&sent.Value().outcome);
+  const auto* request = std::get_if<kit::MessageAccepted>(&sent->outcome);
   if (!request) co_return Fail<std::vector<kit::ArtifactRef>>(kit::ErrorCode::PermissionDenied, "Release work is waiting for authorization");
   auto answer = co_await run.Collaboration().WaitForReplyAsync(request->message);
   if (!answer.Succeeded()) co_return Result::Failure(answer.Error());
-  const auto& reply = answer.Value().reply;
-  if (answer.Value().end != kit::ReplyEnd::Received || !reply || reply->status != kit::ReplyStatus::Succeeded) {
+  const auto& reply = answer->reply;
+  if (answer->end != kit::ReplyEnd::Received || !reply || reply->status != kit::ReplyStatus::Succeeded) {
     co_return Fail<std::vector<kit::ArtifactRef>>(kit::ErrorCode::InvalidState,
         stage.name + ": " + (reply ? reply->summary : "The assigned assistant did not deliver a result"));
   }
@@ -262,7 +262,7 @@ kit::Async<kit::RunCompletion> RunWorkspaceRelease(kit::RunContext run, kit::Goa
   }
   std::vector<kit::ArtifactRef> artifacts;
   for (const auto& source : sources) artifacts.push_back(Decode(source));
-  artifacts.insert(artifacts.end(), exported.Value().begin(), exported.Value().end());
+  artifacts.insert(artifacts.end(), exported->begin(), exported->end());
   auto view = co_await run.Goals().ReadAsync();
   if (!view.Succeeded()) co_return Completion::Failure(view.Error());
   if (!view.Value() || view.Value()->ref != goal) {
@@ -322,8 +322,8 @@ kit::Async<kit::VerificationResult> VerifyWorkspaceRelease(std::shared_ptr<kit::
   }
   auto verified = co_await runtime->Artifacts().PreviewAsync(report->second.metadata.ref);
   if (!verified.Succeeded()) co_return Result::Failure(verified.Error());
-  const auto* result = verified.Value().structured
-      ? std::get_if<JsonValue::Object>(&verified.Value().structured->value) : nullptr;
+  const auto* result = verified->structured
+      ? std::get_if<JsonValue::Object>(&verified->structured->value) : nullptr;
   if (!result || !result->contains("exit_code") || result->at("exit_code") != JsonValue{std::int64_t{0}}) {
     co_return reject("The workspace tests did not pass");
   }
@@ -333,12 +333,12 @@ kit::Async<kit::VerificationResult> VerifyWorkspaceRelease(std::shared_ptr<kit::
   auto implementation = co_await runtime->Artifacts().PreviewAsync(code->second.metadata.ref);
   if (!implementation.Succeeded()) co_return Result::Failure(implementation.Error());
   const auto workspace = workspaces->Find({Read(request.conditions, "workspace")});
-  if (!workspace || !implementation.Value().structured || !result->contains("implementation") ||
-      *implementation.Value().structured != result->at("implementation")) {
+  if (!workspace || !implementation->structured || !result->contains("implementation") ||
+      *implementation->structured != result->at("implementation")) {
     co_return reject("The test report does not match the implemented workspace version");
   }
   auto current = co_await huxerui::RunWorker(VerifyWorkspaceVersions, huxerui::File(workspace->root.u8string()),
-      *implementation.Value().structured);
+      *implementation->structured);
   if (!current.Succeeded()) co_return Result::Failure(current.Error());
   auto conversation = co_await runtime->Sessions().OpenAsync(deck->second.session);
   if (!conversation.Succeeded()) co_return Result::Failure(conversation.Error());

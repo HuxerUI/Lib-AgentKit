@@ -194,7 +194,7 @@ Async<Receipt<TaskUpdated>> RuntimeState::UpdateProjectTask(ProjectId id, Comman
       if (!valid.Succeeded()) co_return TaskResult::Failure(valid.Error());
       auto current = Actor(bound, Capability::ManageTask);
       if (!current.Succeeded()) co_return TaskResult::Failure(current.Error());
-      if (current.Value().principal != actor.Value().principal) {
+      if (current->principal != actor->principal) {
         co_return Fail<Receipt<TaskUpdated>>(ErrorCode::PermissionDenied, "The acting principal changed");
       }
       replay = ReplayProject<TaskUpdated>(actor.Value(), id, command, key);
@@ -304,7 +304,7 @@ Async<Receipt<TaskUpdated>> RuntimeState::UpdateProjectTask(ProjectId id, Comman
       auto accepted = co_await options.verify({id, upstream.claimant, upstream.outcome->execution,
           upstream.revision, upstream.spec.completion_conditions, std::move(partial), {}});
       if (!accepted.Succeeded()) co_return TaskResult::Failure(accepted.Error());
-      if (accepted.Value().status != VerificationStatus::Passed) {
+      if (accepted->status != VerificationStatus::Passed) {
         co_return Fail<Receipt<TaskUpdated>>(ErrorCode::Conflict, "Partial upstream output was not accepted");
       }
     }
@@ -334,7 +334,7 @@ Async<Receipt<TaskUpdated>> RuntimeState::UpdateProjectTask(ProjectId id, Comman
       co_return Fail<Receipt<TaskUpdated>>(ErrorCode::Conflict, "The task belongs to a different goal definition");
     }
     agent_revision = start_session->summary.binding_revision;
-    auto fixed = co_await ResolveStart(*start_session, actor.Value().principal, {});
+    auto fixed = co_await ResolveStart(*start_session, actor->principal, {});
     if (!fixed.Succeeded()) co_return TaskResult::Failure(fixed.Error());
     binding = fixed.Value();
     auto valid = co_await ValidateProjectSources(id, actor.Value(), task.resolved_inputs);
@@ -369,10 +369,10 @@ Async<Receipt<TaskUpdated>> RuntimeState::UpdateProjectTask(ProjectId id, Comman
         auto verified = co_await options.verify({id, task.claimant, TaskExecutionRef{id, task.id, attempt},
             task.revision, task.spec.completion_conditions, complete->evidence, runs.at(*task.run).stop.get_token()});
         if (!verified.Succeeded()) co_return TaskResult::Failure(verified.Error());
-        if (verified.Value().status != VerificationStatus::Passed) {
-          co_return Fail<Receipt<TaskUpdated>>(ErrorCode::InvalidState, verified.Value().reason);
+        if (verified->status != VerificationStatus::Passed) {
+          co_return Fail<Receipt<TaskUpdated>>(ErrorCode::InvalidState, verified->reason);
         }
-        valid = co_await ValidateProjectSources(id, actor.Value(), verified.Value().verified);
+        valid = co_await ValidateProjectSources(id, actor.Value(), verified->verified);
         if (!valid.Succeeded()) co_return TaskResult::Failure(valid.Error());
       } else if (!std::holds_alternative<std::nullptr_t>(task.spec.completion_conditions.value)) {
         co_return Fail<Receipt<TaskUpdated>>(ErrorCode::Unsupported, "Task conditions require a host verifier");
@@ -397,7 +397,7 @@ Async<Receipt<TaskUpdated>> RuntimeState::UpdateProjectTask(ProjectId id, Comman
 
   auto current = Actor(bound, Capability::ManageTask);
   if (!current.Succeeded()) co_return TaskResult::Failure(current.Error());
-  if (current.Value().principal != actor.Value().principal) co_return Fail<Receipt<TaskUpdated>>(ErrorCode::PermissionDenied, "The acting principal changed");
+  if (current->principal != actor->principal) co_return Fail<Receipt<TaskUpdated>>(ErrorCode::PermissionDenied, "The acting principal changed");
   replay = ReplayProject<TaskUpdated>(actor.Value(), id, command, key);
   if (!replay.Succeeded()) co_return TaskResult::Failure(replay.Error());
   if (replay.Value()) co_return co_await ReplayReceipt(TaskResult::Success(*replay.Value()));
@@ -421,7 +421,7 @@ Async<Receipt<TaskUpdated>> RuntimeState::UpdateProjectTask(ProjectId id, Comman
     }
     auto input = task.spec.input;
     input.context = task.resolved_inputs;
-    running = &RecordRun(*start_session, actor.Value().principal, std::move(input), *binding, RunTrigger::ProjectTask);
+    running = &RecordRun(*start_session, actor->principal, std::move(input), *binding, RunTrigger::ProjectTask);
     running->view.task = TaskExecutionRef{id, task.id, *task.attempt};
     goal_home = AttachGoalRun(*running, task.attempt_goal);
     task.run = running->view.id;
@@ -477,7 +477,7 @@ Async<ProjectTaskSnapshot> RuntimeState::ResolveWorkTask(const SessionData& targ
   if (target.summary.project != execution.project) co_return Fail<ProjectTaskSnapshot>(ErrorCode::PermissionDenied, "Work task belongs to another project");
   auto authorized = co_await ProjectAccess(execution.project, actor.run, Capability::ManageTask);
   if (!authorized.Succeeded()) co_return Result::Failure(authorized.Error());
-  if (authorized.Value().principal != actor.principal) co_return Fail<ProjectTaskSnapshot>(ErrorCode::PermissionDenied, "The acting principal changed");
+  if (authorized->principal != actor.principal) co_return Fail<ProjectTaskSnapshot>(ErrorCode::PermissionDenied, "The acting principal changed");
   auto request = ProjectPolicy(actor, execution.project, Capability::ManageTask);
   request.target.task = execution.task;
   request.target.session = target.summary.id;

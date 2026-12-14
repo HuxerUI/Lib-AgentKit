@@ -157,7 +157,7 @@ Async<ToolResult> PublishToolResult(RuntimeState& runtime, const ToolInvocation&
       invocation.actor, invocation.reverts.has_value());
   if (!published.Succeeded()) co_return publication_failed(published.Error());
   output.published_artifacts = std::move(published).Value();
-  if (!publication_effects.Value().empty()) {
+  if (!publication_effects->empty()) {
     auto& effects = publication_effects.Value();
     std::ranges::move(effects, std::back_inserter(output.effects));
     tool().effects = output.effects;
@@ -207,7 +207,7 @@ Task<std::optional<ToolReviewResult>> RuntimeState::ReviewTool(ToolAttempt& invo
         auto decision = co_await self->options.tool_reviewer->review(std::move(request));
         if (self->Now() >= deadline) {
           complete.Complete(ToolReviewResult{ToolReviewDecision::DeferToUser, "Tool review timed out"});
-        } else if (decision.Succeeded() && decision.Value().reason.size() <= 4096 && ValidUtf8(decision.Value().reason)) {
+        } else if (decision.Succeeded() && decision->reason.size() <= 4096 && ValidUtf8(decision->reason)) {
           complete.Complete(std::move(decision).Value());
         } else {
           complete.Complete(ToolReviewResult{ToolReviewDecision::DeferToUser, "Tool review did not return a valid decision"});
@@ -393,10 +393,10 @@ Async<ToolResult> RuntimeState::ExecuteTool(RunId id, ToolRef ref, ToolRequest r
   if (!current()) co_return stale();
   if (sources_changed()) co_return stale_sources();
   if (!decision.Succeeded()) co_return failure(ToolCallState::Denied, decision.Error());
-  if (decision.Value().decision == AccessDecision::Deny) {
-    co_return failure(ToolCallState::Denied, Error(ErrorCode::PermissionDenied, decision.Value().reason));
+  if (decision->decision == AccessDecision::Deny) {
+    co_return failure(ToolCallState::Denied, Error(ErrorCode::PermissionDenied, decision->reason));
   }
-  const auto initial_decision = decision.Value().decision;
+  const auto initial_decision = decision->decision;
   bool ask_user = tool_approval.has_value() || initial_decision == AccessDecision::RequireConfirmation;
   std::optional<Revision> reviewed_access;
   const auto& reviewer = options.tool_reviewer;
@@ -474,8 +474,8 @@ Async<ToolResult> RuntimeState::ExecuteTool(RunId id, ToolRef ref, ToolRequest r
         decision_epoch = access_revision;
         decision = co_await DecideToolExecution(policy_for(Capability::ExecuteTool, plan.plan));
         if (!decision.Succeeded()) co_return failure(ToolCallState::Denied, decision.Error());
-        if (decision.Value().decision == AccessDecision::Deny) {
-          co_return failure(ToolCallState::Denied, Error(ErrorCode::PermissionDenied, decision.Value().reason));
+        if (decision->decision == AccessDecision::Deny) {
+          co_return failure(ToolCallState::Denied, Error(ErrorCode::PermissionDenied, decision->reason));
         }
         if (decision_epoch != access_revision) continue;
       }
@@ -500,9 +500,9 @@ Async<ToolResult> RuntimeState::ExecuteTool(RunId id, ToolRef ref, ToolRequest r
       if (!current()) co_return stale();
       if (sources_changed()) co_return stale_sources();
       if (!answer.Succeeded()) co_return failure(ToolCallState::Failed, answer.Error());
-      if (answer.Value().state != InteractionState::Approved) {
+      if (answer->state != InteractionState::Approved) {
         co_return failure(ToolCallState::Denied, Error(
-            answer.Value().state == InteractionState::Expired ? ErrorCode::DeadlineExceeded : ErrorCode::PermissionDenied,
+            answer->state == InteractionState::Expired ? ErrorCode::DeadlineExceeded : ErrorCode::PermissionDenied,
             "Tool approval was not granted"));
       }
       approved_by_user = true;
@@ -557,16 +557,16 @@ Async<ToolResult> RuntimeState::ExecuteTool(RunId id, ToolRef ref, ToolRequest r
     if (stopping()) co_return stopped();
     if (!run.pending_steers.empty()) co_return changed();
     if (!decision.Succeeded()) co_return failure(ToolCallState::Denied, decision.Error());
-    if (decision.Value().decision == AccessDecision::Deny) {
-      co_return failure(ToolCallState::Denied, Error(ErrorCode::PermissionDenied, decision.Value().reason));
+    if (decision->decision == AccessDecision::Deny) {
+      co_return failure(ToolCallState::Denied, Error(ErrorCode::PermissionDenied, decision->reason));
     }
     if (execution_epoch != access_revision) continue;
-    if (reviewed_access && (*reviewed_access != execution_epoch || decision.Value().decision != AccessDecision::AllowReview)) {
+    if (reviewed_access && (*reviewed_access != execution_epoch || decision->decision != AccessDecision::AllowReview)) {
       invalidate_review("The reviewed plan requires a fresh approval");
       reviewed_access.reset();
       ask_user = true;
     }
-    if (!approved_by_user && !reviewed_access && (ask_user || decision.Value().decision != AccessDecision::Allow)) {
+    if (!approved_by_user && !reviewed_access && (ask_user || decision->decision != AccessDecision::Allow)) {
       if (admitted) {
         turn->Release(call_id);
         admitted = false;

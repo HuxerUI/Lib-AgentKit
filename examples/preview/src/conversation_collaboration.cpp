@@ -48,11 +48,11 @@ kit::Async<void> Note(kit::RunContext run, std::string_view stage, std::string t
   auto started = co_await run.StartToolAsync(Command(run, stage, index), {CollaborationActivity,
       DecodeJson(std::move(arguments))});
   if (!started.Succeeded()) co_return kit::AgentResult<void>::Failure(started.Error());
-  const auto* accepted = std::get_if<kit::ToolCallAccepted>(&started.Value().outcome);
+  const auto* accepted = std::get_if<kit::ToolCallAccepted>(&started->outcome);
   if (!accepted) co_return Fail<void>(kit::ErrorCode::InvalidState, "Could not record collaboration activity");
   auto result = co_await run.WaitForToolAsync(accepted->call);
   if (!result.Succeeded()) co_return kit::AgentResult<void>::Failure(result.Error());
-  if (result.Value().outcome != kit::ToolOutcome::Succeeded)
+  if (result->outcome != kit::ToolOutcome::Succeeded)
     co_return Fail<void>(kit::ErrorCode::InvalidState, "Could not record collaboration activity");
   co_return kit::AgentResult<void>::Success();
 }
@@ -64,7 +64,7 @@ kit::Async<kit::CommandProgress> AwaitOperation(kit::RunContext run, kit::Comman
   // The initial receipt retains the approval even after the command resolves.
   for (;;) {
     auto progress = co_await run.Commands().ReadAsync(command);
-    if (!progress.Succeeded() || progress.Value().state != kit::CommandState::Scheduled) co_return progress;
+    if (!progress.Succeeded() || progress->state != kit::CommandState::Scheduled) co_return progress;
     co_await Delay(std::chrono::milliseconds(50));
   }
 }
@@ -136,10 +136,10 @@ kit::Async<kit::RunCompletion> ReceiveWork(std::shared_ptr<kit::AgentRuntime> ho
   auto sent = co_await run.Collaboration().ReplyAsync(command, request,
       {kit::ReplyStatus::Succeeded, completion.summary, completion.structured, completion.artifacts});
   if (!sent.Succeeded()) co_return Completion::Failure(sent.Error());
-  if (const auto* approval = std::get_if<kit::PendingApproval>(&sent.Value().outcome)) {
+  if (const auto* approval = std::get_if<kit::PendingApproval>(&sent->outcome)) {
     auto result = co_await AwaitOperation(run, command, *approval);
     if (!result.Succeeded()) co_return Completion::Failure(result.Error());
-    if (result.Value().state != kit::CommandState::Applied)
+    if (result->state != kit::CommandState::Applied)
       co_return Fail<kit::RunCompletion>(kit::ErrorCode::PermissionDenied, "Collaboration reply was not approved");
   }
   co_return Completion::Success(std::move(completion));
@@ -273,7 +273,7 @@ kit::Async<std::optional<Json>> Plan(kit::RunContext run, kit::AgentId agent, co
   const auto source = std::ranges::find_if(sessions.Value(), [&](const auto& item) {
     return item.active_run == run.Id() && item.agent.id == agent;
   });
-  if (source == sessions.Value().end()) co_return Result::Success(std::nullopt);
+  if (source == sessions->end()) co_return Result::Success(std::nullopt);
   auto candidates = Candidates(navigation, workspaces, *source, sessions.Value(), input.text);
   if (!autonomous) {
     candidates.erase(std::remove_if(candidates.begin(), candidates.end(), [](const Json& item) {
@@ -301,9 +301,9 @@ kit::Async<std::optional<Json>> Plan(kit::RunContext run, kit::AgentId agent, co
       co_return Result::Success(std::nullopt);
     co_return Result::Failure(proposed.Error());
   }
-  if (!proposed.Value().structured) co_return Result::Success(std::nullopt);
+  if (!proposed->structured) co_return Result::Success(std::nullopt);
   Json state = Json::array();
-  const auto planned = EncodeJson(*proposed.Value().structured);
+  const auto planned = EncodeJson(*proposed->structured);
   for (const auto& task : planned.at("dispatches")) {
     const auto target = std::ranges::find_if(candidates, [&](const Json& item) { return item.at("session") == task.at("session"); });
     if (target == candidates.end() || target->at("ambiguous_name") == true) continue;
@@ -325,7 +325,7 @@ kit::Async<kit::RunCompletion> Answer(kit::RunContext run, bool tools, bool test
   if (tools) co_return co_await AnswerWithWorkspaceTools(run, tests_configured, true, std::move(instruction), false);
   auto answer = co_await run.CompleteAsync({.instruction = std::move(instruction)});
   if (!answer.Succeeded()) co_return Completion::Failure(answer.Error());
-  co_return Completion::Success({.summary = std::move(answer.Value().text), .artifacts = std::move(answer.Value().artifacts)});
+  co_return Completion::Success({.summary = std::move(answer->text), .artifacts = std::move(answer->artifacts)});
 }
 
 bool IsDeliverableSpecialist(const kit::AgentId& agent) {
@@ -363,12 +363,12 @@ kit::Async<kit::RunCompletion> Dispatch(kit::RunContext run, kit::RunInput input
           .input = {.text = item.at("task").get<std::string>()}, .request_start = true, .reply = kit::ReplyExpectation{}}});
       std::optional<kit::MessageAccepted> receipt;
       if (sent.Succeeded()) {
-        if (const auto* approval = std::get_if<kit::PendingApproval>(&sent.Value().outcome)) {
+        if (const auto* approval = std::get_if<kit::PendingApproval>(&sent->outcome)) {
           auto settled = co_await AwaitOperation(run, command, *approval);
-          if (settled.Succeeded() && settled.Value().result) {
-            if (const auto* message = std::get_if<kit::MessageAccepted>(&*settled.Value().result)) receipt = *message;
+          if (settled.Succeeded() && settled->result) {
+            if (const auto* message = std::get_if<kit::MessageAccepted>(&*settled->result)) receipt = *message;
           }
-        } else receipt = std::get<kit::MessageAccepted>(sent.Value().outcome);
+        } else receipt = std::get<kit::MessageAccepted>(sent->outcome);
       } else if (sent.Error().code == kit::ErrorCode::CommitUncertain) co_return Completion::Failure(sent.Error());
       if (receipt && receipt->delivery != kit::DeliveryState::Rejected) item["message"] = receipt->message.value;
       else item["outcome"] = sent.Succeeded() ? "Collaboration request was rejected" : sent.Error().message;
@@ -410,13 +410,13 @@ kit::Async<kit::RunCompletion> Dispatch(kit::RunContext run, kit::RunInput input
     const auto title = item.at("title").get<std::string>();
     if (!item.contains("outcome")) {
       auto outcome = co_await run.Collaboration().WaitForReplyAsync({item.at("message").get<std::string>()});
-      const bool received = outcome.Succeeded() && outcome.Value().end == kit::ReplyEnd::Received && outcome.Value().reply;
-      const bool withdrawn = outcome.Succeeded() && outcome.Value().end == kit::ReplyEnd::Withdrawn;
-      item["outcome"] = received ? outcome.Value().reply->summary :
+      const bool received = outcome.Succeeded() && outcome->end == kit::ReplyEnd::Received && outcome->reply;
+      const bool withdrawn = outcome.Succeeded() && outcome->end == kit::ReplyEnd::Withdrawn;
+      item["outcome"] = received ? outcome->reply->summary :
           withdrawn ? resources->GetString(strings::ui_collaboration_withdrawn) :
           outcome.Succeeded() ? "The receiving conversation did not return a reply" : outcome.Error().message;
       if (withdrawn) item["withdrawn"] = true;
-      item["succeeded"] = received && outcome.Value().reply->status == kit::ReplyStatus::Succeeded;
+      item["succeeded"] = received && outcome->reply->status == kit::ReplyStatus::Succeeded;
       auto saved = co_await SaveDispatch(run, state);
       if (!saved.Succeeded()) co_return Completion::Failure(saved.Error());
     }
@@ -464,7 +464,7 @@ kit::Async<kit::RunCompletion> Dispatch(kit::RunContext run, kit::RunInput input
   }
   if (result.Succeeded() && state.contains("local") && !state.at("local").contains("failure")) {
     for (const auto& ref : ReplyFromPayload(state.at("local")).artifacts)
-      if (std::ranges::find(result.Value().artifacts, ref) == result.Value().artifacts.end()) result.Value().artifacts.push_back(ref);
+      if (std::ranges::find(result->artifacts, ref) == result->artifacts.end()) result->artifacts.push_back(ref);
   }
   co_return result;
 }
@@ -482,15 +482,15 @@ kit::Async<kit::RunCompletion> RunConversation(std::weak_ptr<kit::AgentRuntime> 
     }
     auto answer = co_await run.CompleteAsync(std::move(request));
     if (!answer.Succeeded()) co_return Completion::Failure(answer.Error());
-    if (answer.Value().text.empty()) co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidState, "The model returned no answer");
-    co_return Completion::Success({.summary = std::move(answer.Value().text)});
+    if (answer->text.empty()) co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidState, "The model returned no answer");
+    co_return Completion::Success({.summary = std::move(answer->text)});
   }
   if (input.work_request && !input.task) {
     auto host = runtime.lock();
     if (!host) co_return Fail<kit::RunCompletion>(kit::ErrorCode::AlreadyClosed, "Conversation runtime closed");
     auto record = co_await host->Collaboration().ReadMessageAsync(*input.work_request);
     if (!record.Succeeded()) co_return Completion::Failure(record.Error());
-    if (IsOrdinaryWork(record.Value()) && record.Value().summary.target_run == run.Id())
+    if (IsOrdinaryWork(record.Value()) && record->summary.target_run == run.Id())
       co_return co_await ReceiveWork(std::move(host), run, std::move(input), std::move(workflow), std::move(resume), std::move(record).Value());
   }
   if (resume.checkpoint && resume.checkpoint->stage == DispatchStage) {
@@ -576,10 +576,10 @@ View CollaborationDispatchCard(const kit::CustomBlock& block, std::shared_ptr<ki
     auto subscription = std::make_shared<std::optional<kit::Subscription>>();
     auto task = tasks.Launch([runtime, owner, id, delivery, subscription]() -> Task<void> {
       auto record = co_await runtime->Collaboration().ReadMessageAsync(id);
-      if (!record.Succeeded() || record.Value().summary.from.session != owner) co_return;
-      delivery = record.Value().summary.delivery;
+      if (!record.Succeeded() || record->summary.from.session != owner) co_return;
+      delivery = record->summary.delivery;
       if (delivery.Get() != kit::DeliveryState::Queued) co_return;
-      auto target = co_await runtime->Sessions().OpenAsync(record.Value().summary.to);
+      auto target = co_await runtime->Sessions().OpenAsync(record->summary.to);
       if (!target.Succeeded()) { delivery = std::nullopt; co_return; }
       auto watched = co_await target.Value()->ObserveAsync([id, delivery](auto update) {
         if (!update.Succeeded()) { delivery = std::nullopt; return; }

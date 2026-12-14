@@ -305,8 +305,8 @@ kit::Async<kit::CommandProgress> WaitForCommand(const std::shared_ptr<kit::Agent
   for (int attempt = 0; attempt < 400; ++attempt) {
     auto progress = co_await runtime->Commands().ReadAsync(id);
     if (progress.Succeeded()) {
-      if (progress.Value().state == state && (!with_result || progress.Value().result)) co_return progress;
-      if (progress.Value().failure) co_return kit::AgentResult<kit::CommandProgress>::Failure(*progress.Value().failure);
+      if (progress->state == state && (!with_result || progress->result)) co_return progress;
+      if (progress->failure) co_return kit::AgentResult<kit::CommandProgress>::Failure(*progress->failure);
     }
     co_await huxerui::Delay(5ms);
   }

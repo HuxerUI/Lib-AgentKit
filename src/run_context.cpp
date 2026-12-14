@@ -70,7 +70,7 @@ Async<InteractionOutcome> RunContext::AskAsync(FormRequest form) {
   return [](RunContext context, FormRequest request) -> Async<InteractionOutcome> {
     auto result = co_await context.RequestInputAsync(NewCommandId(), std::move(request));
     if (!result.Succeeded()) co_return AgentResult<InteractionOutcome>::Failure(result.Error());
-    co_return co_await context.WaitForInputAsync(std::get<InputRequested>(result.Value().outcome).id);
+    co_return co_await context.WaitForInputAsync(std::get<InputRequested>(result->outcome).id);
   }(*this, std::move(form));
 }
 
@@ -96,7 +96,7 @@ Async<ToolResult> RunContext::CallToolAsync(ToolRequest request) {
   return [](RunContext context, ToolRequest value) -> Async<ToolResult> {
     auto call = co_await context.StartToolAsync(NewCommandId(), std::move(value));
     if (!call.Succeeded()) co_return AgentResult<ToolResult>::Failure(call.Error());
-    co_return co_await context.WaitForToolAsync(std::get<ToolCallAccepted>(call.Value().outcome).call);
+    co_return co_await context.WaitForToolAsync(std::get<ToolCallAccepted>(call->outcome).call);
   }(*this, std::move(request));
 }
 

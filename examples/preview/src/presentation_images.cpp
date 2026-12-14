@@ -66,9 +66,9 @@ huxerui::Task<std::optional<huxerui::Bytes>> ReadBoundedBody(
   while (!stop.stop_requested()) {
     auto chunk = co_await response.Body().ReadAsync(std::min<std::size_t>(64 * 1024, limit - bytes.size() + 1));
     if (!chunk.Succeeded()) co_return std::nullopt;
-    if (chunk.Value().empty()) co_return bytes;
-    if (chunk.Value().size() > limit - bytes.size()) co_return std::nullopt;
-    bytes.insert(bytes.end(), chunk.Value().begin(), chunk.Value().end());
+    if (chunk->empty()) co_return bytes;
+    if (chunk->size() > limit - bytes.size()) co_return std::nullopt;
+    bytes.insert(bytes.end(), chunk->begin(), chunk->end());
   }
   co_return std::nullopt;
 }
@@ -124,7 +124,7 @@ kit::Async<huxerui::ImageAsset> GeneratePresentationImage(const PresentationImag
     auto response = co_await http.SendAsync(std::move(request));
     if (stop.stop_requested()) co_return failed(kit::ErrorCode::AlreadyClosed, "Presentation illustration cancelled");
     if (!response.Succeeded()) co_return failed(kit::ErrorCode::ProviderFailure, "The image endpoint did not respond");
-    last_status = response.Value().StatusCode();
+    last_status = response->StatusCode();
     if (last_status != 200) {
       auto err_bytes = co_await ReadBoundedBody(response.Value(), max_error_bytes, stop);
       last_detail = err_bytes
@@ -155,7 +155,7 @@ kit::Async<huxerui::ImageAsset> GeneratePresentationImage(const PresentationImag
         auto fetched = co_await http.SendAsync({
             .url = image_url, .timeout = std::chrono::minutes(1), .max_response_bytes = max_response});
         if (stop.stop_requested()) co_return failed(kit::ErrorCode::AlreadyClosed, "Presentation illustration cancelled");
-        if (fetched.Succeeded() && fetched.Value().StatusCode() == 200) {
+        if (fetched.Succeeded() && fetched->StatusCode() == 200) {
           auto raw = co_await ReadBoundedBody(fetched.Value(), max_response, stop);
           if (raw) co_return Result::Success(ValidateDecodedImage(std::move(*raw)));
         }

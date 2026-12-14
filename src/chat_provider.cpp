@@ -362,7 +362,7 @@ private:
     const auto text = TrimWhitespace(structured_text_);
     const auto json = UnwrapJsonFence(text);
     auto parsed = ParseJson(json);
-    const auto* object = parsed.Succeeded() ? std::get_if<JsonValue::Object>(&parsed.Value().value) : nullptr;
+    const auto* object = parsed.Succeeded() ? std::get_if<JsonValue::Object>(&parsed->value) : nullptr;
     if (object && object->contains("answer") && !object->contains("tool")) {
       if (const auto* answer = std::get_if<std::string>(&object->at("answer").value); answer && !TrimWhitespace(*answer).empty()) {
         events.emplace_back(ModelTextDelta{*answer});

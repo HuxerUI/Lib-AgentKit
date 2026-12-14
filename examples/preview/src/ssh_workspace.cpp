@@ -284,11 +284,11 @@ kit::Async<std::vector<kit::ResourceAccess>> ResolveSshWorkspaceRead(const CodeW
     Json input{{"op", "read_versions"}, {"args", {{"paths", paths}}}};
     auto versions = co_await ReadSshWorkspace(*workspace.ssh, std::move(input), {});
     if (!versions.Succeeded()) co_return Result::Failure(versions.Error());
-    if (!versions.Value().is_array() || versions.Value().size() != paths.size())
+    if (!versions->is_array() || versions->size() != paths.size())
       co_return Fail<Grants>(kit::ErrorCode::ProviderFailure, "The SSH file version response was incomplete");
     for (std::size_t i = 0; i < paths.size(); ++i) {
       const auto resource = Resource(workspace.id, paths[i]);
-      grants.push_back({resource, kit::ResourceRef{resource, versions.Value().at(i).get<std::string>()}, kit::ResourceAccessMode::Read});
+      grants.push_back({resource, kit::ResourceRef{resource, versions->at(i).get<std::string>()}, kit::ResourceAccessMode::Read});
     }
   } else {
     // The remote read compares its actual versions with these prepared baselines.
@@ -330,7 +330,7 @@ kit::Async<kit::ToolExecutionResult> ExecuteSshWorkspaceRead(const CodeWorkspace
   if (stop.stop_requested() || (!result.Succeeded() && result.Error().code == kit::ErrorCode::AlreadyClosed))
     co_return Execution::Success({.outcome = kit::ToolOutcome::Cancelled});
   if (!result.Succeeded()) co_return Execution::Failure(result.Error());
-  if (result.Value().contains("conflict"))
+  if (result->contains("conflict"))
     co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::Conflict, "An SSH source file changed while loading");
   co_return Execution::Success({.outcome = kit::ToolOutcome::Succeeded, .model_value = DecodeJson(result.Value())});
 }
@@ -349,7 +349,7 @@ kit::ToolResourceResolver SshWorkspaceResources(std::shared_ptr<CodeWorkspaces> 
       Json stat{{"op", "stat"}, {"args", std::move(args)}};
       auto result = co_await ReadSshWorkspace(*workspace->ssh, std::move(stat), {});
       if (!result.Succeeded()) co_return Result::Failure(result.Error());
-      grants.front().current = Version(resource, result.Value().get<std::string>());
+      grants.front().current = Version(resource, result->get<std::string>());
       grants.front().mode = kit::ResourceAccessMode::Write;
     }
     co_return Result::Success(std::move(grants));
@@ -393,7 +393,7 @@ kit::AgentResult<void> RegisterSshWorkspaceTools(kit::AgentRuntime& runtime, std
       definition.lookup_result = [evidence](kit::ToolCallId call) -> kit::Async<std::optional<kit::ToolExecutionResult>> {
         using Result = kit::AgentResult<std::optional<kit::ToolExecutionResult>>;
         auto receipt = co_await ReadSshToolReceipt(evidence, std::move(call), {});
-        if (!receipt.Succeeded() || receipt.Value().outcome == kit::ToolOutcome::ResultUnknown)
+        if (!receipt.Succeeded() || receipt->outcome == kit::ToolOutcome::ResultUnknown)
           co_return Result::Success({});
         co_return Result::Success(std::move(receipt).Value());
       };

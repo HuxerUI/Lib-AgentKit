@@ -177,7 +177,7 @@ Async<std::optional<ModelEvent>> ReadEvent(std::shared_ptr<StreamState> state) {
         else state->failure = bytes.Error();
         break;
       }
-      if (bytes.Value().empty()) {
+      if (bytes->empty()) {
         if (!state->terminal_deadline && !state->wire.AtEventBoundary()) {
           state->failure = Error(ErrorCode::ProtocolError, "Model stream ended in an incomplete event");
           state->failure->provider_code = "stream_interrupted";

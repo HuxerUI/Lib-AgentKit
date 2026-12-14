@@ -74,7 +74,7 @@ AgentResult<PrincipalId> RuntimeState::User() const {
   if (stage == Stage::Closed) return Fail<PrincipalId>(ErrorCode::RuntimeClosed, "Agent runtime closed");
   if (stage != Stage::Started) return Fail<PrincipalId>(ErrorCode::InvalidState, "Start the agent runtime first");
   auto user = options.principal();
-  if (user.Succeeded() && user.Value().value.empty()) {
+  if (user.Succeeded() && user->value.empty()) {
     return Fail<PrincipalId>(ErrorCode::InvalidArgument, "A principal ID is required");
   }
   return user;
@@ -122,7 +122,7 @@ Async<PolicyDecision> RuntimeState::Decide(PolicyRequest request) {
       if (!permission.Succeeded()) co_return permission;
       if (stage != Stage::Started || parent.stop.stop_requested())
         co_return Fail<PolicyDecision>(ErrorCode::AlreadyClosed, "Ancestor run closed");
-      if (permission.Value().decision != AccessDecision::Allow)
+      if (permission->decision != AccessDecision::Allow)
         co_return Fail<PolicyDecision>(ErrorCode::PermissionDenied, "Delegation authorization changed");
       child = &parent;
     }
@@ -148,9 +148,9 @@ Async<PolicyDecision> RuntimeState::Decide(PolicyRequest request) {
       auto permission = co_await options.access(std::move(inherited));
       if (!permission.Succeeded()) co_return permission;
       if (execution.stop.stop_requested()) co_return Fail<PolicyDecision>(ErrorCode::AlreadyClosed, "Ancestor run closed");
-      if (permission.Value().decision == AccessDecision::Deny ||
-          (capability != Capability::ExecuteTool && permission.Value().decision != AccessDecision::Allow)) co_return permission;
-      parent_requires_confirmation |= permission.Value().decision != AccessDecision::Allow;
+      if (permission->decision == AccessDecision::Deny ||
+          (capability != Capability::ExecuteTool && permission->decision != AccessDecision::Allow)) co_return permission;
+      parent_requires_confirmation |= permission->decision != AccessDecision::Allow;
       parent = execution.view.parent;
     }
   }
@@ -162,10 +162,10 @@ Async<PolicyDecision> RuntimeState::Decide(PolicyRequest request) {
       co_return Fail<PolicyDecision>(ErrorCode::PermissionDenied, "The acting principal changed");
     }
   }
-  if (decision.Succeeded() && decision.Value().decision == AccessDecision::AllowReview && capability != Capability::ExecuteTool) {
+  if (decision.Succeeded() && decision->decision == AccessDecision::AllowReview && capability != Capability::ExecuteTool) {
     co_return Fail<PolicyDecision>(ErrorCode::InvalidState, "Only prepared tool execution supports delegated review");
   }
-  if (parent_requires_confirmation && decision.Succeeded() && decision.Value().decision != AccessDecision::Deny)
+  if (parent_requires_confirmation && decision.Succeeded() && decision->decision != AccessDecision::Deny)
     co_return AgentResult<PolicyDecision>::Success({AccessDecision::RequireConfirmation, "The delegating run requires confirmation"});
   co_return decision;
 }
@@ -173,8 +173,8 @@ Async<PolicyDecision> RuntimeState::Decide(PolicyRequest request) {
 Async<void> RuntimeState::Require(PolicyRequest request) {
   auto decision = co_await Decide(std::move(request));
   if (!decision.Succeeded()) co_return AgentResult<void>::Failure(decision.Error());
-  if (decision.Value().decision != AccessDecision::Allow) {
-    co_return Fail<void>(ErrorCode::PermissionDenied, decision.Value().reason);
+  if (decision->decision != AccessDecision::Allow) {
+    co_return Fail<void>(ErrorCode::PermissionDenied, decision->reason);
   }
   co_return AgentResult<void>::Success();
 }

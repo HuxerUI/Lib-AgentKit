@@ -183,7 +183,7 @@ Async<RunCompletion> CompletePanel(RunContext context, std::string scenario) {
   if (!outcomes.Succeeded()) co_return AgentResult<RunCompletion>::Failure(outcomes.Error());
   if (scenario != "revoke") {
     auto replayed = Take(co_await context.DelegateAsync(batch, requests));
-    Check(replayed.size() == outcomes.Value().size(), "delegation replay changed batch size");
+    Check(replayed.size() == outcomes->size(), "delegation replay changed batch size");
     for (std::size_t index = 0; index < replayed.size(); ++index)
       Check(replayed[index].run == outcomes.Value()[index].run, "delegation replay created a child");
     if (scenario == "private parent prompt") {
@@ -207,9 +207,9 @@ Async<RunCompletion> Write(RunContext context) {
   Check(FailedWith(blocked, ErrorCode::PermissionDenied), "child used a tool unavailable to the parent");
   auto started = co_await context.StartToolAsync(effect, {shared_tool, JsonValue::Object{}});
   if (!started.Succeeded()) co_return AgentResult<RunCompletion>::Failure(started.Error());
-  auto result = co_await context.WaitForToolAsync(std::get<ToolCallAccepted>(started.Value().outcome).call);
+  auto result = co_await context.WaitForToolAsync(std::get<ToolCallAccepted>(started->outcome).call);
   if (!result.Succeeded()) co_return AgentResult<RunCompletion>::Failure(result.Error());
-  if (result.Value().reason) co_return AgentResult<RunCompletion>::Failure(*result.Value().reason);
+  if (result->reason) co_return AgentResult<RunCompletion>::Failure(*result->reason);
   co_return AgentResult<RunCompletion>::Success({"Confirmed expert write"});
 }
 
@@ -280,7 +280,7 @@ std::shared_ptr<AgentRuntime> Register(std::shared_ptr<Probe> probe, std::size_t
         std::vector<DelegateRequest> requests{Expert("model")};
         auto children = co_await context.DelegateAsync(std::move(requests));
         if (!children.Succeeded()) co_return AgentResult<RunCompletion>::Failure(children.Error());
-        Check(children.Value().size() == 1 && children.Value()[0].state == RunState::Succeeded, "nested delegate did not finish");
+        Check(children->size() == 1 && children.Value()[0].state == RunState::Succeeded, "nested delegate did not finish");
         co_return AgentResult<RunCompletion>::Success({"Nested expert completed"});
       }}));
   Take(runtime->RegisterAgent({.definition = {.ref = {{"expert"}, 1}, .display_name = "Expert", .model = {"model"},
@@ -291,7 +291,7 @@ std::shared_ptr<AgentRuntime> Register(std::shared_ptr<Probe> probe, std::size_t
         if (input.input.text == "model") {
           auto output = co_await context.CompleteAsync({.instruction = "Inspect the case"});
           if (!output.Succeeded()) co_return AgentResult<RunCompletion>::Failure(output.Error());
-          co_return AgentResult<RunCompletion>::Success({std::move(output).Value().text});
+          co_return AgentResult<RunCompletion>::Success({std::move(output->text)});
         }
         if (input.input.text == "cancel pending") {
           FormRequest request{.title = "Expert question", .schema = {JsonValue{true}}};

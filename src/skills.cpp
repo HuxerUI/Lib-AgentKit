@@ -173,10 +173,10 @@ Async<void> RuntimeState::CheckSkillAccess(const RunExecution& run, SkillActivat
   }
   auto decision = co_await Decide(SkillPolicy(sessions.at(run.view.session), run, activation, Capability::ActivateSkill));
   if (!decision.Succeeded()) co_return AgentResult<void>::Failure(decision.Error());
-  if (decision.Value().decision != AccessDecision::Allow &&
-      !(confirmed && decision.Value().decision == AccessDecision::RequireConfirmation)) {
-    co_return Fail<void>(ErrorCode::PermissionDenied, decision.Value().reason.empty() ?
-        "This Skill activation is not authorized" : decision.Value().reason);
+  if (decision->decision != AccessDecision::Allow &&
+      !(confirmed && decision->decision == AccessDecision::RequireConfirmation)) {
+    co_return Fail<void>(ErrorCode::PermissionDenied, decision->reason.empty() ?
+        "This Skill activation is not authorized" : decision->reason);
   }
   co_return AgentResult<void>::Success();
 }
@@ -221,7 +221,7 @@ Async<Resources> RuntimeState::LoadAndActivateSkill(RunExecution& run, SkillActi
     if (!access.Succeeded()) co_return AgentResult<Resources>::Failure(access.Error());
     auto loaded = co_await ReadSkillPackage(run, existing);
     if (!loaded.Succeeded()) co_return AgentResult<Resources>::Failure(loaded.Error());
-    co_return AgentResult<Resources>::Success(std::move(loaded).Value().resources);
+    co_return AgentResult<Resources>::Success(std::move(loaded->resources));
   }
   if (run.view.active_skills.size() >= MaxActiveSkills) co_return Fail<Resources>(ErrorCode::BudgetExceeded, "Too many active Skills");
   const auto& ids = agents.at(run.view.agent.id).skill_sources;
@@ -254,7 +254,7 @@ Async<Resources> RuntimeState::LoadAndActivateSkill(RunExecution& run, SkillActi
     if (!progress.approval) co_return Fail<Resources>(ErrorCode::InvalidState, "Skill approval binding is unavailable");
     auto answer = co_await WaitForInteraction(run.view.id, progress.approval->interaction);
     if (!answer.Succeeded()) co_return AgentResult<Resources>::Failure(answer.Error());
-    if (answer.Value().state != InteractionState::Approved || progress.state != CommandState::Scheduled) {
+    if (answer->state != InteractionState::Approved || progress.state != CommandState::Scheduled) {
       co_return AgentResult<Resources>::Failure(progress.failure.value_or(Error(ErrorCode::PermissionDenied, "Skill activation was not approved")));
     }
     confirmed = true;
@@ -285,7 +285,7 @@ Async<Resources> RuntimeState::LoadAndActivateSkill(RunExecution& run, SkillActi
   auto saved = co_await WhenSaved(Persist(session));
   if (!saved.Succeeded()) co_return AgentResult<Resources>::Failure(saved.Error());
   if (!loaded.Succeeded()) co_return AgentResult<Resources>::Failure(loaded.Error());
-  co_return AgentResult<Resources>::Success(std::move(loaded).Value().resources);
+  co_return AgentResult<Resources>::Success(std::move(loaded->resources));
 }
 
 Async<Resources> RuntimeState::ActivateSkill(RunId id, SkillActivation activation) {
@@ -384,7 +384,7 @@ Async<void> RuntimeState::PrepareSkills(const RunExecution& run, ModelTurnReques
     if (!allowed.Succeeded()) co_return allowed;
     auto package = co_await ReadSkillPackage(run, activation);
     if (!package.Succeeded()) co_return AgentResult<void>::Failure(package.Error());
-    request.skill_instructions.push_back({activation.skill, std::move(package).Value().instructions});
+    request.skill_instructions.push_back({activation.skill, std::move(package->instructions)});
   }
   co_return co_await VerifyModelSkillResources(run);
 }
@@ -422,8 +422,8 @@ Async<std::string> RuntimeState::ReadSkillTextForModel(RunId id, SkillRef ref, s
       co_return Fail<std::string>(code == IoErrorCode::PermissionDenied ? ErrorCode::PermissionDenied :
           code == IoErrorCode::TooLarge ? ErrorCode::BudgetExceeded : ErrorCode::ProviderFailure, "Skill resource could not be read");
     }
-    if (chunk.Value().empty()) break;
-    text.append(reinterpret_cast<const char*>(chunk.Value().data()), chunk.Value().size());
+    if (chunk->empty()) break;
+    text.append(reinterpret_cast<const char*>(chunk->data()), chunk->size());
   }
   if (!ValidUtf8(text)) co_return Fail<std::string>(ErrorCode::ProtocolError, "Skill resource is not valid UTF-8 text");
   auto& run = runs.at(id);
@@ -459,7 +459,7 @@ Async<AsyncInputStream> RuntimeState::OpenSkillResource(RunId id, SkillRef ref, 
   }
   auto package = co_await ReadSkillPackage(run, activation);
   if (!package.Succeeded()) co_return Result::Failure(package.Error());
-  const auto& resources = package.Value().resources;
+  const auto& resources = package->resources;
   const auto entry = std::ranges::find(resources, path, &SkillResource::relative_path);
   if (entry == resources.end()) co_return Fail<AsyncInputStream>(ErrorCode::NotFound, "Skill resource is not declared");
   if (model && !entry->media_type.starts_with("text/") && entry->media_type != "application/json")
@@ -493,8 +493,8 @@ Async<AsyncInputStream> RuntimeState::OpenSkillResource(RunId id, SkillRef ref, 
         auto read = co_await source->ReadAsync(std::min<std::uint64_t>(maximum_bytes, remaining ? remaining : 1));
         if (!permitted()) co_return Chunk::Failure({IoErrorCode::PermissionDenied, "Skill resource access changed"});
         if (!read.Succeeded()) co_return read;
-        if (read.Value().size() > remaining) co_return Chunk::Failure({IoErrorCode::TooLarge, "Skill resource exceeds the read budget"});
-        remaining -= read.Value().size();
+        if (read->size() > remaining) co_return Chunk::Failure({IoErrorCode::TooLarge, "Skill resource exceeds the read budget"});
+        remaining -= read->size();
         co_return read;
       }));
 }

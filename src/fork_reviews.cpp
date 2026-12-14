@@ -87,7 +87,7 @@ Async<void> RuntimeState::FilterComparisonResult(ForkReviewCreated& result, std:
   auto review = co_await ReadForkReview(result.review, bound);
   if (!review.Succeeded()) co_return AgentResult<void>::Failure(review.Error());
   std::erase_if(result.branches, [&](const auto& branch) {
-    return std::ranges::find(review.Value().candidates, branch, &ForkCandidate::session) == review.Value().candidates.end();
+    return std::ranges::find(review->candidates, branch, &ForkCandidate::session) == review->candidates.end();
   });
   co_return AgentResult<void>::Success();
 }
@@ -123,7 +123,7 @@ Async<Receipt<ForkReviewCreated>> RuntimeState::CreateForkReview(CommandId comma
       auto loaded = co_await LoadSession(request.from.session);
       if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
     }
-    auto loaded = co_await LoadCommand(actor.Value().principal, command);
+    auto loaded = co_await LoadCommand(actor->principal, command);
     if (!loaded.Succeeded()) co_return Result::Failure(loaded.Error());
   }
   co_return co_await CreateLoadedForkReview(std::move(command), std::move(request), std::move(bound), std::move(approved));
@@ -164,8 +164,8 @@ Async<Receipt<ForkReviewCreated>> RuntimeState::CreateLoadedForkReview(CommandId
       .run = bound.value_or(RunId{}), .comparison = request};
   auto replay_command = [&]() -> Async<std::optional<Receipt<ForkReviewCreated>>> {
     using Replay = AgentResult<std::optional<Receipt<ForkReviewCreated>>>;
-    if (commands.contains({actor.Value().principal, command})) {
-      auto staged = FindLoadedCommand(actor.Value().principal, command, key);
+    if (commands.contains({actor->principal, command})) {
+      auto staged = FindLoadedCommand(actor->principal, command, key);
       if (!staged.Succeeded()) co_return Replay::Failure(staged.Error());
       if (approved) {
         if (staged.Value()->progress.state != CommandState::Scheduled)
@@ -173,7 +173,7 @@ Async<Receipt<ForkReviewCreated>> RuntimeState::CreateLoadedForkReview(CommandId
         co_return Replay::Success({});
       }
       auto read = staged.Value()->progress.approval
-          ? ReplayReceipt(ReceiptFor<ForkReviewCreated>(actor.Value().principal, command))
+          ? ReplayReceipt(ReceiptFor<ForkReviewCreated>(actor->principal, command))
           : ReadComparisonCommand(command, bound);
       auto receipt = co_await std::move(read);
       if (!receipt.Succeeded()) co_return Replay::Failure(receipt.Error());
@@ -185,7 +185,7 @@ Async<Receipt<ForkReviewCreated>> RuntimeState::CreateLoadedForkReview(CommandId
     if (!previous.Value()) co_return Replay::Success({});
     auto receipt = co_await ReplayReceipt(Result::Success(*previous.Value()));
     if (!receipt.Succeeded()) co_return Replay::Failure(receipt.Error());
-    auto visible = co_await FilterComparisonResult(std::get<ForkReviewCreated>(receipt.Value().outcome), bound);
+    auto visible = co_await FilterComparisonResult(std::get<ForkReviewCreated>(receipt->outcome), bound);
     if (!visible.Succeeded()) co_return Replay::Failure(visible.Error());
     co_return Replay::Success(std::move(receipt).Value());
   };
@@ -193,7 +193,7 @@ Async<Receipt<ForkReviewCreated>> RuntimeState::CreateLoadedForkReview(CommandId
   if (!replay.Succeeded()) co_return Result::Failure(replay.Error());
   if (replay.Value()) co_return Result::Success(std::move(*replay.Value()));
   if (storage_error && options.store) co_return Result::Failure(*storage_error);
-  const auto [pending, inserted] = preparing_fork_reviews.emplace(std::pair{actor.Value().principal, command}, request);
+  const auto [pending, inserted] = preparing_fork_reviews.emplace(std::pair{actor->principal, command}, request);
   if (!inserted) co_return Fail<Receipt<ForkReviewCreated>>(pending->second == request ? ErrorCode::Busy : ErrorCode::Conflict,
       "This comparison command is already in preparation");
   auto release = std::unique_ptr<const std::pair<PrincipalId, CommandId>,
@@ -254,11 +254,11 @@ Async<Receipt<ForkReviewCreated>> RuntimeState::CreateLoadedForkReview(CommandId
   if (!source_current())
     co_return Fail<Receipt<ForkReviewCreated>>(ErrorCode::Conflict, "Comparison history or authorization changed during review");
   if (!approved && (!confirmation.empty() || std::ranges::any_of(prepared, [](const auto& plan) { return !plan.confirmation.empty(); }))) {
-    auto staged = co_await StageOperation(actor.Value().principal, command, key, request.from.session,
+    auto staged = co_await StageOperation(actor->principal, command, key, request.from.session,
         {.confirmation = std::move(confirmation), .target_binding = binding, .comparison = std::move(reviewed)},
         ComparisonPreview(request, prepared), {});
     if (!staged.Succeeded()) co_return Result::Failure(staged.Error());
-    co_return co_await ReplayReceipt(ReceiptFor<ForkReviewCreated>(actor.Value().principal, command));
+    co_return co_await ReplayReceipt(ReceiptFor<ForkReviewCreated>(actor->principal, command));
   }
   replay = co_await replay_command();
   if (!replay.Succeeded()) co_return Result::Failure(replay.Error());
@@ -266,7 +266,7 @@ Async<Receipt<ForkReviewCreated>> RuntimeState::CreateLoadedForkReview(CommandId
   if (!approved && options.store && std::ranges::any_of(request.candidates, [](const auto& candidate) {
         return candidate.workspace.kind == WorkspaceChoice::Kind::CopyFromSource;
       })) {
-    const auto user = actor.Value().principal;
+    const auto user = actor->principal;
     auto& home = sessions.at(request.from.session);
     ++home.sequence;
     Accept(user, command, key, home, std::monostate{}, CommandState::Scheduled);
@@ -297,7 +297,7 @@ Async<Receipt<ForkReviewCreated>> RuntimeState::CreateLoadedForkReview(CommandId
   if (!allowed.Succeeded()) co_return Result::Failure(allowed.Error());
   const auto principal = Actor(bound, Capability::CreateComparison);
   if (!principal.Succeeded()) co_return Result::Failure(principal.Error());
-  if (principal.Value().principal != actor.Value().principal)
+  if (principal->principal != actor->principal)
     co_return Fail<Receipt<ForkReviewCreated>>(ErrorCode::PermissionDenied, "The acting principal changed");
   if (!source_current()) {
     co_return Fail<Receipt<ForkReviewCreated>>(ErrorCode::Conflict, "Comparison history or authorization changed during preparation");
@@ -344,7 +344,7 @@ Async<Receipt<ForkReviewCreated>> RuntimeState::CreateLoadedForkReview(CommandId
     auto task = candidate.task;
     task.context = request.inputs;
     FirstTitle(session, task);
-    auto& run = RecordRun(session, actor.Value().principal, std::move(task), proposed.start, RunTrigger::ForkComparison, {}, {}, run_id);
+    auto& run = RecordRun(session, actor->principal, std::move(task), proposed.start, RunTrigger::ForkComparison, {}, {}, run_id);
     if (budget.deadline) {
       const auto deadline = started + std::min(*budget.deadline, TimePoint::max() - started);
       if (!run.deadline || deadline < *run.deadline) run.deadline = deadline;
@@ -364,7 +364,7 @@ Async<Receipt<ForkReviewCreated>> RuntimeState::CreateLoadedForkReview(CommandId
   children.erase(children.begin());
   if (goal_home) children.push_back(goal_home);
   auto commit = [&]() -> Async<Receipt<ForkReviewCreated>> {
-    if (approved) co_return co_await FinishOperation(first, actor.Value().principal, command, key, created, true, true, &project, children);
+    if (approved) co_return co_await FinishOperation(first, actor->principal, command, key, created, true, true, &project, children);
     co_return co_await CommitProject(project, actor.Value(), command, std::move(input), created, &first, nullptr, {}, children);
   };
   const auto saved = co_await commit();
@@ -486,7 +486,7 @@ Async<std::vector<ForkReviewSummary>> RuntimeState::ListForkReviews(SessionId so
   }
   auto current = Actor(bound, Capability::ReadProject);
   if (!current.Succeeded()) co_return Result::Failure(current.Error());
-  if (current.Value().principal != actor.Value().principal)
+  if (current->principal != actor->principal)
     co_return Fail<std::vector<ForkReviewSummary>>(ErrorCode::PermissionDenied, "The acting principal changed");
   if (access != access_revision || PublishedProject(project)->revision != revision ||
       !Published(found->second) || Published(found->second)->summary.lifecycle == SessionLifecycle::Deleting)
@@ -578,7 +578,7 @@ Async<ForkReviewSnapshot> RuntimeState::ReadForkReview(ForkReviewId id, std::opt
   }
   auto principal = Actor(bound, Capability::ReadProject);
   if (!principal.Succeeded()) co_return Result::Failure(principal.Error());
-  if (principal.Value().principal != actor.Value().principal)
+  if (principal->principal != actor->principal)
     co_return Fail<ForkReviewSnapshot>(ErrorCode::PermissionDenied, "The acting principal changed");
   if (access_revision != epoch || PublishedProject(*project)->fork_reviews.at(id).revision != view.revision)
     co_return Fail<ForkReviewSnapshot>(ErrorCode::CursorExpired, "Comparison changed while reading");
@@ -621,11 +621,11 @@ Async<ArtifactRecord> RuntimeState::ReadAdoptionCandidate(const AdoptCandidateRe
   if (!allowed.Succeeded()) co_return Result::Failure(allowed.Error());
   auto artifact = co_await ReadArtifact(request.candidate_artifact, actor);
   if (!artifact.Succeeded()) co_return Result::Failure(artifact.Error());
-  if (epoch != access_revision || artifact.Value().record.session != candidate->session ||
-      artifact.Value().record.run != candidate->run) {
+  if (epoch != access_revision || artifact->record.session != candidate->session ||
+      artifact->record.run != candidate->run) {
     co_return Fail<ArtifactRecord>(ErrorCode::Conflict, "The candidate or its authorization changed");
   }
-  co_return Result::Success(std::move(artifact).Value().record);
+  co_return Result::Success(std::move(artifact->record));
 }
 
 AgentResult<void> RuntimeState::CheckAdoptionSlot(const SessionData& session, const AdoptCandidateRequest& request) const {
@@ -697,7 +697,7 @@ Async<CommandReceipt> RuntimeState::CloseForkReviewAsync(CommandId command, Clos
   if (!allowed.Succeeded()) co_return Result::Failure(allowed.Error());
   auto current = Actor(bound, Capability::CreateComparison);
   if (!current.Succeeded()) co_return Result::Failure(current.Error());
-  if (current.Value().principal != actor.Value().principal || epoch != access_revision)
+  if (current->principal != actor->principal || epoch != access_revision)
     co_return Fail<CommandReceipt>(ErrorCode::PermissionDenied, "Comparison authorization changed");
   ProjectCommand input{request};
   auto replay = ReplayProject<std::monostate>(actor.Value(), *id, command, input);

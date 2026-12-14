@@ -273,7 +273,7 @@ View SideChatPane(std::shared_ptr<const SideChatRequest> request, ViewHandle foc
           if (!draft->created) {
             auto result = co_await runtime->Sessions().CreateAsync(kit::NewCommandId(), std::move(start));
             if (!result.Succeeded()) { draft->pending = false; draft->error = result.Error().message; co_return; }
-            const auto* created = std::get_if<kit::SessionCreated>(&result.Value().outcome);
+            const auto* created = std::get_if<kit::SessionCreated>(&result->outcome);
             if (!created) { draft->pending = false; draft->error = "The side chat is waiting for approval"; co_return; }
             draft->created = created->session;
           }
@@ -471,7 +471,7 @@ bool HandleDraftPasteKey(const KeyEvent& event, const std::shared_ptr<Clipboard>
   tasks.Launch([clipboard, importer, sources, on_error = std::move(on_error)]() -> Task<void> {
     if (importer.import_files) {
       auto files = co_await clipboard->ReadFilesAsync();
-      if (files.Succeeded() && !files.Value().empty()) {
+      if (files.Succeeded() && !files->empty()) {
         auto imported = co_await importer.import_files(std::move(files).Value());
         if (imported.Succeeded()) AppendDraftAttachments(sources, std::move(imported).Value());
         else if (on_error) on_error(imported.Error().message);
@@ -480,7 +480,7 @@ bool HandleDraftPasteKey(const KeyEvent& event, const std::shared_ptr<Clipboard>
     }
     if (importer.import_image) {
       auto image = co_await clipboard->ReadImageAsync();
-      if (image.Succeeded() && image.Value().HasValue()) {
+      if (image.Succeeded() && image->HasValue()) {
         auto imported = co_await importer.import_image(std::move(image).Value());
         if (imported.Succeeded()) {
           if (auto item = std::move(imported).Value()) AppendDraftAttachments(sources, {std::move(item)});

@@ -182,12 +182,12 @@ kit::AgentResult<ExtractedOffice> ExtractFromPackage(
   std::string detail(KindBadge(kind));
   if (kind == OfficeFileKind::Spreadsheet) {
     if (auto wb = pkg.OpenWorkbookReader(); wb.Succeeded()) {
-      const auto count = wb.Value().Sheets().size();
+      const auto count = wb->Sheets().size();
       detail += " \xc2\xb7 " + std::to_string(count) + (count == 1 ? " sheet" : " sheets");
     }
   } else if (kind == OfficeFileKind::Presentation) {
     if (auto pr = pkg.OpenPresentationReader(); pr.Succeeded()) {
-      const auto count = pr.Value().SlideCount();
+      const auto count = pr->SlideCount();
       detail += " \xc2\xb7 " + std::to_string(count) + (count == 1 ? " slide" : " slides");
     }
   } else if (!markdown.empty()) {
@@ -588,7 +588,7 @@ Task<kit::AgentResult<File>> StageOfficeArtifactCopy(std::shared_ptr<kit::AgentR
   if (auto output = co_await destination.OpenWriteAsync(); output.Succeeded()) {
     auto input = std::move(opened).Value();
     auto copied = co_await input.CopyToAsync(output.Value(), 64 * 1024);
-    auto closed = co_await output.Value().CloseAsync();
+    auto closed = co_await output->CloseAsync();
     if (copied.Succeeded() && closed.Succeeded()) co_return kit::AgentResult<File>::Success(destination);
   }
   static_cast<void>(co_await destination.DeleteAsync());
@@ -616,11 +616,11 @@ View OfficeArtifactInlineCard(kit::ArtifactRef artifact, std::shared_ptr<kit::Ag
     error = std::string{};
     auto task = tasks.Launch([artifact, runtime, meta, error, document_label, unavailable]() -> Task<void> {
       auto preview = co_await runtime->Artifacts().PreviewAsync(artifact);
-      if (!preview.Succeeded() || !preview.Value().structured) {
+      if (!preview.Succeeded() || !preview->structured) {
         error = preview.Succeeded() ? unavailable : preview.Error().message;
         co_return;
       }
-      const auto data = EncodeJson(*preview.Value().structured);
+      const auto data = EncodeJson(*preview->structured);
       meta = OfficeArtifactMeta{
           .format = data.value("format", std::string("docx")),
           .title = data.value("title", document_label),
@@ -857,7 +857,7 @@ kit::AgentResult<Bytes> BuildWordDocumentBytes(
   if (out_summary) {
     *out_summary = "DOCX \xc2\xb7 " + std::to_string(section_count) + " sections" +
         (table_count > 0 ? (", " + std::to_string(table_count) + " tables") : "") +
-        " \xc2\xb7 " + FormatByteSize(bytes_res.Value().size());
+        " \xc2\xb7 " + FormatByteSize(bytes_res->size());
   }
   return kit::AgentResult<Bytes>::Success(std::move(bytes_res).Value());
 #else
@@ -957,7 +957,7 @@ kit::AgentResult<Bytes> BuildExcelWorkbookBytes(
   if (out_title) *out_title = title;
   if (out_summary) {
     *out_summary = "XLSX \xc2\xb7 " + std::to_string(sheet_count) + (sheet_count == 1 ? " sheet" : " sheets") +
-        ", " + std::to_string(total_rows) + " rows \xc2\xb7 " + FormatByteSize(bytes_res.Value().size());
+        ", " + std::to_string(total_rows) + " rows \xc2\xb7 " + FormatByteSize(bytes_res->size());
   }
   return kit::AgentResult<Bytes>::Success(std::move(bytes_res).Value());
 #else
@@ -977,7 +977,7 @@ kit::ArtifactStore WithOfficeDocumentArtifacts(kit::ArtifactStore base, File dir
     }
     auto stored = co_await ReadStoredOfficeArtifact(directory, std::move(request.storage_handle));
     if (!stored.Succeeded()) co_return kit::AgentResult<kit::ArtifactPreview>::Failure(stored.Error());
-    const auto& parsed = stored.Value().metadata;
+    const auto& parsed = stored->metadata;
     co_return kit::AgentResult<kit::ArtifactPreview>::Success(kit::ArtifactPreview{
         .artifact = request.artifact,
         .structured = DecodeJson(parsed),
@@ -992,7 +992,7 @@ kit::ArtifactStore WithOfficeDocumentArtifacts(kit::ArtifactStore base, File dir
     }
     auto stored = co_await ReadStoredOfficeArtifact(directory, std::move(request.storage_handle));
     if (!stored.Succeeded()) co_return kit::AgentResult<AsyncInputStream>::Failure(stored.Error());
-    auto stream = co_await stored.Value().file.OpenReadAsync();
+    auto stream = co_await stored->file.OpenReadAsync();
     if (!stream.Succeeded()) {
       co_return Fail<AsyncInputStream>(kit::ErrorCode::NotFound, "Could not open Office artifact file.");
     }

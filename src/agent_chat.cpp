@@ -344,7 +344,7 @@ bool TryHandleComposerPaste(const KeyEvent& event, const std::shared_ptr<Clipboa
   tasks.Launch([clipboard, importer, draft_sources, on_error = std::move(on_error)]() -> Task<void> {
     if (importer.import_files) {
       auto files = co_await clipboard->ReadFilesAsync();
-      if (files.Succeeded() && !files.Value().empty()) {
+      if (files.Succeeded() && !files->empty()) {
         auto imported = co_await importer.import_files(std::move(files).Value());
         if (imported.Succeeded()) AppendImportedAttachments(draft_sources, std::move(imported).Value());
         else if (on_error) on_error(imported.Error().message);
@@ -353,7 +353,7 @@ bool TryHandleComposerPaste(const KeyEvent& event, const std::shared_ptr<Clipboa
     }
     if (importer.import_image) {
       auto image = co_await clipboard->ReadImageAsync();
-      if (image.Succeeded() && image.Value().HasValue()) {
+      if (image.Succeeded() && image->HasValue()) {
         auto imported = co_await importer.import_image(std::move(image).Value());
         if (imported.Succeeded()) {
           if (auto item = std::move(imported).Value()) AppendImportedAttachments(draft_sources, {std::move(item)});
@@ -1715,7 +1715,7 @@ View SideChatContent(std::shared_ptr<const SideChatRequest> request, ViewHandle 
           .initial = SendInput{.text = text}, .side_chat = SideChatSeed{side->session, side->sources}};
       auto result = co_await runtime->Sessions().CreateAsync(NewCommandId(), std::move(request));
       if (!result.Succeeded()) { pending = false; error = result.Error().message; co_return; }
-      const auto* created = std::get_if<SessionCreated>(&result.Value().outcome);
+      const auto* created = std::get_if<SessionCreated>(&result->outcome);
       if (!created) { pending = false; error = "The side chat is waiting for approval"; co_return; }
       auto conversation = co_await runtime->Sessions().OpenAsync(created->session);
       pending = false;
@@ -2535,7 +2535,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
       if (ticket != review_ticket.Get()) co_return;
       review_loading = false;
       if (!preview.Succeeded()) { error = preview.Error().message; co_return; }
-      if (!snapshot.Get() || preview.Value().access_revision != snapshot.Get()->access_revision ||
+      if (!snapshot.Get() || preview->access_revision != snapshot.Get()->access_revision ||
           !ShowsArtifact(*snapshot.Get(), ref)) { error = "Artifact is unavailable in this conversation"; co_return; }
       error = "";
       if (allow_custom_review && custom_review && custom_review(preview.Value(), review_origin.Get())) co_return;

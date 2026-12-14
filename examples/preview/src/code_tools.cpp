@@ -134,7 +134,7 @@ kit::Async<std::pair<kit::SourceSlice, kit::ArtifactRecord>> ReadApprovedDesign(
     if (approved && approved->first == source) continue;
     auto record = co_await runtime->Artifacts().ReadAsync(*ref);
     if (!record.Succeeded()) co_return kit::AgentResult<Design>::Failure(record.Error());
-    if (record.Value().metadata.type != DesignArtifactType) continue;
+    if (record->metadata.type != DesignArtifactType) continue;
     if (approved || source.text_range) {
       co_return Fail<Design>(kit::ErrorCode::InvalidArgument, "Choose one approved design version or node selection");
     }
@@ -147,7 +147,7 @@ kit::Async<std::pair<kit::SourceSlice, kit::ArtifactRecord>> ReadApprovedDesign(
 kit::AgentResult<std::string> ReadWorkspaceText(const File& file) {
   auto opened = file.OpenRandomAccess();
   if (!opened.Succeeded()) return Fail<std::string>(kit::ErrorCode::ProviderFailure, "Could not read " + file.Name());
-  auto size = opened.Value().Size();
+  auto size = opened->Size();
   if (!size.Succeeded() || !size.Value() || *size.Value() > max_file_bytes) {
     return Fail<std::string>(kit::ErrorCode::Unsupported, "Workspace text file is too large: " + file.Name());
   }
@@ -156,7 +156,7 @@ kit::AgentResult<std::string> ReadWorkspaceText(const File& file) {
   auto bytes = std::as_writable_bytes(std::span(text));
   std::size_t offset = 0;
   while (offset < bytes.size()) {
-    auto read = opened.Value().ReadAt(offset, bytes.subspan(offset));
+    auto read = opened->ReadAt(offset, bytes.subspan(offset));
     if (!read.Succeeded()) return Fail<std::string>(kit::ErrorCode::ProviderFailure, "Could not read " + file.Name());
     if (!read.Value()) break;
     offset += read.Value();
@@ -283,7 +283,7 @@ kit::AgentResult<kit::ToolExecutionResult> InspectWorkspace(File directory, Json
       } else if (allowed.Succeeded()) {
         auto text = ReadWorkspaceText(allowed.Value());
         if (text.Succeeded()) {
-          bytes += text.Value().size();
+          bytes += text->size();
           std::int64_t line = 0;
           for (const auto content : Lines(text.Value())) {
             ++line;
@@ -319,7 +319,7 @@ kit::AgentResult<std::optional<CodeEditorDraft>> ReadEditorDraft(const CodeEdito
   const auto file = EditorDraftFile(editor, id);
   auto stat = file.Stat();
   if (!stat.Succeeded() && stat.Error().code == IoErrorCode::NotFound) return Result::Success({});
-  if (!stat.Succeeded() || stat.Value().type != FileType::File || stat.Value().size > (2 << 20))
+  if (!stat.Succeeded() || stat->type != FileType::File || stat->size > (2 << 20))
     return Fail<std::optional<CodeEditorDraft>>(kit::ErrorCode::PersistenceFailure, "Could not read the stored editor draft");
   auto bytes = file.ReadString();
   if (!bytes.Succeeded())
@@ -345,7 +345,7 @@ kit::AgentResult<std::optional<CodeEditorDraft>> ReadConfirmedEditorDraft(const 
 kit::AgentResult<File> ResolveCodeResource(const CodeWorkspace& workspace, const kit::ResourceId& id) {
   const auto path = std::filesystem::u8path(id.value).lexically_relative(workspace.root).generic_u8string();
   auto file = ResolveCodeFile(workspace, std::string_view(reinterpret_cast<const char*>(path.data()), path.size()));
-  if (!file.Succeeded() || file.Value().Path() != id.value)
+  if (!file.Succeeded() || file->Path() != id.value)
     return Fail<File>(kit::ErrorCode::PermissionDenied, "The original file is outside this workspace");
   return file;
 }
@@ -368,7 +368,7 @@ Grants ResolveTargetResources(const CodeWorkspace& workspace, const kit::ToolInv
       auto editor = ReadConfirmedEditorDraft(*workspace.editor, target.target);
       if (!editor.Succeeded()) return Grants::Failure(editor.Error());
       if (editor.Value())
-        return Fail<std::vector<kit::ResourceAccess>>(kit::ErrorCode::Conflict, "An unsaved editor draft overlaps the change: " + file.Value().Name());
+        return Fail<std::vector<kit::ResourceAccess>>(kit::ErrorCode::Conflict, "An unsaved editor draft overlaps the change: " + file->Name());
     }
     auto bytes = ReadWorkspaceText(file.Value());
     if (!bytes.Succeeded()) return Grants::Failure(bytes.Error());
@@ -409,7 +409,7 @@ Grants ResolveResources(CodeWorkspace workspace, kit::ToolInvocation invocation)
   for (std::size_t i = 0; i < paths.size(); ++i) {
     auto resolved = ResolveCodeFile(workspace, paths[i]);
     if (!resolved.Succeeded()) return Grants::Failure(resolved.Error());
-    kit::ResourceId id{resolved.Value().Path()};
+    kit::ResourceId id{resolved->Path()};
     if (!seen.insert(id).second) {
       return Fail<std::vector<kit::ResourceAccess>>(kit::ErrorCode::InvalidArgument, "File occurs more than once: " + paths[i]);
     }
@@ -488,9 +488,9 @@ kit::Async<kit::ToolExecutionResult> ExecuteWorkspaceRead(const CodeWorkspaces& 
     kit::ToolContext context, kit::PreparedToolCall call) {
   const auto tool = call.request.tool;
   auto result = co_await ReadWorkspace(workspaces, std::move(context), std::move(call));
-  if (!result.Succeeded() || !result.Value().model_value || tool == ReadCodeFiles) co_return result;
+  if (!result.Succeeded() || !result->model_value || tool == ReadCodeFiles) co_return result;
 
-  const auto& output = Object(*result.Value().model_value);
+  const auto& output = Object(*result->model_value);
   const auto& entries = Array(output.at(tool == ReadWorkspaceFiles ? "files" : "entries"));
   std::string paths;
   for (const auto& entry : entries) {
@@ -500,7 +500,7 @@ kit::Async<kit::ToolExecutionResult> ExecuteWorkspaceRead(const CodeWorkspaces& 
     else if (tool == ListWorkspaceFiles && std::get<bool>(Object(entry).at("directory").value)) paths += '/';
   }
   if (!paths.empty())
-    result.Value().blocks.push_back({{kit::NewCommandId().value}, kit::TextBlock{std::move(paths), false}});
+    result->blocks.push_back({{kit::NewCommandId().value}, kit::TextBlock{std::move(paths), false}});
   co_return result;
 }
 
@@ -568,19 +568,19 @@ kit::Async<std::vector<Change>> CandidateChanges(std::shared_ptr<kit::AgentRunti
   using Result = kit::AgentResult<std::vector<Change>>;
   auto record = co_await runtime->Artifacts().ReadAsync(artifact);
   if (!record.Succeeded()) co_return Result::Failure(record.Error());
-  if (record.Value().metadata.type != ImplementationEvidence || !record.Value().call)
+  if (record->metadata.type != ImplementationEvidence || !record->call)
     co_return Fail<std::vector<Change>>(kit::ErrorCode::Unsupported, "Choose versioned workspace changes from a code candidate");
-  auto session = co_await runtime->Sessions().OpenAsync(record.Value().session);
+  auto session = co_await runtime->Sessions().OpenAsync(record->session);
   if (!session.Succeeded()) co_return Result::Failure(session.Error());
   const auto snapshot = session.Value()->Snapshot();
   if (!snapshot) co_return Fail<std::vector<Change>>(kit::ErrorCode::NotFound, "The code candidate is unavailable");
-  const auto run = std::ranges::find(snapshot->runs, record.Value().run, &kit::RunSnapshot::id);
-  const auto call = std::ranges::find(snapshot->tools, *record.Value().call, &kit::ToolCallSnapshot::id);
+  const auto run = std::ranges::find(snapshot->runs, record->run, &kit::RunSnapshot::id);
+  const auto call = std::ranges::find(snapshot->tools, *record->call, &kit::ToolCallSnapshot::id);
   if (run == snapshot->runs.end() || run->trigger != kit::RunTrigger::ForkComparison ||
       call == snapshot->tools.end() || call->run != run->id || !IsCodePatchTool(call->tool.id) ||
       call->state != kit::ToolCallState::Succeeded || std::ranges::find(call->artifacts, artifact) == call->artifacts.end())
     co_return Fail<std::vector<Change>>(kit::ErrorCode::Conflict, "Candidate evidence no longer matches an applied patch");
-  co_return co_await RunWorker(ReadAppliedChanges, evidence.Child("restore"), record.Value().parts, call->effects);
+  co_return co_await RunWorker(ReadAppliedChanges, evidence.Child("restore"), record->parts, call->effects);
 }
 
 JsonValue Patch(const std::vector<Change>& changes) {
@@ -604,8 +604,8 @@ std::optional<kit::AgentError> Stage(const File& staged, std::string_view conten
     if (!created.Succeeded()) {
       return kit::AgentError{.code = kit::ErrorCode::ProviderFailure, .message = "Could not create a temporary patch file"};
     }
-    auto write = created.Value().WriteAt(0, std::as_bytes(std::span(content)));
-    if (write.Succeeded() && created.Value().Close().Succeeded()) return {};
+    auto write = created->WriteAt(0, std::as_bytes(std::span(content)));
+    if (write.Succeeded() && created->Close().Succeeded()) return {};
   }
   static_cast<void>(staged.Delete());
   return kit::AgentError{.code = kit::ErrorCode::ProviderFailure, .message = "Could not stage the approved patch"};
@@ -631,10 +631,10 @@ kit::AgentResult<std::string> MergeCandidate(const File& evidence, const Change&
   auto merged = RunGit(evidence, std::filesystem::u8path(evidence.Path()), {"merge-file", "--quiet", "--",
       inputs.files[0].Path(), inputs.files[1].Path(), inputs.files[2].Path()});
   if (!merged.Succeeded() && merged.Error().code == kit::ErrorCode::Unsupported) return Result::Failure(merged.Error());
-  if (merged.Succeeded() && merged.Value().exit_code > 0 && merged.Value().exit_code <= 127)
+  if (merged.Succeeded() && merged->exit_code > 0 && merged->exit_code <= 127)
     return Fail<std::string>(kit::ErrorCode::Conflict, "Candidate and workspace changes overlap in " + edit.path +
         ". Resolve the overlapping edits before reviewing this candidate.");
-  if (!merged.Succeeded() || merged.Value().exit_code != 0)
+  if (!merged.Succeeded() || merged->exit_code != 0)
     return Fail<std::string>(kit::ErrorCode::ProviderFailure, "Could not merge the candidate changes in " + edit.path);
   return ReadWorkspaceText(inputs.files.front());
 }
@@ -655,7 +655,7 @@ kit::AgentResult<std::vector<AdoptionFile>> ReadAdoptionFiles(const CodeWorkspac
       return Fail<std::vector<AdoptionFile>>(kit::ErrorCode::AlreadyClosed, "Code adoption preparation was cancelled");
     auto file = ResolveCodeFile(workspace, edit.path);
     if (!file.Succeeded()) return Result::Failure(file.Error());
-    kit::ResourceId id{file.Value().Path()};
+    kit::ResourceId id{file->Path()};
     if (!expected.empty() && expected[i].target != id)
       return Fail<std::vector<AdoptionFile>>(kit::ErrorCode::Conflict, "The target file changed: " + edit.path);
     if (!seen.insert(id).second)
@@ -738,8 +738,8 @@ kit::AgentResult<kit::ToolExecutionResult> ReadCodeChangeResult(
         const auto path = entry.at("path").get<std::string>();
         const auto file = call.reverts ? ResolveCodeResource(workspace, {path}) : ResolveCodeFile(workspace, path);
         if (!file.Succeeded()) return Result::Failure(file.Error());
-        const auto name = call.reverts ? file.Value().Name() : path;
-        const kit::ResourceId resource{file.Value().Path()};
+        const auto name = call.reverts ? file->Name() : path;
+        const kit::ResourceId resource{file->Path()};
         const kit::ResourceRef before{resource, entry.at("before").get<std::string>()};
         const kit::ResourceRef after{resource, entry.at("after").get<std::string>()};
         if (std::ranges::find(*call.issued_targets, kit::TargetBaseline{resource, before}) == call.issued_targets->end())
@@ -957,7 +957,7 @@ kit::Async<kit::ToolExecutionResult> ApplyAndRecordPatch(kit::ToolContext contex
   const auto files = Changes(call.change.execution_data);
   auto applied = co_await ApplyApprovedPatch(context, std::move(call.change.execution_data), evidence.Child("restore"),
       std::move(drafts), candidate ? "adoption" : "patch");
-  if (!applied.Succeeded() || applied.Value().outcome != kit::ToolOutcome::Succeeded) co_return applied;
+  if (!applied.Succeeded() || applied->outcome != kit::ToolOutcome::Succeeded) co_return applied;
   auto result = std::move(applied).Value();
   JsonValue::Array versions;
   for (std::size_t i = 0; i < files.size(); ++i) {
@@ -1002,7 +1002,7 @@ kit::Async<CodeEditorFile> OpenCodeEditorFile(CodeWorkspace workspace, std::stri
   co_return co_await RunWorker([](CodeWorkspace workspace, std::string path) -> kit::AgentResult<CodeEditorFile> {
     auto resolved = ResolveCodeFile(workspace, path);
     if (!resolved.Succeeded()) return kit::AgentResult<CodeEditorFile>::Failure(resolved.Error());
-    const kit::ResourceId id{resolved.Value().Path()};
+    const kit::ResourceId id{resolved->Path()};
     const std::lock_guard lock(workspace.editor->mutex);
     auto draft = ReadEditorDraft(*workspace.editor, id);
     if (!draft.Succeeded()) return kit::AgentResult<CodeEditorFile>::Failure(draft.Error());
@@ -1121,11 +1121,11 @@ kit::ToolResourceResolver CodeResources(std::shared_ptr<CodeWorkspaces> workspac
         return ResolveCodeDirectory(workspace, path);
       }, *workspace, Field(invocation.arguments, "directory"));
       if (!directory.Succeeded()) co_return Grants::Failure(directory.Error());
-      co_return Grants::Success({{{directory.Value().Path()}, {}, kit::ResourceAccessMode::Read, {}}});
+      co_return Grants::Success({{{directory->Path()}, {}, kit::ResourceAccessMode::Read, {}}});
     }
     if (invocation.tool.id == RunCodeTests || invocation.tool.id == RunWorkspaceTests) {
       auto info = co_await root->StatAsync();
-      if (!info.Succeeded() || info.Value().type != huxerui::FileType::Directory) {
+      if (!info.Succeeded() || info->type != huxerui::FileType::Directory) {
         co_return Fail<std::vector<kit::ResourceAccess>>(kit::ErrorCode::PermissionDenied, "Test directory changed");
       }
       co_return Grants::Success({{{root->Path()}, {}, kit::ResourceAccessMode::Read, {}}});
@@ -1174,9 +1174,9 @@ kit::Async<bool> AllowsWorkspaceTools(kit::RunContext run, const kit::AgentId& a
   const auto owner = co_await FindRunSession(host->Sessions(), run.Id(), agent);
   if (!owner.Succeeded()) co_return Result::Failure(owner.Error());
 #ifdef __EMSCRIPTEN__
-  if (!owner.Value().workspace) co_return Result::Success(false);
+  if (!owner->workspace) co_return Result::Success(false);
 #endif
-  auto conversation = co_await host->Sessions().OpenAsync(owner.Value().id);
+  auto conversation = co_await host->Sessions().OpenAsync(owner->id);
   if (!conversation.Succeeded()) co_return Result::Failure(conversation.Error());
   const auto snapshot = conversation.Value()->Snapshot();
   if (!snapshot) co_return Result::Success(false);
@@ -1229,8 +1229,8 @@ kit::Async<kit::RunCompletion> AnswerWithWorkspaceTools(kit::RunContext run, boo
   auto reply = co_await run.CompleteAsync({.instruction = std::move(instruction),
       .allowed_tools = std::move(tools), .include_catalog_tools = true});
   if (!reply.Succeeded()) co_return Result::Failure(reply.Error());
-  if (reply.Value().text.empty()) co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidState, "The model returned no conclusion");
-  co_return Result::Success({.artifacts = std::move(reply.Value().artifacts)});
+  if (reply->text.empty()) co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidState, "The model returned no conclusion");
+  co_return Result::Success({.artifacts = std::move(reply->artifacts)});
 }
 
 bool HasCodeTargets(const std::vector<kit::TargetBaseline>& targets) {
@@ -1259,14 +1259,14 @@ std::optional<kit::SourceChange> CheckExternalChange(const CodeWorkspace& worksp
     auto parent = ResolveCodeDirectory(workspace, relative.has_parent_path() ? utf8(relative.parent_path()) : ".");
     if (!parent.Succeeded()) return {};
     std::error_code error;
-    const auto status = fs::symlink_status(fs::u8path(parent.Value().Path()) / relative.filename(), error);
+    const auto status = fs::symlink_status(fs::u8path(parent->Path()) / relative.filename(), error);
     if (status.type() != fs::file_type::not_found || (error && error != std::errc::no_such_file_or_directory)) return {};
     return kit::SourceChange{{tracked}, std::nullopt, kit::SourceChangeKind::Withdrawn};
   }
   std::string version;
   if (local_version) {
     std::error_code error;
-    const auto actual = fs::u8path(file.Value().Path());
+    const auto actual = fs::u8path(file->Path());
     const auto time = fs::last_write_time(actual, error);
     if (error) return {};
     const auto size = fs::file_size(actual, error);
@@ -1310,7 +1310,7 @@ Task<void> WatchWorkspaceSources(std::shared_ptr<kit::AgentRuntime> runtime, std
         auto artifact = co_await runtime->Artifacts().ReadAsync(*item);
         if (!artifact.Succeeded()) continue;
         inspected.push_back(*item);
-        for (const auto& dependency : artifact.Value().dependencies) {
+        for (const auto& dependency : artifact->dependencies) {
           if (refs.size() >= limit) break;
           if (const auto* resource = std::get_if<kit::ResourceRef>(&dependency.input.source)) remember(*resource);
         }
@@ -1394,7 +1394,7 @@ kit::Async<std::string> PreviewAppliedFile(File evidence, const kit::ArtifactRec
   std::vector<kit::ResourceEffect> effects{*effect};
   auto changes = co_await RunWorker(ReadAppliedChanges, evidence.Child("restore"), std::move(files), std::move(effects));
   if (!changes.Succeeded()) co_return Result::Failure(changes.Error());
-  co_return Result::Success(ChangePreview(changes.Value().front()));
+  co_return Result::Success(ChangePreview(changes->front()));
 }
 
 kit::Async<CodeAdoptionScope> InspectCodeAdoption(
@@ -1402,13 +1402,13 @@ kit::Async<CodeAdoptionScope> InspectCodeAdoption(
   using Result = kit::AgentResult<CodeAdoptionScope>;
   auto changes = co_await CandidateChanges(std::move(runtime), evidence, std::move(artifact));
   if (!changes.Succeeded()) co_return Result::Failure(changes.Error());
-  const auto count = changes.Value().size();
+  const auto count = changes->size();
   auto files = co_await RunWorker(ReadAdoptionFiles, std::move(workspace), std::move(changes).Value(),
       std::move(evidence), std::vector<kit::TargetBaseline>{}, std::stop_token{});
   if (!files.Succeeded()) co_return Result::Failure(files.Error());
   CodeAdoptionScope scope;
   for (auto& file : files.Value()) {
-    if (files.Value().size() != count) scope.parts.push_back({file.edit.path});
+    if (files->size() != count) scope.parts.push_back({file.edit.path});
     scope.targets.push_back(std::move(file.target));
   }
   co_return Result::Success(std::move(scope));
@@ -1424,7 +1424,7 @@ kit::ChangeAdapters WithCodeChanges(kit::ChangeAdapters changes, File evidence, 
     kit::PreparedChange change{.preview = {.title = "Review reverse patch"}, .targets = std::move(request.expected_current),
         .undo_support = kit::UndoSupport::RestoreVersion};
     JsonValue::Array edits;
-    for (std::size_t i = 0; i < patch.Value().size(); ++i) {
+    for (std::size_t i = 0; i < patch->size(); ++i) {
       auto& file = patch.Value()[i];
       auto diff = ChangePreview(file);
       if (!change.preview.summary.empty()) change.preview.summary += '\n';
@@ -1575,8 +1575,8 @@ kit::AgentResult<void> RegisterCodeTools(const std::shared_ptr<kit::AgentRuntime
             const auto& draft = confirmed.Value();
             auto disk = ReadWorkspaceText(file.Value());
             if (!draft || draft->version != source->version || !disk.Succeeded() || disk.Value() != draft->disk_text)
-              return Fail<kit::ContextSnapshot>(kit::ErrorCode::Conflict, "Editor or disk baseline changed: " + file.Value().Name());
-            const auto path = std::filesystem::u8path(file.Value().Path()).lexically_relative(workspace.root).generic_u8string();
+              return Fail<kit::ContextSnapshot>(kit::ErrorCode::Conflict, "Editor or disk baseline changed: " + file->Name());
+            const auto path = std::filesystem::u8path(file->Path()).lexically_relative(workspace.root).generic_u8string();
             std::string label(reinterpret_cast<const char*>(path.data()), path.size());
             auto text = "Unsaved workspace file " + label + "\n" + draft->text;
             if (text.size() > remaining)

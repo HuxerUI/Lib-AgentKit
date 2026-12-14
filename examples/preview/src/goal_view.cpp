@@ -81,7 +81,7 @@ View GoalArtifactLabel(std::shared_ptr<kit::AgentRuntime> runtime, kit::Artifact
     name = std::string{};
     auto worker = scope.Launch([runtime, artifact, name]() -> Task<void> {
       auto record = co_await runtime->Artifacts().ReadAsync(artifact);
-      if (record.Succeeded()) name = record.Value().metadata.name;
+      if (record.Succeeded()) name = record->metadata.name;
     });
     return [worker] { worker.Cancel(); };
   }, runtime, artifact);

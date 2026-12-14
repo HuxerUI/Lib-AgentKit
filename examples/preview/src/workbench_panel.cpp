@@ -587,11 +587,11 @@ View ChangesTabView(std::optional<std::filesystem::path> workspace_root, File sc
         status = GitChangesSnapshot{.is_repo = false, .files = {}, .error = res.Error().message};
         co_return;
       }
-      if (res.Value().exit_code != 0) {
+      if (res->exit_code != 0) {
         status = GitChangesSnapshot{.is_repo = false, .files = {}, .error = {}};
         co_return;
       }
-      auto parsed = ParseGitStatusPorcelain(res.Value().output);
+      auto parsed = ParseGitStatusPorcelain(res->output);
       const bool had_selected = !selected_path.Get().empty() &&
           std::ranges::any_of(parsed, [&](const GitChangedFile& f) { return f.path == selected_path.Get(); });
       if (!had_selected) {
@@ -633,11 +633,11 @@ View ChangesTabView(std::optional<std::filesystem::path> workspace_root, File sc
           }
         } else {
           auto res = RunGit(scratch_dir, root, {"diff", "--no-color", "--", chosen});
-          if (res.Succeeded() && !res.Value().output.empty()) {
-            result = std::move(res.Value().output);
+          if (res.Succeeded() && !res->output.empty()) {
+            result = std::move(res->output);
           } else {
             auto staged = RunGit(scratch_dir, root, {"diff", "--cached", "--no-color", "--", chosen});
-            if (staged.Succeeded()) result = std::move(staged.Value().output);
+            if (staged.Succeeded()) result = std::move(staged->output);
           }
         }
         if (result.size() > 128 * 1024) {
@@ -911,7 +911,7 @@ View ImagePreviewView(std::string path) {
         error = raw.Error().message;
         co_return;
       }
-      file_bytes = raw.Value().size();
+      file_bytes = raw->size();
       try {
         auto img = ImageAsset::CopyEncoded(raw.Value());
         if (img.HasValue()) {

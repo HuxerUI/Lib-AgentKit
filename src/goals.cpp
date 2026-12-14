@@ -230,7 +230,7 @@ AgentResult<ActionParty> GoalParty(const RuntimeState& state, const PrincipalId&
   }
   auto actor = state.Actor(bound, capability);
   if (!actor.Succeeded()) return actor;
-  if (actor.Value().principal != principal || (bound && actor.Value().session != id)) {
+  if (actor->principal != principal || (bound && actor->session != id)) {
     return Fail<ActionParty>(ErrorCode::PermissionDenied, "The goal belongs to another session or principal");
   }
   return actor;
@@ -607,7 +607,7 @@ Async<Receipt<GoalUpdated>> RuntimeState::UpdateGoal(SessionId id, PrincipalId p
       Accept(principal, command, key, session, result, CommandState::Scheduled);
     }
     const auto receipt = ReceiptFor<GoalUpdated>(principal, command);
-    auto saved = co_await WhenSaved(Persist(session, false, approved ? CommitId{} : receipt.Value().stamp.commit));
+    auto saved = co_await WhenSaved(Persist(session, false, approved ? CommitId{} : receipt->stamp.commit));
     if (!saved.Succeeded()) co_return GoalReceipt::Failure(saved.Error());
     if (goal->verification && goal->verification->revision == result.revision) ScheduleGoalVerification(id, *goal);
     co_return receipt;
@@ -761,22 +761,22 @@ Async<std::optional<Receipt<InteractionConsumed>>> RuntimeState::CheckGoalComple
   std::optional<AgentError> failure;
   bool review = false;
   if (!checked.Succeeded()) failure = checked.Error();
-  else if (checked.Value().status != VerificationStatus::Passed) {
-    failure = Error(ErrorCode::InvalidState, checked.Value().reason.empty() ? "Goal evidence did not pass verification" : checked.Value().reason);
+  else if (checked->status != VerificationStatus::Passed) {
+    failure = Error(ErrorCode::InvalidState, checked->reason.empty() ? "Goal evidence did not pass verification" : checked->reason);
   } else if (!original.Succeeded()) {
     failure = original.Error();
   } else {
-    dependency_sources.insert(dependency_sources.end(), checked.Value().verified.begin(), checked.Value().verified.end());
+    dependency_sources.insert(dependency_sources.end(), checked->verified.begin(), checked->verified.end());
     auto policy = GoalPolicy(*this, session, original.Value(), Capability::CompleteGoal, goal_id);
     policy.sources = dependency_sources;
     auto decision = co_await Decide(std::move(policy));
     if (!current()) co_return Result::Success(std::nullopt);
     if (!decision.Succeeded()) failure = decision.Error();
-    else if (decision.Value().decision == AccessDecision::Deny || decision.Value().decision == AccessDecision::AllowReview) {
-      failure = Error(ErrorCode::PermissionDenied, decision.Value().reason);
+    else if (decision->decision == AccessDecision::Deny || decision->decision == AccessDecision::AllowReview) {
+      failure = Error(ErrorCode::PermissionDenied, decision->reason);
     } else {
       review = !approved && (snapshot.spec.definition.completion == GoalCompletionPolicy::RequireConfirmation ||
-          decision.Value().decision == AccessDecision::RequireConfirmation);
+          decision->decision == AccessDecision::RequireConfirmation);
       auto sources = co_await ValidateInputSources(session, job.actor, dependency_sources);
       if (!sources.Succeeded()) failure = sources.Error();
     }
@@ -1049,10 +1049,10 @@ Async<std::optional<ModelContent>> RuntimeState::GoalContext(const RunExecution&
   policy.recipient_model = run.view.model.id;
   auto allowed = co_await Require(std::move(policy));
   if (!allowed.Succeeded()) co_return Result::Failure(allowed.Error());
-  auto content = ToWireJson(definition.Value().completion_conditions).dump();
+  auto content = ToWireJson(definition->completion_conditions).dump();
   co_return Result::Success(ModelContent{ModelContent::Role::Context,
       "Goal (" + ref.id.value + ", revision " + std::to_string(ref.version) + "): " +
-      definition.Value().objective + "\nCompletion conditions: " + std::move(content)});
+      definition->objective + "\nCompletion conditions: " + std::move(content)});
 }
 
 } // namespace detail

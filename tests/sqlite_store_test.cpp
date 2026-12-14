@@ -1943,8 +1943,8 @@ huxerui::Task<void> VerifyRework(huxerui::File file, SavedRework& saved, bool re
                                    kit::JsonValue{input.input.text}};
           auto staged = co_await context.CallToolAsync(std::move(request));
           if (!staged.Succeeded()) co_return kit::AgentResult<kit::RunCompletion>::Failure(staged.Error());
-          if (staged.Value().outcome != kit::ToolOutcome::Succeeded)
-            co_return kit::AgentResult<kit::RunCompletion>::Failure(*staged.Value().reason);
+          if (staged->outcome != kit::ToolOutcome::Succeeded)
+            co_return kit::AgentResult<kit::RunCompletion>::Failure(*staged->reason);
         }
         co_return kit::AgentResult<kit::RunCompletion>::Success({});
       }}));

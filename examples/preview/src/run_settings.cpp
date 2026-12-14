@@ -370,7 +370,7 @@ kit::PolicyDecision RouteToolReview(const kit::PolicyRequest& request, Permissio
 kit::ToolReviewer MakeToolReviewer(File export_folder, std::optional<kit::AgentResult<kit::ModelRegistration>> model,
     std::shared_ptr<std::weak_ptr<kit::AgentRuntime>> runtime) {
   const auto id = model ? "ganwork.tool-review.model/v1" : "ganwork.tool-review";
-  const auto version = model && model->Succeeded() ? ReviewModelRevision(model->Value().ref) : 1;
+  const auto version = model && model->Succeeded() ? ReviewModelRevision((*model)->ref) : 1;
   const auto timeout = model ? 15s : 3s;
   return {id, version, timeout, [export_folder = std::move(export_folder), model = std::move(model),
       runtime = std::move(runtime)](kit::ToolReviewRequest request)

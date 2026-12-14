@@ -221,13 +221,13 @@ struct McpConnections::Connection {
       auto read = co_await stream.Body().ReadAsync(16384);
       if (stopped()) co_return cancelled();
       if (!read.Succeeded()) co_return Failure<Json>(kit::ErrorCode::ProviderFailure, "The MCP response stream ended unexpectedly");
-      if (read.Value().empty()) {
+      if (read->empty()) {
         if (!sse) co_return Result::Success(Json::parse(buffer));
         break;
       }
-      total += read.Value().size();
+      total += read->size();
       if (total > response_limit) co_return Failure<Json>(kit::ErrorCode::BudgetExceeded, "MCP response is too large");
-      buffer.append(reinterpret_cast<const char*>(read.Value().data()), read.Value().size());
+      buffer.append(reinterpret_cast<const char*>(read->data()), read->size());
       if (!sse) continue;
       std::size_t begin = 0;
       for (auto end = buffer.find('\n', begin); end != buffer.npos; end = buffer.find('\n', begin)) {
@@ -301,7 +301,7 @@ struct McpConnections::Connection {
 #endif
       auto received = co_await Transmit(std::move(message), request.stop);
       if (!received.Succeeded()) co_return Result::Failure(received.Error());
-      if (server.legacy && received.Value().contains("result")) received.Value()["result"]["resultType"] = "complete";
+      if (server.legacy && received->contains("result")) received.Value()["result"]["resultType"] = "complete";
       co_return Result::Success(DecodeJson(received.Value()));
     } catch (const std::exception&) {
       co_return Failure<kit::JsonValue>(kit::ErrorCode::ProtocolError, "Invalid MCP response or endpoint configuration");
@@ -464,7 +464,7 @@ Task<void> McpConnections::Start() {
         try {
           if (connection.ledger.Exists()) {
             auto stat = co_await connection.ledger.StatAsync();
-            if (!stat.Succeeded() || stat.Value().size > ledger_limit) throw std::invalid_argument("Unexpected catalog history size");
+            if (!stat.Succeeded() || stat->size > ledger_limit) throw std::invalid_argument("Unexpected catalog history size");
             auto raw = co_await connection.ledger.ReadStringAsync();
             if (!raw.Succeeded()) throw std::runtime_error("Missing catalog history");
             connection.versions = Json::parse(raw.Value());

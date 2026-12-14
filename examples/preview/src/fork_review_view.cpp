@@ -124,18 +124,18 @@ kit::Async<ComparisonReceipt> SubmitComparison(std::shared_ptr<kit::AgentRuntime
   using Result = kit::AgentResult<ComparisonReceipt>;
   const auto receipt = co_await runtime->ForkReviews().CreateComparisonAsync(submission.command, submission.request);
   if (receipt.Succeeded()) {
-    if (const auto* created = std::get_if<kit::ForkReviewCreated>(&receipt.Value().outcome))
+    if (const auto* created = std::get_if<kit::ForkReviewCreated>(&receipt->outcome))
       co_return Result::Success(created->review);
   }
   if (receipt.Succeeded() || receipt.Error().code == kit::ErrorCode::CommitUncertain) {
     auto known = co_await runtime->Commands().ReadAsync(submission.command);
     if (known.Succeeded()) {
-      if (const auto* created = known.Value().result ? std::get_if<kit::ForkReviewCreated>(&*known.Value().result) : nullptr)
+      if (const auto* created = known->result ? std::get_if<kit::ForkReviewCreated>(&*known->result) : nullptr)
         co_return Result::Success(created->review);
-      if (known.Value().failure) co_return Result::Failure(*known.Value().failure);
-      if (known.Value().approval) co_return Result::Success(*known.Value().approval);
+      if (known->failure) co_return Result::Failure(*known->failure);
+      if (known->approval) co_return Result::Success(*known->approval);
     }
-    if (receipt.Succeeded()) co_return Result::Success(std::get<kit::PendingApproval>(receipt.Value().outcome));
+    if (receipt.Succeeded()) co_return Result::Success(std::get<kit::PendingApproval>(receipt->outcome));
   }
   co_return Result::Failure(receipt.Error());
 }
@@ -165,7 +165,7 @@ View NewComparison(std::shared_ptr<kit::AgentRuntime> runtime, std::shared_ptr<k
     if (!ref) return std::function<void()>{[] {}};
     const auto load = tasks.Launch([runtime, input, unavailable, ref]() -> Task<void> {
       auto artifact = co_await runtime->Artifacts().ReadAsync(*ref);
-      if (artifact.Succeeded()) input = std::make_shared<const kit::ArtifactMetadata>(artifact.Value().metadata);
+      if (artifact.Succeeded()) input = std::make_shared<const kit::ArtifactMetadata>(artifact->metadata);
       else unavailable = true;
     });
     return std::function<void()>{[load] { load.Cancel(); }};
@@ -299,20 +299,20 @@ kit::Async<CandidatePreview> LoadPreview(std::shared_ptr<kit::AgentRuntime> runt
   using Result = kit::AgentResult<CandidatePreview>;
   auto record = co_await runtime->Artifacts().ReadAsync(ref);
   if (!record.Succeeded()) co_return Result::Failure(record.Error());
-  if (record.Value().metadata.type == ImplementationEvidence) {
+  if (record->metadata.type == ImplementationEvidence) {
     auto diffs = co_await PreviewCodeCandidate(runtime, std::move(evidence), ref);
     if (!diffs.Succeeded()) co_return Result::Failure(diffs.Error());
-    co_return Result::Success({.metadata = record.Value().metadata, .code_diffs = std::move(diffs).Value()});
+    co_return Result::Success({.metadata = record->metadata, .code_diffs = std::move(diffs).Value()});
   }
   auto result = co_await runtime->Artifacts().PreviewAsync(ref);
   if (!result.Succeeded()) co_return Result::Failure(result.Error());
-  CandidatePreview item{.metadata = record.Value().metadata, .message = result.Value().summary};
-  if (result.Value().structured && item.metadata.type == DesignArtifactType) {
-    auto board = ParseDesign(*result.Value().structured);
+  CandidatePreview item{.metadata = record->metadata, .message = result->summary};
+  if (result->structured && item.metadata.type == DesignArtifactType) {
+    auto board = ParseDesign(*result->structured);
     if (!board.Succeeded()) co_return Result::Failure(board.Error());
     item.board = std::make_shared<const DesignBoard>(std::move(board).Value());
-  } else if (result.Value().structured) {
-    auto outline = ReadPresentationOutline(*result.Value().structured);
+  } else if (result->structured) {
+    auto outline = ReadPresentationOutline(*result->structured);
     if (outline.Succeeded()) item.deck = std::move(outline).Value();
   }
   co_return Result::Success(std::move(item));
@@ -378,10 +378,10 @@ kit::Async<kit::ToolExecutionResult> ReadPublishedAdoption(std::shared_ptr<kit::
     const auto resource = design ? DesignTargetBaseline(ref) : PresentationTargetBaseline(ref);
     if (resource.target != target.target) continue;
     auto record = co_await runtime->Artifacts().ReadAsync(ref);
-    if (!record.Succeeded() || record.Value().session != session->summary.id ||
-        record.Value().metadata.type != (design ? DesignArtifactType : PresentationArtifactType)) co_return unavailable();
+    if (!record.Succeeded() || record->session != session->summary.id ||
+        record->metadata.type != (design ? DesignArtifactType : PresentationArtifactType)) co_return unavailable();
     if (resource == target) baseline = true;
-    if (record.Value().call == call.id && record.Value().run == call.run) {
+    if (record->call == call.id && record->run == call.run) {
       if (applied) co_return unavailable();
       applied = ref;
       version = resource.expected;
@@ -503,15 +503,15 @@ View ComparisonDetail(std::shared_ptr<kit::AgentRuntime> runtime, std::shared_pt
           if (!workspace) { busy = false; operation_error = "Open the target workspace to adopt code."; co_return; }
           auto scope = co_await InspectCodeAdoption(runtime, services.evidence, *workspace, ref);
           if (!scope.Succeeded()) { busy = false; operation_error = scope.Error().message; co_return; }
-          parts = std::move(scope.Value().parts);
-          targets = std::move(scope.Value().targets);
+          parts = std::move(scope->parts);
+          targets = std::move(scope->targets);
         } else {
           const bool presentation = agent == PptAgent;
           std::optional<kit::ArtifactRef> baseline;
           for (const auto& artifact : std::views::reverse(target->artifacts)) {
             auto record = co_await runtime->Artifacts().ReadAsync(artifact);
-            if (record.Succeeded() && record.Value().session == target->summary.id &&
-                record.Value().metadata.type == (presentation ? PresentationArtifactType : DesignArtifactType)) {
+            if (record.Succeeded() && record->session == target->summary.id &&
+                record->metadata.type == (presentation ? PresentationArtifactType : DesignArtifactType)) {
               baseline = artifact;
               break;
             }

@@ -7,7 +7,7 @@ Async<void> RuntimeState::CheckOperation(PolicyRequest request, std::vector<Capa
   const auto capability = request.capability;
   auto decision = co_await Decide(std::move(request));
   if (!decision.Succeeded()) co_return AgentResult<void>::Failure(decision.Error());
-  switch (decision.Value().decision) {
+  switch (decision->decision) {
   case AccessDecision::Allow:
     break;
   case AccessDecision::RequireConfirmation:
@@ -22,7 +22,7 @@ Async<void> RuntimeState::CheckOperation(PolicyRequest request, std::vector<Capa
   case AccessDecision::AllowReview:
     co_return Fail<void>(ErrorCode::PermissionDenied, "Operation approval requires a human decision");
   case AccessDecision::Deny:
-    co_return Fail<void>(ErrorCode::PermissionDenied, decision.Value().reason);
+    co_return Fail<void>(ErrorCode::PermissionDenied, decision->reason);
   }
   co_return AgentResult<void>::Success();
 }

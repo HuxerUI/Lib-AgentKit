@@ -231,7 +231,7 @@ Async<Receipt<SessionCreated>> RuntimeState::Create(std::shared_ptr<RuntimeState
   const auto operation = fork ? Capability::ForkSession : Capability::CreateSession;
   auto actor = self->Actor(bound, operation);
   if (!actor.Succeeded()) co_return Result::Failure(actor.Error());
-  const auto user = actor.Value().principal;
+  const auto user = actor->principal;
   const auto& side = request.side_chat;
   const auto* initial = std::get_if<SendInput>(&request.initial);
   if (side && (bound || fork || request.options.retention != SessionRetention::Ephemeral ||
@@ -248,11 +248,11 @@ Async<Receipt<SessionCreated>> RuntimeState::Create(std::shared_ptr<RuntimeState
   if (request.options.project && self->options.project) {
     auto project = co_await self->options.project(*request.options.project);
     if (!project.Succeeded()) co_return Result::Failure(project.Error());
-    if (project.Value().project != request.options.project) {
+    if (project->project != request.options.project) {
       co_return Fail<Receipt<SessionCreated>>(ErrorCode::NotFound, "Project unavailable");
     }
-    if (request.options.workspace && std::ranges::find(project.Value().workspaces, *request.options.workspace) ==
-                                      project.Value().workspaces.end()) {
+    if (request.options.workspace && std::ranges::find(project->workspaces, *request.options.workspace) ==
+                                      project->workspaces.end()) {
       co_return Fail<Receipt<SessionCreated>>(ErrorCode::PermissionDenied, "Workspace is outside the project");
     }
   }
@@ -261,8 +261,8 @@ Async<Receipt<SessionCreated>> RuntimeState::Create(std::shared_ptr<RuntimeState
   if (approved && approved->new_agent != agent->second.ref) {
     co_return Fail<Receipt<SessionCreated>>(ErrorCode::Conflict, "The approved agent revision changed");
   }
-  if (bound && agent->first != actor.Value().agent->id) {
-    const auto& targets = self->agents.at(actor.Value().agent->id).collaboration_targets;
+  if (bound && agent->first != actor->agent->id) {
+    const auto& targets = self->agents.at(actor->agent->id).collaboration_targets;
     if (std::ranges::find(targets, agent->first) == targets.end()) {
       co_return Fail<Receipt<SessionCreated>>(ErrorCode::PermissionDenied, "Target agent is outside the declared collaboration scope");
     }
@@ -328,7 +328,7 @@ Async<Receipt<SessionCreated>> RuntimeState::Create(std::shared_ptr<RuntimeState
       .retention = request.options.retention,
       .origin = {.kind = side ? SessionOriginKind::SideChat : fork ? SessionOriginKind::Forked : SessionOriginKind::Created,
                  .creator = actor.Value(), .source_session = side ? std::optional{side->source} :
-                     fork ? std::optional{fork->session} : actor.Value().session,
+                     fork ? std::optional{fork->session} : actor->session,
                  .fork_point = fork, .side_chat_selection = side ? side->selected : std::vector<SourceSlice>{}},
       .sequence = 1};
   if (fork) {
@@ -461,7 +461,7 @@ Async<Receipt<SessionCreated>> RuntimeState::Create(std::shared_ptr<RuntimeState
   if (prior.Value()) co_return AgentResult<Receipt<SessionCreated>>::Success(*prior.Value());
   if (!confirmation.empty() && !(candidate && candidate->inspect)) {
     if (candidate) co_return Fail<Receipt<SessionCreated>>(ErrorCode::Conflict, "The candidate needs a different approval");
-    auto home = actor.Value().session ? actor.Value().session : fork ? std::optional{fork->session} : std::nullopt;
+    auto home = actor->session ? actor->session : fork ? std::optional{fork->session} : std::nullopt;
     if (!home) co_return Fail<Receipt<SessionCreated>>(ErrorCode::PermissionDenied, "No session can display the approval");
     auto summary = "Assistant: " + agent->second.display_name;
     if (!request.options.title.empty()) summary += "\nConversation: " + request.options.title;
@@ -506,8 +506,8 @@ Async<Receipt<SessionCreated>> RuntimeState::Create(std::shared_ptr<RuntimeState
     if (session.summary.project && self->options.project) {
       auto project = co_await self->options.project(*session.summary.project);
       if (!project.Succeeded()) co_return Result::Failure(project.Error());
-      if (project.Value().project != session.summary.project ||
-          std::ranges::find(project.Value().workspaces, *session.summary.workspace) == project.Value().workspaces.end())
+      if (project->project != session.summary.project ||
+          std::ranges::find(project->workspaces, *session.summary.workspace) == project->workspaces.end())
         co_return Fail<Receipt<SessionCreated>>(ErrorCode::PermissionDenied, "Allocated workspace is outside the project");
     }
     auto target_policy = self->CollaborationAccess(actor.Value(), Capability::CreateSession, session);
@@ -543,7 +543,7 @@ Async<Receipt<SessionCreated>> RuntimeState::Create(std::shared_ptr<RuntimeState
     if (!versions.Succeeded()) co_return Result::Failure(versions.Error());
     for (auto& message : session.messages) FilterHistoryArtifacts(message, versions.Value(), true);
     std::erase_if(session.messages, [&](const Message& message) {
-      return !sources.Value().contains(message.ref.session) || message.blocks.empty();
+      return !sources->contains(message.ref.session) || message.blocks.empty();
     });
     prior = co_await resolve_replay();
     if (!prior.Succeeded()) co_return Result::Failure(prior.Error());
@@ -561,7 +561,7 @@ Async<Receipt<SessionCreated>> RuntimeState::Create(std::shared_ptr<RuntimeState
   }
   auto current = self->Actor(bound, operation);
   if (!current.Succeeded()) co_return Result::Failure(current.Error());
-  if (current.Value().principal != user) co_return Fail<Receipt<SessionCreated>>(ErrorCode::PermissionDenied, "The acting principal changed");
+  if (current->principal != user) co_return Fail<Receipt<SessionCreated>>(ErrorCode::PermissionDenied, "The acting principal changed");
   if (side && selection_epoch != self->access_revision)
     co_return Fail<Receipt<SessionCreated>>(ErrorCode::Conflict, "Selection access changed before creating the side chat");
   if (fork) {
@@ -699,12 +699,12 @@ Async<Receipt<RunAccepted>> RuntimeState::Send(std::shared_ptr<RuntimeState> sel
   const auto binding_revision = session.summary.binding_revision;
   auto binding = co_await self->ResolveStart(session, user, start);
   if (!binding.Succeeded()) co_return AgentResult<Receipt<RunAccepted>>::Failure(binding.Error());
-  valid = co_await self->ValidateUserSources(session, user, input.context, binding.Value().model.id);
+  valid = co_await self->ValidateUserSources(session, user, input.context, binding->model.id);
   if (!valid.Succeeded()) co_return AgentResult<Receipt<RunAccepted>>::Failure(valid.Error());
   const auto attachment_epoch = self->access_revision;
-  auto attachments = co_await self->PrepareInputAttachments(session, user, input, binding.Value().model);
+  auto attachments = co_await self->PrepareInputAttachments(session, user, input, binding->model);
   if (!attachments.Succeeded()) co_return AgentResult<Receipt<RunAccepted>>::Failure(attachments.Error());
-  auto conclusions = co_await self->ResolveConclusions(id, user, input, binding.Value().model.id);
+  auto conclusions = co_await self->ResolveConclusions(id, user, input, binding->model.id);
   if (!conclusions.Succeeded()) co_return AgentResult<Receipt<RunAccepted>>::Failure(conclusions.Error());
   input.side_chat_conclusions.clear();
   input.recovered_conclusions.clear();
@@ -727,7 +727,7 @@ Async<Receipt<RunAccepted>> RuntimeState::Send(std::shared_ptr<RuntimeState> sel
   if (session.summary.active_run || session.consuming || session.summary.queued_inputs) {
     co_return Fail<Receipt<RunAccepted>>(ErrorCode::Busy, "Session has active or queued work");
   }
-  if (!attachments.Value().empty() && attachment_epoch != self->access_revision)
+  if (!attachments->empty() && attachment_epoch != self->access_revision)
     co_return Fail<Receipt<RunAccepted>>(ErrorCode::Conflict, "Attachment authorization changed");
   valid = self->CommitInputAttachments(session, input, std::move(attachments).Value());
   if (!valid.Succeeded()) co_return AgentResult<Receipt<RunAccepted>>::Failure(valid.Error());
@@ -750,12 +750,12 @@ Async<Receipt<InputQueued>> RuntimeState::Queue(std::shared_ptr<RuntimeState> se
   if (!checked.Succeeded()) co_return AgentResult<Receipt<InputQueued>>::Failure(checked.Error());
   auto binding = co_await self->ResolveStart(session, user, start);
   if (!binding.Succeeded()) co_return AgentResult<Receipt<InputQueued>>::Failure(binding.Error());
-  checked = co_await self->ValidateUserSources(session, user, input.context, binding.Value().model.id);
+  checked = co_await self->ValidateUserSources(session, user, input.context, binding->model.id);
   if (!checked.Succeeded()) co_return AgentResult<Receipt<InputQueued>>::Failure(checked.Error());
   const auto attachment_epoch = self->access_revision;
-  auto attachments = co_await self->PrepareInputAttachments(session, user, input, binding.Value().model);
+  auto attachments = co_await self->PrepareInputAttachments(session, user, input, binding->model);
   if (!attachments.Succeeded()) co_return AgentResult<Receipt<InputQueued>>::Failure(attachments.Error());
-  auto conclusions = co_await self->ResolveConclusions(id, user, input, binding.Value().model.id);
+  auto conclusions = co_await self->ResolveConclusions(id, user, input, binding->model.id);
   if (!conclusions.Succeeded()) co_return AgentResult<Receipt<InputQueued>>::Failure(conclusions.Error());
   input.side_chat_conclusions.clear();
   input.recovered_conclusions.clear();
@@ -763,7 +763,7 @@ Async<Receipt<InputQueued>> RuntimeState::Queue(std::shared_ptr<RuntimeState> se
   if (auto prior = co_await Replay<InputQueued>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   auto open = CheckOpen(session);
   if (!open.Succeeded()) co_return AgentResult<Receipt<InputQueued>>::Failure(open.Error());
-  if (!attachments.Value().empty() && attachment_epoch != self->access_revision)
+  if (!attachments->empty() && attachment_epoch != self->access_revision)
     co_return Fail<Receipt<InputQueued>>(ErrorCode::Conflict, "Attachment authorization changed");
   checked = self->CommitInputAttachments(session, input, std::move(attachments).Value());
   if (!checked.Succeeded()) co_return AgentResult<Receipt<InputQueued>>::Failure(checked.Error());
@@ -958,7 +958,7 @@ Async<Receipt<RunAccepted>> RuntimeState::Restart(std::shared_ptr<RuntimeState> 
       }
     }
   }
-  auto attachments = co_await self->CheckModelAttachments(session, user, input.attachments, binding.Value().model);
+  auto attachments = co_await self->CheckModelAttachments(session, user, input.attachments, binding->model);
   if (!attachments.Succeeded()) co_return AgentResult<Receipt<RunAccepted>>::Failure(attachments.Error());
   if (auto prior = co_await Replay<RunAccepted>(*self, user, command, key)) co_return co_await self->ReplayReceipt(std::move(*prior));
   if (session.summary.lifecycle != SessionLifecycle::Open || version != session.summary.binding_revision) {

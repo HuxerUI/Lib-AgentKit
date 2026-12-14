@@ -90,11 +90,11 @@ kit::AgentResult<kit::ArtifactDraft> StageVerificationScreenshot(const File& dir
     return Missing<kit::ArtifactDraft>("The workspace tests did not produce the required implementation screenshot");
   }
   auto info = captured.Stat();
-  if (!info.Succeeded() || info.Value().size > max_screenshot_bytes) {
+  if (!info.Succeeded() || info->size > max_screenshot_bytes) {
     return Missing<kit::ArtifactDraft>("The implementation screenshot exceeds the 8 MiB limit");
   }
   auto bytes = captured.ReadBytes();
-  if (!bytes.Succeeded() || bytes.Value().size() > max_screenshot_bytes) {
+  if (!bytes.Succeeded() || bytes->size() > max_screenshot_bytes) {
     return Missing<kit::ArtifactDraft>("The implementation screenshot could not be read");
   }
   auto image = DecodeVerificationScreenshot(std::move(bytes).Value());
@@ -102,9 +102,9 @@ kit::AgentResult<kit::ArtifactDraft> StageVerificationScreenshot(const File& dir
   auto dest = directory.Child(call.value + ".png");
   auto output = dest.OpenRandomAccess(huxerui::FileAccessMode::WriteOnly, huxerui::FileOpenMode::CreateNew);
   if (!output.Succeeded()) return Missing<kit::ArtifactDraft>("The screenshot could not be staged for this test call");
-  const auto payload = image.Value().EncodedBytes();
-  const auto written = output.Value().WriteAt(0, payload);
-  const auto closed = output.Value().Close();
+  const auto payload = image->EncodedBytes();
+  const auto written = output->WriteAt(0, payload);
+  const auto closed = output->Close();
   if (!written.Succeeded() || !closed.Succeeded()) {
     static_cast<void>(dest.Delete());
     return Missing<kit::ArtifactDraft>("The screenshot could not be saved");
@@ -123,11 +123,11 @@ kit::Async<huxerui::ImageAsset> LoadVerificationScreenshot(
   huxerui::Bytes contents;
   while (true) {
     auto chunk = co_await stream.ReadAsync(64 * 1024);
-    if (!chunk.Succeeded() || chunk.Value().size() > max_screenshot_bytes - contents.size()) {
+    if (!chunk.Succeeded() || chunk->size() > max_screenshot_bytes - contents.size()) {
       co_return Missing<huxerui::ImageAsset>("The implementation screenshot could not be read");
     }
-    if (chunk.Value().empty()) break;
-    contents.insert(contents.end(), chunk.Value().begin(), chunk.Value().end());
+    if (chunk->empty()) break;
+    contents.insert(contents.end(), chunk->begin(), chunk->end());
   }
   co_return DecodeVerificationScreenshot(std::move(contents));
 }
@@ -140,7 +140,7 @@ kit::ArtifactStore WithWorkspaceEvidence(kit::ArtifactStore fallback, File direc
         auto file = FileFor(directory, request);
         if (!file) co_return Missing<kit::ArtifactPreview>();
         auto size = co_await file->StatAsync();
-        if (!size.Succeeded() || size.Value().size > (screenshot ? max_screenshot_bytes : max_evidence_bytes))
+        if (!size.Succeeded() || size->size > (screenshot ? max_screenshot_bytes : max_evidence_bytes))
           co_return Missing<kit::ArtifactPreview>();
         if (screenshot) co_return kit::AgentResult<kit::ArtifactPreview>::Success({
             .artifact = request.artifact, .summary = "Implementation screenshot"});
@@ -171,7 +171,7 @@ kit::ArtifactStore WithWorkspaceEvidence(kit::ArtifactStore fallback, File direc
         }
         auto item = co_await preview(std::move(request.resource));
         if (!item.Succeeded()) co_return Result::Failure(item.Error());
-        const auto* object = item.Value().structured ? std::get_if<kit::JsonValue::Object>(&item.Value().structured->value) : nullptr;
+        const auto* object = item->structured ? std::get_if<kit::JsonValue::Object>(&item->structured->value) : nullptr;
         const auto field = [object](std::string_view name) -> const std::string* {
           if (!object) return nullptr;
           const auto found = object->find(std::string(name));

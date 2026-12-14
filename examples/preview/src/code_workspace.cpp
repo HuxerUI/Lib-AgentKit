@@ -37,18 +37,18 @@ bool PendingWorktree(const std::filesystem::path& path) {
     const auto dotgit = File((folder / ".git").u8string());
     const auto info = dotgit.Stat();
     if (info.Succeeded()) {
-      if (info.Value().type != huxerui::FileType::File || info.Value().size > 8192) return false;
+      if (info->type != huxerui::FileType::File || info->size > 8192) return false;
       auto pointer = dotgit.ReadString();
-      if (!pointer.Succeeded() || !pointer.Value().starts_with("gitdir: ")) return false;
-      auto target = pointer.Value().substr(8);
+      if (!pointer.Succeeded() || !pointer->starts_with("gitdir: ")) return false;
+      auto target = pointer->substr(8);
       while (!target.empty() && (target.back() == '\r' || target.back() == '\n')) target.pop_back();
       const auto git = File((folder / std::filesystem::u8path(target)).u8string());
       if (git.Child("agentkit-discard").Exists()) return true;
       const auto lock = git.Child("locked");
       auto state = lock.Stat();
-      if (!state.Succeeded() || state.Value().size > 4096) return false;
+      if (!state.Succeeded() || state->size > 4096) return false;
       auto reason = lock.ReadString();
-      return reason.Succeeded() && reason.Value().starts_with("AgentKit:");
+      return reason.Succeeded() && reason->starts_with("AgentKit:");
     }
     const auto parent = folder.parent_path();
     if (parent == folder) break;
@@ -80,7 +80,7 @@ bool ValidWorkspaceId(std::string_view id) {
 
 std::optional<CodeWorkspace> ReadWorkspace(File file, kit::WorkspaceId id) {
   auto value = file.ReadString();
-  if (!value.Succeeded() || value.Value().empty()) return {};
+  if (!value.Succeeded() || value->empty()) return {};
   std::string path = std::move(value).Value();
   std::optional<kit::ProjectId> project;
   const bool prepared_fork = path.starts_with('{');

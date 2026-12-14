@@ -74,12 +74,12 @@ View BrowserExportCard(File file, kit::ArtifactRef artifact, std::weak_ptr<kit::
       const auto owner = runtime.lock();
       if (owner) {
         auto allowed = co_await owner->Artifacts().ReadAsync(artifact);
-        if (allowed.Succeeded() && allowed.Value().metadata.type == PresentationArtifactType) {
+        if (allowed.Succeeded() && allowed->metadata.type == PresentationArtifactType) {
           const auto info = file.Stat();
-          if (info.Succeeded() && info.Value().size > 0 && info.Value().size <= max_size) {
+          if (info.Succeeded() && info->size > 0 && info->size <= max_size) {
             auto bytes = file.ReadBytes();
-            if (bytes.Succeeded() && bytes.Value().size() == info.Value().size) {
-              if (!DownloadPowerPoint(bytes.Value().data(), bytes.Value().size(), file.Name().c_str()))
+            if (bytes.Succeeded() && bytes->size() == info->size) {
+              if (!DownloadPowerPoint(bytes->data(), bytes->size(), file.Name().c_str()))
                 error = "Click Download PowerPoint again to start the browser download.";
               downloading = false;
               co_return;
@@ -754,23 +754,23 @@ kit::Async<std::vector<AffectedPresentation>> ListAffectedPresentations(
   auto impact = co_await runtime->Artifacts().InspectImpactAsync(query);
   if (!impact.Succeeded()) co_return Result::Failure(impact.Error());
   std::vector<AffectedPresentation> decks;
-  for (const auto& affected : impact.Value().affected) {
+  for (const auto& affected : impact->affected) {
     auto deck = co_await runtime->Artifacts().ReadAsync(affected.affected);
-    if (!deck.Succeeded() || deck.Value().metadata.type != "presentation/pptx") continue;
-    auto owner = co_await runtime->Sessions().OpenAsync(deck.Value().session);
+    if (!deck.Succeeded() || deck->metadata.type != "presentation/pptx") continue;
+    auto owner = co_await runtime->Sessions().OpenAsync(deck->session);
     if (!owner.Succeeded()) continue;
     const auto current = owner.Value()->Snapshot();
     if (!current || current->summary.project != query.project || HasLaterVersion(*current, affected.affected)) continue;
-    AffectedPresentation entry{deck.Value().metadata.name + " v" + std::to_string(affected.affected.version),
+    AffectedPresentation entry{deck->metadata.name + " v" + std::to_string(affected.affected.version),
         affected.approximate};
     if (affected.parts.empty()) {
-      entry.destinations.emplace_back(PresentationLocation{deck.Value().session, affected.affected}, "Review presentation");
+      entry.destinations.emplace_back(PresentationLocation{deck->session, affected.affected}, "Review presentation");
     } else {
-      for (const auto& part : deck.Value().parts) {
+      for (const auto& part : deck->parts) {
         if (std::ranges::find(affected.parts, part.id) == affected.parts.end()) continue;
         const auto page = PresentationPartPage(part.id);
         if (!page) continue;
-        entry.destinations.emplace_back(PresentationLocation{deck.Value().session, affected.affected, part.id},
+        entry.destinations.emplace_back(PresentationLocation{deck->session, affected.affected, part.id},
             "Review slide " + std::to_string(*page) + " / " + part.label);
       }
     }
@@ -818,9 +818,9 @@ View VerificationReportSummary(kit::ArtifactPreview report, std::shared_ptr<kit:
           tasks.Launch([query, location, runtime, open, results, busy, error]() -> Task<void> {
             auto current = co_await runtime->Artifacts().InspectImpactAsync(query);
             busy = false;
-            auto link = current.Succeeded() ? std::ranges::find(current.Value().affected, location.deck, &kit::ImpactItem::affected)
+            auto link = current.Succeeded() ? std::ranges::find(current->affected, location.deck, &kit::ImpactItem::affected)
                                               : std::vector<kit::ImpactItem>::iterator{};
-            if (!current.Succeeded() || link == current.Value().affected.end() ||
+            if (!current.Succeeded() || link == current->affected.end() ||
                 (location.part && std::ranges::find(link->parts, *location.part) == link->parts.end()) ||
                 (!location.part && !link->parts.empty())) {
               results = std::shared_ptr<const std::vector<AffectedPresentation>>{};
@@ -871,10 +871,10 @@ Task<std::optional<ReportVersion>> ReadReportVersion(std::shared_ptr<kit::AgentR
   const auto* artifact = std::get_if<kit::ArtifactRef>(&ref);
   if (!artifact) co_return std::nullopt;
   auto record = co_await runtime->Artifacts().ReadAsync(*artifact);
-  if (!record.Succeeded() || record.Value().metadata.type != VerificationEvidence) co_return std::nullopt;
+  if (!record.Succeeded() || record->metadata.type != VerificationEvidence) co_return std::nullopt;
   auto preview = co_await runtime->Artifacts().PreviewAsync(*artifact);
   if (!preview.Succeeded()) co_return std::nullopt;
-  co_return ReportVersion{ref, record.Value().metadata.name, std::move(conversation), std::move(preview).Value().summary};
+  co_return ReportVersion{ref, record->metadata.name, std::move(conversation), std::move(preview->summary)};
 }
 
 kit::Async<ReworkChoices> ReadReworkChoices(std::shared_ptr<kit::AgentRuntime> runtime, kit::SessionSummary session,
@@ -882,11 +882,11 @@ kit::Async<ReworkChoices> ReadReworkChoices(std::shared_ptr<kit::AgentRuntime> r
   using Result = kit::AgentResult<ReworkChoices>;
   auto record = co_await runtime->Artifacts().ReadAsync(deck);
   if (!record.Succeeded()) co_return Result::Failure(record.Error());
-  if (record.Value().session != session.id) co_return Result::Failure({.code = kit::ErrorCode::PermissionDenied,
+  if (record->session != session.id) co_return Result::Failure({.code = kit::ErrorCode::PermissionDenied,
       .message = "Open the conversation that owns this presentation to rework it."});
 
   std::vector<kit::SourceRef> inputs;
-  for (const auto& edge : record.Value().dependencies) {
+  for (const auto& edge : record->dependencies) {
     if (edge.output_part == page && edge.input.parts.empty() && !edge.input.text_range &&
         std::ranges::find(inputs, edge.input.source) == inputs.end()) inputs.push_back(edge.input.source);
   }
@@ -902,12 +902,12 @@ kit::Async<ReworkChoices> ReadReworkChoices(std::shared_ptr<kit::AgentRuntime> r
   if (session.project) {
     auto project = co_await runtime->Projects().ReadAsync(*session.project);
     if (!project.Succeeded()) co_return Result::Failure(project.Error());
-    for (const auto& report : project.Value().shared_context) candidates.emplace_back(report, std::string{});
+    for (const auto& report : project->shared_context) candidates.emplace_back(report, std::string{});
     std::optional<kit::PageCursor> cursor;
     do {
       auto list = co_await runtime->Sessions().ListAsync({.project = session.project}, cursor);
       if (!list.Succeeded()) co_return Result::Failure(list.Error());
-      for (const auto& member : list.Value().sessions) {
+      for (const auto& member : list->sessions) {
         if (member.id == session.id) continue;
         auto opened = co_await runtime->Sessions().OpenAsync(member.id);
         if (!opened.Succeeded()) continue;
@@ -915,7 +915,7 @@ kit::Async<ReworkChoices> ReadReworkChoices(std::shared_ptr<kit::AgentRuntime> r
           for (const auto& ref : current->artifacts) candidates.emplace_back(ref, member.title);
         }
       }
-      cursor = list.Value().next;
+      cursor = list->next;
     } while (cursor);
   }
   for (auto& [ref, title] : candidates) {
@@ -1555,12 +1555,12 @@ View StagedPresentationReview(PresentationOutline outline, std::optional<std::si
         export_error = result.Error().message;
         co_return;
       }
-      if (result.Value().cancelled) {
+      if (result->cancelled) {
         export_status = "";
         co_return;
       }
       export_status = as_pdf ? pdf_done_label
-          : (png_done_label + " (" + std::to_string(result.Value().exported_pages) + ")");
+          : (png_done_label + " (" + std::to_string(result->exported_pages) + ")");
     });
   };
 
@@ -1941,11 +1941,11 @@ kit::Async<std::shared_ptr<kit::Conversation>> OpenPresentationReviewAsync(
   auto deck = co_await runtime->Artifacts().ReadAsync(target.deck);
   if (!deck.Succeeded()) co_return Result::Failure(deck.Error());
   const auto view = opened.Value()->Snapshot();
-  const bool is_deck = deck.Value().metadata.type == "presentation/pptx";
-  const bool is_report = deck.Value().metadata.type == ReportDocumentArtifactType;
-  if (!view || deck.Value().session != target.session || (!is_deck && !is_report) ||
+  const bool is_deck = deck->metadata.type == "presentation/pptx";
+  const bool is_report = deck->metadata.type == ReportDocumentArtifactType;
+  if (!view || deck->session != target.session || (!is_deck && !is_report) ||
       std::ranges::find(view->artifacts, target.deck) == view->artifacts.end() ||
-      (target.part && std::ranges::find(deck.Value().parts, *target.part, &kit::ArtifactPart::id) == deck.Value().parts.end())) {
+      (target.part && std::ranges::find(deck->parts, *target.part, &kit::ArtifactPart::id) == deck->parts.end())) {
     co_return Result::Failure({.code = kit::ErrorCode::NotFound, .message = "The selected presentation or slide is unavailable"});
   }
   if (is_deck && HasLaterVersion(*view, target.deck))
@@ -1988,7 +1988,7 @@ View SharedReportsDialog(DialogContext dialog, std::shared_ptr<kit::AgentRuntime
       auto snapshot = co_await projects.ReadAsync(project);
       if (!snapshot.Succeeded()) { error = snapshot.Error().message; co_return; }
       std::vector<SharedReportVersion> reports;
-      for (const auto& ref : snapshot.Value().shared_context) {
+      for (const auto& ref : snapshot->shared_context) {
         auto item = co_await projects.ReadContextAsync(ref);
         if (!item.Succeeded()) continue;
         if (auto report = ReadImportedReportVersion(item.Value()))
@@ -2010,7 +2010,7 @@ View SharedReportsDialog(DialogContext dialog, std::shared_ptr<kit::AgentRuntime
       auto receipt = co_await runtime->Projects().UpdateContextAsync(project, kit::NewCommandId(), std::move(request));
       if (!receipt.Succeeded()) {
         error = receipt.Error().message;
-      } else if (const auto* version = std::get_if<kit::SharedContextRef>(&receipt.Value().outcome)) {
+      } else if (const auto* version = std::get_if<kit::SharedContextRef>(&receipt->outcome)) {
         selected = withdraw ? std::nullopt : std::optional{*version};
         revision = std::nullopt;
         withdrawing = false;
@@ -2276,12 +2276,12 @@ View InlinePresentation(kit::SessionId session_id, kit::ArtifactRef artifact, st
   if (!preview.Get()) return Text(::app::strings::ui_reading_the_source_version, TextRole::Label);
   if (!preview.Get()->structured) return Text(::app::strings::ui_this_slide_could_not_be_found_in);
   const auto outline = ReadPresentationOutline(*preview.Get()->structured);
-  if (!outline.Succeeded() || outline.Value().slides.empty()) return Text(::app::strings::ui_this_slide_could_not_be_found_in);
+  if (!outline.Succeeded() || outline->slides.empty()) return Text(::app::strings::ui_this_slide_could_not_be_found_in);
   const auto version = std::pair{artifact.id, artifact.version};
   const auto& positions = pages.Get();
   const auto saved = positions.find(version);
   const auto page = saved == positions.end() ? 1 : PresentationPartPage(saved->second).value_or(1);
-  const auto size = outline.Value().slides.size();
+  const auto size = outline->slides.size();
   const auto index = std::min(page, size) - 1;
   const auto choose = [pages, version](std::size_t current) {
     auto positions = pages.Get();
@@ -2292,11 +2292,11 @@ View InlinePresentation(kit::SessionId session_id, kit::ArtifactRef artifact, st
   const auto screenshot = structured.find("screenshot_page");
   const bool has_screenshot = screenshot != structured.end() &&
       screenshot->second == JsonValue{static_cast<std::int64_t>(index + 1)};
-  const auto* chart = ChartFor(outline.Value(), outline.Value().slides[index]);
+  const auto* chart = ChartFor(outline.Value(), outline->slides[index]);
   const auto& colors = theme.colors;
   const auto buttons = UseEnvironment<ButtonStyle>();
   const auto controls = PresentationNavigationStyle(buttons, colors.on_surface_variant);
-  const auto title = preview.Get()->name.empty() ? outline.Value().title : preview.Get()->name;
+  const auto title = preview.Get()->name.empty() ? outline->title : preview.Get()->name;
   const auto palette = ResolveDeckPalette(outline.Value(), false);
   const auto snapshot = conversation->Snapshot();
   const bool can_modify = snapshot &&
@@ -2307,7 +2307,7 @@ View InlinePresentation(kit::SessionId session_id, kit::ArtifactRef artifact, st
       Image(::app::images::slides).Tint(colors.primary).With(Frame{.width = 16.0F, .height = 16.0F}),
       Text(title, TextRole::Title).LineLimit(1).Overflow(TextOverflow::Ellipsis).With(Grow()),
   };
-  if (outline.Value().custom_palette || outline.Value().theme)
+  if (outline->custom_palette || outline->theme)
     heading.push_back(PresentationThemeBadge(outline.Value(), colors));
   heading.push_back(Text(StringVariant::Format(::app::strings::ui_version_0, artifact.version), TextRole::Label));
   heading.push_back(PreviewChromeAction(::app::images::open_external,
@@ -2333,7 +2333,7 @@ View InlinePresentation(kit::SessionId session_id, kit::ArtifactRef artifact, st
           Frame{.width = active ? 18.0F : 7.0F, .height = 7.0F}, CornerRadius(4.0F),
           Background(active ? colors.primary : colors.outline),
           Semantics{.role = SemanticRole::Button,
-              .label = StringVariant::Format(::app::strings::ui_slide_number_and_title, i + 1, outline.Value().slides[i].title),
+              .label = StringVariant::Format(::app::strings::ui_slide_number_and_title, i + 1, outline->slides[i].title),
               .selected = active})
           .Key("presentation-inline-dot/" + std::to_string(i + 1)));
     }
@@ -2357,7 +2357,7 @@ View InlinePresentation(kit::SessionId session_id, kit::ArtifactRef artifact, st
         ProvideEnvironment(controls, Button(::app::strings::ui_ppt_revise_slide)
             .OnClick([revising] { revising = !revising.Get(); }).Key("presentation-inline-revise")),
         ProvideEnvironment(PreviewSecondaryButton(buttons, colors), Button(::app::strings::ui_ppt_export_pptx)
-            .OnClick([dialogs, conversation, artifact, deck_title = outline.Value().title] {
+            .OnClick([dialogs, conversation, artifact, deck_title = outline->title] {
               ShowPreviewDialog(dialogs, DialogFactory{[conversation, artifact, deck_title](DialogContext dialog) {
                 return StagedExportDialog(dialog, conversation, artifact, deck_title);
               }});
@@ -2433,7 +2433,7 @@ void ConfigurePreviewArtifactReview(kit::AgentChatOptions& options, std::shared_
     std::optional<std::size_t> page;
     if (screenshot != fields.end()) {
       const auto* number = std::get_if<std::int64_t>(&screenshot->second.value);
-      if (number && *number > 0 && static_cast<std::uint64_t>(*number) <= outline.Value().slides.size())
+      if (number && *number > 0 && static_cast<std::uint64_t>(*number) <= outline->slides.size())
         page = static_cast<std::size_t>(*number);
     }
     return StagedPresentationReview(std::move(outline).Value(), page, preview.artifact, std::move(session), runtime, draft, pages, workspaces)

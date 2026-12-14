@@ -618,11 +618,11 @@ Async<WebHttpResponse> ExecuteWebHttp(std::shared_ptr<HttpClient> client, HttpMe
       }
       co_return FailWeb<WebHttpResponse>(ErrorCode::ProviderFailure, "Could not read HTTP response body");
     }
-    if (chunk.Value().empty()) break;
+    if (chunk->empty()) break;
     const auto remaining = out.body.size() < cap ? static_cast<std::size_t>(cap - out.body.size()) : 0U;
-    const auto take = std::min(chunk.Value().size(), remaining);
-    out.body.append(reinterpret_cast<const char*>(chunk.Value().data()), take);
-    if (take < chunk.Value().size()) {
+    const auto take = std::min(chunk->size(), remaining);
+    out.body.append(reinterpret_cast<const char*>(chunk->data()), take);
+    if (take < chunk->size()) {
       out.truncated = true;
       break;
     }
@@ -647,7 +647,7 @@ public:
     }
     auto key = co_await options_.api_key();
     if (!key.Succeeded()) co_return AgentResult<WebSearchResponse>::Failure(key.Error());
-    if (key.Value().empty() || key.Value().size() > 1024 ||
+    if (key->empty() || key->size() > 1024 ||
         std::ranges::any_of(key.Value(), [](unsigned char ch) { return ch <= 32 || ch >= 127; })) {
       co_return FailWeb<WebSearchResponse>(ErrorCode::PermissionDenied, "Brave search API key is invalid");
     }
@@ -673,13 +673,13 @@ public:
     if (!sent.Succeeded()) {
       co_return FailWeb<WebSearchResponse>(sent.Error().code, "Brave search request failed: " + sent.Error().message);
     }
-    const int status = sent.Value().status_code;
+    const int status = sent->status_code;
     if (status < 200 || status >= 300) {
       const auto code = status == 429 ? ErrorCode::RateLimited
           : (status == 401 || status == 403) ? ErrorCode::PermissionDenied : ErrorCode::ProviderFailure;
       co_return FailWeb<WebSearchResponse>(code, "Brave search returned HTTP " + std::to_string(status));
     }
-    const auto doc = Json::parse(sent.Value().body, nullptr, false);
+    const auto doc = Json::parse(sent->body, nullptr, false);
     if (!doc.is_object() || !doc.contains("web") || !doc.at("web").is_object() ||
         !doc.at("web").contains("results") || !doc.at("web").at("results").is_array()) {
       co_return FailWeb<WebSearchResponse>(ErrorCode::ProviderFailure, "The search provider did not return a result list");
@@ -732,7 +732,7 @@ public:
     }
     auto key = co_await options_.api_key();
     if (!key.Succeeded()) co_return AgentResult<WebSearchResponse>::Failure(key.Error());
-    if (key.Value().empty() || key.Value().size() > 1024) {
+    if (key->empty() || key->size() > 1024) {
       co_return FailWeb<WebSearchResponse>(ErrorCode::PermissionDenied, "Tavily search API key is invalid");
     }
 
@@ -752,13 +752,13 @@ public:
     if (!sent.Succeeded()) {
       co_return FailWeb<WebSearchResponse>(sent.Error().code, "Tavily search request failed: " + sent.Error().message);
     }
-    const int status = sent.Value().status_code;
+    const int status = sent->status_code;
     if (status < 200 || status >= 300) {
       const auto code = status == 429 ? ErrorCode::RateLimited
           : (status == 401 || status == 403) ? ErrorCode::PermissionDenied : ErrorCode::ProviderFailure;
       co_return FailWeb<WebSearchResponse>(code, "Tavily search returned HTTP " + std::to_string(status));
     }
-    const auto doc = Json::parse(sent.Value().body, nullptr, false);
+    const auto doc = Json::parse(sent->body, nullptr, false);
     if (!doc.is_object() || !doc.contains("results") || !doc.at("results").is_array()) {
       co_return FailWeb<WebSearchResponse>(ErrorCode::ProviderFailure, "Tavily did not return a result list");
     }
@@ -820,7 +820,7 @@ public:
     if (options_.api_key) {
       auto key = co_await options_.api_key();
       if (!key.Succeeded()) co_return AgentResult<WebSearchResponse>::Failure(key.Error());
-      if (!key.Value().empty()) headers.push_back({"Authorization", "Bearer " + std::move(key).Value()});
+      if (!key->empty()) headers.push_back({"Authorization", "Bearer " + std::move(key).Value()});
     }
 
     auto sent = co_await ExecuteWebHttp(client_, HttpMethod::Get, std::move(url), std::move(headers), {},
@@ -828,13 +828,13 @@ public:
     if (!sent.Succeeded()) {
       co_return FailWeb<WebSearchResponse>(sent.Error().code, "SearXNG search request failed: " + sent.Error().message);
     }
-    const int status = sent.Value().status_code;
+    const int status = sent->status_code;
     if (status < 200 || status >= 300) {
       const auto code = status == 429 ? ErrorCode::RateLimited
           : (status == 401 || status == 403) ? ErrorCode::PermissionDenied : ErrorCode::ProviderFailure;
       co_return FailWeb<WebSearchResponse>(code, "SearXNG search returned HTTP " + std::to_string(status));
     }
-    const auto doc = Json::parse(sent.Value().body, nullptr, false);
+    const auto doc = Json::parse(sent->body, nullptr, false);
     if (!doc.is_object() || !doc.contains("results") || !doc.at("results").is_array()) {
       co_return FailWeb<WebSearchResponse>(ErrorCode::ProviderFailure, "SearXNG did not return a result list");
     }
@@ -1071,7 +1071,7 @@ ToolDefinition MakeWebSearchTool(WebToolsOptions options) {
         Json results = Json::array();
         Json sources = Json::array();
         std::string fallback;
-        for (const auto& item : result.Value().results) {
+        for (const auto& item : result->results) {
           Json row{{"title", item.title}, {"url", item.url}, {"snippet", item.snippet}};
           if (!item.source_name.empty()) row["source_name"] = item.source_name;
           if (item.published_at) row["published_at"] = *item.published_at;
@@ -1088,8 +1088,8 @@ ToolDefinition MakeWebSearchTool(WebToolsOptions options) {
         ToolExecutionResult output{
             .outcome = ToolOutcome::Succeeded,
             .model_value = detail::FromWireJson(Json{
-                {"query", result.Value().query},
-                {"provider", result.Value().provider},
+                {"query", result->query},
+                {"provider", result->provider},
                 {"results", std::move(results)},
             }),
         };
@@ -1100,8 +1100,8 @@ ToolDefinition MakeWebSearchTool(WebToolsOptions options) {
                   WebSourcesContent,
                   detail::FromWireJson(Json{
                       {"kind", "search"},
-                      {"query", result.Value().query},
-                      {"provider", result.Value().provider},
+                      {"query", result->query},
+                      {"provider", result->provider},
                       {"sources", std::move(sources)},
                   }),
                   std::move(fallback),

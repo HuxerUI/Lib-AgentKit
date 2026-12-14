@@ -170,8 +170,8 @@ kit::Async<std::shared_ptr<const kit::AgentChatAttachment>> AttachmentImports::S
   for (;;) {
     auto read = co_await stream.ReadAsync(std::min<std::size_t>(32 * 1024, budget - bytes.size() + 1));
     if (!read.Succeeded()) co_return Fail<Entry>(kit::ErrorCode::ProviderFailure, "Could not read the selected file.");
-    if (read.Value().empty()) break;
-    if (read.Value().size() > budget - bytes.size()) {
+    if (read->empty()) break;
+    if (read->size() > budget - bytes.size()) {
       co_return Fail<Entry>(kit::ErrorCode::BudgetExceeded, extract_pdf
           ? "PDF documents for text extraction may use up to 16 MB."
           : office_file
@@ -180,7 +180,7 @@ kit::Async<std::shared_ptr<const kit::AgentChatAttachment>> AttachmentImports::S
           ? "Text attachments may use up to 256 KB."
           : "The selected file exceeds the Preview attachment budget.");
     }
-    bytes.insert(bytes.end(), read.Value().begin(), read.Value().end());
+    bytes.insert(bytes.end(), read->begin(), read->end());
   }
   if (bytes.empty()) co_return Fail<Entry>(kit::ErrorCode::InvalidArgument, "The selected file is empty.");
 
@@ -347,9 +347,9 @@ kit::ArtifactStore WithAttachmentImports(kit::ArtifactStore artifacts, std::shar
       co_return Fail<kit::ArtifactPreview>(kit::ErrorCode::NotFound, "Attachment snapshot unavailable.");
     std::optional<kit::JsonValue> structured;
     if (auto reader = co_await file->OpenReadAsync(); reader.Succeeded()) {
-      auto head = co_await reader.Value().ReadAsync(5);
-      if (head.Succeeded() && head.Value().size() == 5 &&
-          std::string_view(reinterpret_cast<const char*>(head.Value().data()), 5) == "%PDF-") {
+      auto head = co_await reader->ReadAsync(5);
+      if (head.Succeeded() && head->size() == 5 &&
+          std::string_view(reinterpret_cast<const char*>(head->data()), 5) == "%PDF-") {
         structured = DecodeJson(nlohmann::json{{"kind", "application/pdf"}, {"file", file->Path()}});
       }
     }

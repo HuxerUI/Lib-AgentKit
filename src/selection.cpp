@@ -128,7 +128,7 @@ Async<std::string> RuntimeState::ResolveSelection(SessionId id, ActionParty acto
     auto stored = co_await ReadArtifact(*ref, actor);
     if (!stored.Succeeded()) co_return Result::Failure(stored.Error());
     image = published(source);
-    if (!image || (stored.Value().record.session != id && !InheritedArtifact(*image, *ref)))
+    if (!image || (stored->record.session != id && !InheritedArtifact(*image, *ref)))
       co_return Fail<std::string>(ErrorCode::NotFound, "Artifact is outside the selected conversation");
     auto parts = slice.parts;
     if (slice.text_range) {
@@ -137,11 +137,11 @@ Async<std::string> RuntimeState::ResolveSelection(SessionId id, ActionParty acto
       parts.push_back(*leaf);
     }
     if (std::ranges::any_of(parts, [&](const auto& part) {
-          return std::ranges::find(stored.Value().record.parts, part, &ArtifactPart::id) == stored.Value().record.parts.end();
+          return std::ranges::find(stored->record.parts, part, &ArtifactPart::id) == stored->record.parts.end();
         })) co_return InvalidSelection("$.parts", "The artifact part is unavailable");
     if (!options.artifact_store.selection)
       co_return Fail<std::string>(ErrorCode::Unsupported, "The host cannot resolve the selected artifact parts");
-    ArtifactSelectionRequest request{{actor, *ref, stored.Value().handle}, std::move(parts), selection_limit};
+    ArtifactSelectionRequest request{{actor, *ref, stored->handle}, std::move(parts), selection_limit};
     if (epoch != access_revision)
       co_return Fail<std::string>(ErrorCode::Conflict, "Selection access changed");
     auto resolved = co_await options.artifact_store.selection(std::move(request));
@@ -176,7 +176,7 @@ Async<void> RuntimeState::PrepareSelectedContext(const SessionData& session, con
     for (const auto& slice : slices) {
       auto text = co_await ResolveSelection(*session.origin.source_session, actor, slice, run.view.model.id);
       if (!text.Succeeded()) co_return AgentResult<void>::Failure(text.Error());
-      bytes += label.size() + text.Value().size();
+      bytes += label.size() + text->size();
       if (bytes > byte_limit) co_return Fail<void>(ErrorCode::BudgetExceeded, "Side chat exceeds the context budget");
       context.emplace_back(ModelContent{ModelContent::Role::Context, std::string(label) + std::move(text).Value()});
     }
@@ -335,7 +335,7 @@ Async<RecoveredDraft> RuntimeState::ReadUnappliedSteerDraft(SessionId id, Princi
   auto restored = co_await RecoverDraft(std::move(id), std::move(user), std::move(input),
       MessageConclusions(*message), std::move(command));
   if (restored.Succeeded() && incomplete)
-    restored.Value().references.push_back({{}, "The original references and Skills were not recorded"});
+    restored->references.push_back({{}, "The original references and Skills were not recorded"});
   co_return restored;
 }
 
@@ -353,7 +353,7 @@ Async<RecoveredDraft> RuntimeState::RecoverDraft(SessionId id, PrincipalId user,
     if (allowed.Succeeded()) {
       auto read = co_await ReadHistoryArtifact(sessions.at(id), actor, ref);
       if (read.Succeeded()) {
-        draft.references.push_back({ref, read.Value().record.metadata.name});
+        draft.references.push_back({ref, read->record.metadata.name});
         continue;
       }
     }
@@ -424,7 +424,7 @@ Async<std::vector<SideChatConclusion>> RuntimeState::ResolveConclusions(SessionI
     auto sources = image->origin.side_chat_selection;
     auto reply = co_await ResolveSelection(ref->session, actor, slice);
     if (!reply.Succeeded()) co_return Result::Failure(reply.Error());
-    bytes += reply.Value().size();
+    bytes += reply->size();
     if (bytes > selection_limit)
       co_return Fail<std::vector<SideChatConclusion>>(ErrorCode::BudgetExceeded, "Selected replies exceed the byte limit");
     conclusions.push_back({std::move(reply).Value(), std::move(sources)});
@@ -447,7 +447,7 @@ Async<std::vector<SideChatConclusion>> RuntimeState::ResolveConclusions(SessionI
   for (const auto& ref : send.recovered_steer_conclusions) {
     const auto input = UnappliedSteer(id, user, ref.command);
     if (!input.Succeeded()) co_return Result::Failure(input.Error());
-    const auto original = MessageConclusions(*input.Value().second);
+    const auto original = MessageConclusions(*input->second);
     if (ref.index >= original.size())
       co_return Fail<std::vector<SideChatConclusion>>(ErrorCode::NotFound, "Original conclusion is unavailable");
     if (!reused_steers.emplace(ref.command, ref.index).second)
@@ -519,9 +519,9 @@ Async<std::vector<std::string>> Conversation::ReadSelectionsAsync(std::vector<So
       if (!part.Succeeded()) co_return Result::Failure(part.Error());
       if (runtime->access_revision != epoch)
         co_return Result::Failure(detail::Error(ErrorCode::Conflict, "Selection access changed"));
-      if (part.Value().size() > remaining)
+      if (part->size() > remaining)
         co_return Result::Failure(detail::Error(ErrorCode::BudgetExceeded, "Selection exceeds its byte limit"));
-      remaining -= part.Value().size();
+      remaining -= part->size();
       text.push_back(std::move(part).Value());
     }
     co_return Result::Success(std::move(text));

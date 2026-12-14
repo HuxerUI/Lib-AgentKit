@@ -343,7 +343,7 @@ Task<void> RetryJsonToolResponse(TaskScope tasks, bool hosted, unsigned model_tu
   if (hosted) registration.run = [read](kit::RunContext run, kit::RunInput) -> kit::Async<kit::RunCompletion> {
     auto answer = co_await run.CompleteAsync({.instruction = "Read the fixture", .allowed_tools = {read}});
     if (!answer.Succeeded()) co_return kit::AgentResult<kit::RunCompletion>::Failure(answer.Error());
-    co_return kit::AgentResult<kit::RunCompletion>::Success({.summary = answer.Value().text});
+    co_return kit::AgentResult<kit::RunCompletion>::Success({.summary = answer->text});
   };
   Take(runtime->RegisterAgent(std::move(registration)));
   Take(co_await runtime->StartAsync());
@@ -2024,7 +2024,7 @@ kit::Async<kit::RunCompletion> ExerciseStructuredOutput(kit::RunContext run, kit
       .output_schema = kit::JsonSchema{kit::detail::FromWireJson(schema)}});
   if (!result.Succeeded()) co_return kit::AgentResult<kit::RunCompletion>::Failure(result.Error());
   const Json expected{{"name", "relay-test"}, {"verification", {{"passed", true}, {"verification_count", 2}}}};
-  Check(result.Value().structured && kit::detail::ToWireJson(*result.Value().structured) == expected,
+  Check(result->structured && kit::detail::ToWireJson(*result->structured) == expected,
       "The live structured response did not contain the expected verification fields");
   co_return kit::AgentResult<kit::RunCompletion>::Success({.summary = "Structured verification accepted"});
 }

@@ -132,9 +132,9 @@ Async<void> PrepareModelRequest(RuntimeState& state, const SessionData& session,
     if (run.separate_inherited_history) {
       auto history = co_await state.AssembleInheritedHistory(run);
       if (!history.Succeeded()) co_return AgentResult<void>::Failure(history.Error());
-      inherited_items = history.Value().size();
+      inherited_items = history->size();
       std::vector<ModelItem> items;
-      items.reserve(history.Value().size() + request.items.size());
+      items.reserve(history->size() + request.items.size());
       for (auto& item : history.Value()) items.emplace_back(std::move(item));
       std::ranges::move(request.items, std::back_inserter(items));
       request.items = std::move(items);
@@ -871,7 +871,7 @@ Async<std::vector<ArtifactRef>> ReadModelPublications(RuntimeState& runtime, con
       if (epoch != runtime.access_revision)
         co_return Fail<std::vector<ArtifactRef>>(ErrorCode::Conflict, "Artifact access changed while completing the model step");
       if (!artifact.Succeeded()) continue;
-      const auto& record = artifact.Value().record;
+      const auto& record = artifact->record;
       if (record.metadata.ref == ref && record.session == session.summary.id && record.run == run.view.id &&
           record.call == call) artifacts.push_back(ref);
     }
@@ -1196,8 +1196,8 @@ Task<void> RuntimeState::Drive(RunId id) {
       if (run.dispatched_host_tool) {
         auto tool = co_await WaitForHostedTool(id, *run.dispatched_host_tool);
         if (run.stop.stop_requested()) co_return;
-        if (outcome.Succeeded() && (!tool.Succeeded() || tool.Value().outcome != ToolOutcome::Succeeded)) {
-          FailRun(*this, run, tool.Succeeded() ? tool.Value().reason.value_or(Error(ErrorCode::InvalidState, "Workflow tool failed"))
+        if (outcome.Succeeded() && (!tool.Succeeded() || tool->outcome != ToolOutcome::Succeeded)) {
+          FailRun(*this, run, tool.Succeeded() ? tool->reason.value_or(Error(ErrorCode::InvalidState, "Workflow tool failed"))
                                 : tool.Error());
           co_return;
         }
@@ -1205,7 +1205,7 @@ Task<void> RuntimeState::Drive(RunId id) {
       if (!outcome.Succeeded()) { FailRun(*this, run, outcome.Error()); co_return; }
       auto valid = ValidateRunResult(run, outcome.Value());
       if (!valid.Succeeded()) { FailRun(*this, run, valid.Error()); co_return; }
-      if (!outcome.Value().summary.empty()) PublishText(session, run, outcome.Value().summary);
+      if (!outcome->summary.empty()) PublishText(session, run, outcome->summary);
       Finish(run, RunState::Succeeded, RunEndReason::Completed, {}, std::move(outcome).Value());
       co_return;
     }
@@ -1262,7 +1262,7 @@ Task<void> RuntimeState::DriveModelConversation(RunId id) {
     auto goal_context = co_await GoalContext(run);
     if (run.stop.stop_requested()) co_return;
     if (!goal_context.Succeeded()) { FailRun(*this, run, goal_context.Error()); co_return; }
-    const bool uses_context = !context.Value().empty() || goal_context.Value().has_value();
+    const bool uses_context = !context->empty() || goal_context->has_value();
     ModelTurnRequest request{
         .turn = {MakeId()}, .run = id, .provider = run.view.model, .continuation = uses_context ? std::nullopt : run.continuation,
         .allow_server_state = !uses_context && agent.skill_sources.empty() && model.allow_server_state, .instructions = agent.instructions,

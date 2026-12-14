@@ -160,7 +160,7 @@ Result<ChartExport> ReadExport(const File& directory, const kit::JsonValue& argu
   if (!indices.Succeeded()) return Result<ChartExport>::Failure(indices.Error());
   ChartExport output{directory.Child(fields["file_name"].get<std::string>()), "Category,Value\r\n"};
   for (auto index : indices.Value()) {
-    const auto& item = chart.Value().categories[index];
+    const auto& item = chart->categories[index];
     const auto value = Number(item.value);
     output.csv += CsvLabel(item.label) + "," + value + "\r\n";
     if (!output.selection.empty()) output.selection += "\n";
@@ -181,8 +181,8 @@ Result<kit::ToolExecutionResult> WriteCsv(ChartExport output, std::stop_token st
         .reason = kit::AgentError{.code = exists ? kit::ErrorCode::Conflict : kit::ErrorCode::ProviderFailure,
             .message = exists ? "Export target already exists" : "CSV could not be created"}});
   }
-  auto written = file.Value().WriteAt(0, std::as_bytes(std::span(output.csv)));
-  auto closed = file.Value().Close();
+  auto written = file->WriteAt(0, std::as_bytes(std::span(output.csv)));
+  auto closed = file->Close();
   if (!written.Succeeded() || !closed.Succeeded()) {
     return Write::Success({.outcome = kit::ToolOutcome::PartiallyApplied,
         .effects = {{resource, kit::ResourceEffectState::Unknown}},
@@ -357,8 +357,8 @@ kit::AgentResult<void> RegisterReportChart(const std::shared_ptr<kit::AgentRunti
         const auto fields = EncodeJson(call.change.execution_data);
         auto chart = ReadChart(fields.at("chart"));
         if (!chart.Succeeded()) co_return Result<kit::ToolExecutionResult>::Failure(chart.Error());
-        auto fallback = chart.Value().title;
-        for (const auto& category : chart.Value().categories) fallback += "\n" + category.label + "  " + Number(category.value);
+        auto fallback = chart->title;
+        for (const auto& category : chart->categories) fallback += "\n" + category.label + "  " + Number(category.value);
         co_return Result<kit::ToolExecutionResult>::Success({.outcome = kit::ToolOutcome::Succeeded,
             .blocks = {{{}, kit::CustomBlock{ReportChart, DecodeJson(fields.at("chart")), std::move(fallback),
                 {{fields.at("interaction").get<std::string>()}}}}}});
@@ -374,8 +374,8 @@ kit::AgentResult<void> RegisterReportChart(const std::shared_ptr<kit::AgentRunti
         auto output = ReadExport(exports, request.arguments);
         if (!output.Succeeded()) co_return Result<kit::PreparedChange>::Failure(output.Error());
         co_return Result<kit::PreparedChange>::Success({
-            .preview = {.title = "Export report chart", .summary = output.Value().selection},
-            .targets = {{{output.Value().target.Path()}, {}}},
+            .preview = {.title = "Export report chart", .summary = output->selection},
+            .targets = {{{output->target.Path()}, {}}},
             .execution_data = std::move(request.arguments)});
       },
       .execute = [exports](kit::ToolContext context, kit::PreparedToolCall call) -> kit::Async<kit::ToolExecutionResult> {
@@ -383,7 +383,7 @@ kit::AgentResult<void> RegisterReportChart(const std::shared_ptr<kit::AgentRunti
         if (!output.Succeeded()) co_return Result<kit::ToolExecutionResult>::Failure(output.Error());
         const auto grants = context.Resources();
         if (grants.size() != 1 || grants.front().mode != kit::ResourceAccessMode::Write ||
-            grants.front().resource.value != output.Value().target.Path()) {
+            grants.front().resource.value != output->target.Path()) {
           co_return Fail<kit::ToolExecutionResult>(kit::ErrorCode::PermissionDenied, "CSV target does not match its approved resource");
         }
         co_return co_await RunWorker(WriteCsv, std::move(output).Value(), context.StopToken());
@@ -396,7 +396,7 @@ kit::ToolResourceResolver ReportChartResources(File exports) {
     if (invocation.phase == kit::ToolAccessPhase::Prepare) co_return Grants::Success({});
     auto output = ReadExport(exports, invocation.arguments);
     if (!output.Succeeded()) co_return Grants::Failure(output.Error());
-    const auto& target = output.Value().target;
+    const auto& target = output->target;
     if (invocation.prepared_targets.size() != 1 || invocation.prepared_targets.front().target.value != target.Path())
       co_return Fail<std::vector<kit::ResourceAccess>>(kit::ErrorCode::PermissionDenied, "CSV target does not match its approved plan");
     auto info = co_await target.StatAsync();
@@ -417,7 +417,7 @@ kit::Async<kit::RunCompletion> RunReportChart(kit::RunContext run, const kit::Ru
         .instruction = "Create a pie chart from the category names and values supplied in this report. Preserve the values "
             "and their order. Use the report title when supplied.\n" + input.input.text, .output_schema = ChartSchema()});
     if (!drafted.Succeeded()) co_return Completion::Failure(drafted.Error());
-    data = std::move(*drafted.Value().structured);
+    data = std::move(*drafted->structured);
     auto validated = ReadChart(EncodeJson(data));
     if (!validated.Succeeded()) co_return Completion::Failure(validated.Error());
     auto saved = co_await run.SaveCheckpointAsync({.stage = std::string(ReportChartStage), .schema_version = 1, .state = data});
@@ -428,25 +428,25 @@ kit::Async<kit::RunCompletion> RunReportChart(kit::RunContext run, const kit::Ru
   };
   auto form = co_await run.RequestInputAsync(command("form"), {.title = "Chart export", .schema = SelectionSchema()});
   if (!form.Succeeded()) co_return Completion::Failure(form.Error());
-  const auto binding = std::get<kit::InputRequested>(form.Value().outcome);
+  const auto binding = std::get<kit::InputRequested>(form->outcome);
   auto published = co_await run.StartToolAsync(command("publish"), {PublishReportChart,
       DecodeJson(Json{{"chart", EncodeJson(data)}, {"interaction", binding.id.value}})});
   if (!published.Succeeded()) co_return Completion::Failure(published.Error());
-  auto displayed = co_await run.WaitForToolAsync(std::get<kit::ToolCallAccepted>(published.Value().outcome).call);
+  auto displayed = co_await run.WaitForToolAsync(std::get<kit::ToolCallAccepted>(published->outcome).call);
   if (!displayed.Succeeded()) co_return Completion::Failure(displayed.Error());
-  if (displayed.Value().outcome != kit::ToolOutcome::Succeeded) co_return Completion::Failure(*displayed.Value().reason);
+  if (displayed->outcome != kit::ToolOutcome::Succeeded) co_return Completion::Failure(*displayed->reason);
   auto answer = co_await run.WaitForInputAsync(binding.id);
   if (!answer.Succeeded()) co_return Completion::Failure(answer.Error());
-  if (answer.Value().state == kit::InteractionState::Cancelled) co_return Completion::Success({});
-  if (answer.Value().state != kit::InteractionState::Submitted || !answer.Value().value)
+  if (answer->state == kit::InteractionState::Cancelled) co_return Completion::Success({});
+  if (answer->state != kit::InteractionState::Submitted || !answer->value)
     co_return Fail<kit::RunCompletion>(kit::ErrorCode::AlreadyClosed, "Chart export form closed");
-  auto selection = EncodeJson(*answer.Value().value);
+  auto selection = EncodeJson(*answer->value);
   selection["chart"] = EncodeJson(data);
   auto export_call = co_await run.StartToolAsync(command("export"), {ExportReportChart, DecodeJson(selection)});
   if (!export_call.Succeeded()) co_return Completion::Failure(export_call.Error());
-  auto exported = co_await run.WaitForToolAsync(std::get<kit::ToolCallAccepted>(export_call.Value().outcome).call);
+  auto exported = co_await run.WaitForToolAsync(std::get<kit::ToolCallAccepted>(export_call->outcome).call);
   if (!exported.Succeeded()) co_return Completion::Failure(exported.Error());
-  if (exported.Value().outcome != kit::ToolOutcome::Succeeded) co_return Completion::Failure(*exported.Value().reason);
+  if (exported->outcome != kit::ToolOutcome::Succeeded) co_return Completion::Failure(*exported->reason);
   co_return Completion::Success({});
 }
 

@@ -123,10 +123,10 @@ RuleResult ReadLocalRules(CodeWorkspace workspace, std::vector<std::string> path
     if (stop.stop_requested()) break;
     const auto file = ResolveCodeFile(workspace, path);
     if (!file.Succeeded()) continue;
-    auto text = ReadRules(fs::u8path(file.Value().Path()));
+    auto text = ReadRules(fs::u8path(file->Path()));
     if (!text || text->size() > remaining) continue;
     remaining -= text->size();
-    rules.push_back({{file.Value().Path()}, path, std::move(*text)});
+    rules.push_back({{file->Path()}, path, std::move(*text)});
   }
   return RuleResult::Success(std::move(rules));
 }
@@ -198,7 +198,7 @@ kit::Async<kit::ContextSnapshot> ResolveRules(CodeWorkspace workspace, kit::Cont
       co_return Result::Failure({.code = kit::ErrorCode::AlreadyClosed, .message = "Project instructions read cancelled"});
     const auto& source = std::get<kit::ResourceRef>(slice->source);
     const auto found = std::ranges::find(received.Value(), source.id, &ProjectRule::id);
-    if (found == received.Value().end() || found->text.empty() || found->text.size() > file_limit ||
+    if (found == received->end() || found->text.empty() || found->text.size() > file_limit ||
         Version(workspace, found->text) != source.version)
       co_return Result::Failure({.code = kit::ErrorCode::Conflict, .message = "Project instructions changed while being loaded"});
     if (found->text.size() > remaining)

@@ -41,24 +41,24 @@ Async<ActionParty> RuntimeState::ProjectActor(ProjectId project, std::optional<R
   auto actor = Actor(bound, capability);
   if (!actor.Succeeded()) co_return actor;
   if (project.value.empty() || !ValidUtf8(project.value)) co_return Fail<ActionParty>(ErrorCode::InvalidArgument, "Project ID is required");
-  if (bound && sessions.at(*actor.Value().session).summary.project != project) {
+  if (bound && sessions.at(*actor->session).summary.project != project) {
     co_return Fail<ActionParty>(ErrorCode::PermissionDenied, "The run belongs to a different project");
   }
   if (options.project) {
     auto binding = co_await options.project(project);
     if (!binding.Succeeded()) co_return AgentResult<ActionParty>::Failure(binding.Error());
-    if (binding.Value().project != project) co_return Fail<ActionParty>(ErrorCode::NotFound, "Project unavailable");
+    if (binding->project != project) co_return Fail<ActionParty>(ErrorCode::NotFound, "Project unavailable");
     if (bound) {
-      const auto& workspace = sessions.at(*actor.Value().session).summary.workspace;
-      if (workspace && std::ranges::find(binding.Value().workspaces, *workspace) == binding.Value().workspaces.end()) {
+      const auto& workspace = sessions.at(*actor->session).summary.workspace;
+      if (workspace && std::ranges::find(binding->workspaces, *workspace) == binding->workspaces.end()) {
         co_return Fail<ActionParty>(ErrorCode::PermissionDenied, "Run workspace is outside the project");
       }
     }
   }
   auto current = Actor(bound, capability);
   if (!current.Succeeded()) co_return current;
-  if (current.Value().principal != actor.Value().principal ||
-      (bound && sessions.at(*current.Value().session).summary.project != project))
+  if (current->principal != actor->principal ||
+      (bound && sessions.at(*current->session).summary.project != project))
     co_return Fail<ActionParty>(ErrorCode::PermissionDenied, "The acting principal or project changed");
   co_return current;
 }
@@ -70,7 +70,7 @@ Async<ActionParty> RuntimeState::ProjectAccess(ProjectId project, std::optional<
   if (!allowed.Succeeded()) co_return AgentResult<ActionParty>::Failure(allowed.Error());
   auto current = Actor(bound, capability);
   if (!current.Succeeded()) co_return current;
-  if (current.Value().principal != actor.Value().principal) co_return Fail<ActionParty>(ErrorCode::PermissionDenied, "The acting principal changed");
+  if (current->principal != actor->principal) co_return Fail<ActionParty>(ErrorCode::PermissionDenied, "The acting principal changed");
   co_return current;
 }
 
@@ -107,7 +107,7 @@ Async<ProjectSnapshot> RuntimeState::ReadProject(ProjectId id, std::optional<Run
     for (const auto& [item_id, versions] : project->context) {
       for (const auto& item : versions) {
         if (item.state == SharedContextState::Published ||
-            (item.publisher == actor.Value().principal && item.state != SharedContextState::Withdrawn)) contexts.push_back(item);
+            (item.publisher == actor->principal && item.state != SharedContextState::Withdrawn)) contexts.push_back(item);
       }
     }
   }
@@ -156,7 +156,7 @@ Async<ProjectSnapshot> RuntimeState::ReadProject(ProjectId id, std::optional<Run
   }
   auto current = Actor(bound, Capability::ReadProject);
   if (!current.Succeeded()) co_return Result::Failure(current.Error());
-  if (current.Value().principal != actor.Value().principal) co_return Fail<ProjectSnapshot>(ErrorCode::PermissionDenied, "The acting principal changed");
+  if (current->principal != actor->principal) co_return Fail<ProjectSnapshot>(ErrorCode::PermissionDenied, "The acting principal changed");
   co_return Result::Success(std::move(snapshot));
 }
 
@@ -182,7 +182,7 @@ Async<void> RuntimeState::ValidateProjectSources(ProjectId id, ActionParty actor
     } else if (const auto* artifact = std::get_if<ArtifactRef>(&slice.source)) {
       auto record = co_await ReadArtifact(*artifact, actor);
       if (!record.Succeeded()) co_return AgentResult<void>::Failure(record.Error());
-      const auto& session = sessions.at(record.Value().record.session);
+      const auto& session = sessions.at(record->record.session);
       const auto* image = Published(session);
       if (!image || image->summary.project != id) co_return Fail<void>(ErrorCode::PermissionDenied, "Artifact belongs to a different project");
       if (!slice.parts.empty() || slice.text_range) {
@@ -191,7 +191,7 @@ Async<void> RuntimeState::ValidateProjectSources(ProjectId id, ActionParty actor
         auto allowed = co_await Require(std::move(read));
         if (!allowed.Succeeded()) co_return allowed;
       }
-      const auto& parts = record.Value().record.parts;
+      const auto& parts = record->record.parts;
       if (std::ranges::any_of(slice.parts, [&](const auto& part) {
             return std::ranges::find(parts, part, &ArtifactPart::id) == parts.end();
           })) co_return Fail<void>(ErrorCode::NotFound, "Artifact part is unavailable");
@@ -249,7 +249,7 @@ Async<void> RuntimeState::ValidateInputSources(const SessionData& session, Actio
       auto inherited = co_await ReadHistoryArtifact(session, actor, *ref);
       if (!inherited.Succeeded()) co_return AgentResult<void>::Failure(inherited.Error());
       if (std::ranges::any_of(source.parts, [&](const auto& id) {
-            return std::ranges::find(inherited.Value().record.parts, id, &ArtifactPart::id) == inherited.Value().record.parts.end();
+            return std::ranges::find(inherited->record.parts, id, &ArtifactPart::id) == inherited->record.parts.end();
           })) co_return Fail<void>(ErrorCode::NotFound, "Artifact part is unavailable");
       continue;
     }
@@ -267,7 +267,7 @@ Async<void> RuntimeState::ValidateInputSources(const SessionData& session, Actio
     } else if (ref) {
       auto artifact = co_await ReadArtifact(*ref, actor);
       if (!artifact.Succeeded()) co_return AgentResult<void>::Failure(artifact.Error());
-      if (artifact.Value().record.session != session.summary.id) {
+      if (artifact->record.session != session.summary.id) {
         co_return Fail<void>(ErrorCode::PermissionDenied, "Artifact source is outside the conversation");
       }
       continue;
@@ -290,7 +290,7 @@ Async<SharedContextItem> RuntimeState::ReadSharedContext(SharedContextRef ref, s
   if (!actor.Succeeded()) co_return Result::Failure(actor.Error());
   auto found = FindContext(PublishedProject(ref.project), ref);
   if (!found || found->state == SharedContextState::Withdrawn ||
-      (found->state != SharedContextState::Published && (published_only || found->publisher != actor.Value().principal))) {
+      (found->state != SharedContextState::Published && (published_only || found->publisher != actor->principal))) {
     co_return Fail<SharedContextItem>(ErrorCode::NotFound, "Shared context version unavailable");
   }
   auto item = *found;
@@ -339,7 +339,7 @@ Async<Receipt<SharedContextRef>> RuntimeState::UpdateSharedContext(ProjectId id,
   if (!valid.Succeeded()) co_return Result::Failure(valid.Error());
   auto current = Actor(bound, Capability::PublishSharedContext);
   if (!current.Succeeded()) co_return Result::Failure(current.Error());
-  if (current.Value().principal != actor.Value().principal) {
+  if (current->principal != actor->principal) {
     co_return Fail<Receipt<SharedContextRef>>(ErrorCode::PermissionDenied, "The acting principal changed");
   }
   old = ReplayProject<SharedContextRef>(actor.Value(), id, command, key);
@@ -353,7 +353,7 @@ Async<Receipt<SharedContextRef>> RuntimeState::UpdateSharedContext(ProjectId id,
     if (proposal->expected_project != project.revision) co_return Fail<Receipt<SharedContextRef>>(ErrorCode::Conflict, "Project revision changed");
     result = {id, {MakeId()}, 1};
     project.context.emplace(result.item, std::vector{SharedContextItem{
-        result, actor.Value().principal, SharedContextState::Draft, std::move(*draft)}});
+        result, actor->principal, SharedContextState::Draft, std::move(*draft)}});
   } else {
     auto versions = project.context.find(change->expected.item);
     if (versions == project.context.end() || !change->expected.version || change->expected.version > versions->second.size()) {
@@ -370,7 +370,7 @@ Async<Receipt<SharedContextRef>> RuntimeState::UpdateSharedContext(ProjectId id,
     result = item.ref;
     if (edit) {
       result.version = versions->second.back().ref.version + 1;
-      versions->second.push_back({result, actor.Value().principal, SharedContextState::Draft, std::move(*draft)});
+      versions->second.push_back({result, actor->principal, SharedContextState::Draft, std::move(*draft)});
     } else if (withdraw) {
       if (item.state == SharedContextState::Published) {
         source_change = SourceChange{.before = {result}, .kind = SourceChangeKind::Withdrawn};
@@ -412,7 +412,7 @@ Async<std::vector<ContextFragment>> ReadResourceContext(RuntimeState& runtime, c
     if (epoch != runtime.access_revision)
       co_return Fail<std::vector<ContextFragment>>(ErrorCode::Conflict, "Resource context access changed");
     if (!found.Succeeded()) co_return Result::Failure(found.Error());
-    for (auto& fragment : found.Value().fragments) {
+    for (auto& fragment : found->fragments) {
       const auto requested = std::ranges::find(remaining, fragment.source);
       const auto* text = std::get_if<std::string>(&fragment.content.body);
       const auto* json = std::get_if<JsonValue>(&fragment.content.body);
@@ -533,19 +533,19 @@ Async<std::vector<ModelContent>> RuntimeState::AssembleProjectInput(const RunExe
     } else if (const auto* artifact = std::get_if<ArtifactRef>(&source.source)) {
       auto record = co_await ReadArtifact(*artifact, actor);
       if (!record.Succeeded()) co_return Result::Failure(record.Error());
-      const auto& meta = record.Value().record.metadata;
+      const auto& meta = record->record.metadata;
       auto data = "Artifact " + meta.name + " (" + meta.type +
           ", version " + std::to_string(meta.ref.version) + ", ID " + meta.ref.id.value + ")";
       if (options.artifact_store.preview) {
-        auto preview = co_await options.artifact_store.preview({actor, *artifact, record.Value().handle});
+        auto preview = co_await options.artifact_store.preview({actor, *artifact, record->handle});
         if (!preview.Succeeded()) co_return Result::Failure(preview.Error());
-        if (preview.Value().artifact != *artifact) {
+        if (preview->artifact != *artifact) {
           co_return Fail<std::vector<ModelContent>>(ErrorCode::Conflict, "Resolved artifact version changed");
         }
-        if (preview.Value().structured) {
-          auto valid = ValidateJson(*preview.Value().structured, JsonSchema{JsonValue{true}});
+        if (preview->structured) {
+          auto valid = ValidateJson(*preview->structured, JsonSchema{JsonValue{true}});
           if (!valid.Succeeded()) co_return Result::Failure(valid.Error());
-          data += "\n" + ToWireJson(*preview.Value().structured).dump();
+          data += "\n" + ToWireJson(*preview->structured).dump();
         }
       }
       content.push_back({ModelContent::Role::Context, std::move(data)});
@@ -588,7 +588,7 @@ Async<std::vector<ModelContent>> RuntimeState::AssembleInheritedHistory(const Ru
       const auto owner = runs.find(*message.run);
       if (owner != runs.end() && owner->second.view.parent) continue;
     }
-    if (!sources.Value().contains(message.ref.session)) continue;
+    if (!sources->contains(message.ref.session)) continue;
     const SourceSlice message_ref{message.ref};
     const bool has_text = (message.author == MessageAuthor::User || message.author == MessageAuthor::Agent) &&
         std::ranges::any_of(message.blocks, [](const auto& block) { return std::holds_alternative<TextBlock>(block.body); });
@@ -616,7 +616,7 @@ Async<std::vector<ModelContent>> RuntimeState::AssembleInheritedHistory(const Ru
       outbound.sources = {{ref->artifact}};
       auto permitted = co_await Require(outbound);
       if (!permitted.Succeeded()) continue;
-      const auto& meta = artifact.Value().record.metadata;
+      const auto& meta = artifact->record.metadata;
       content.push_back({ModelContent::Role::Context, "Inherited artifact " + meta.name + " (" + meta.type +
           ", version " + std::to_string(meta.ref.version) + ", ID " + meta.ref.id.value + ")"});
       added.emplace(ref->artifact.id, ref->artifact.version);

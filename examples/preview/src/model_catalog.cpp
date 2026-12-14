@@ -146,11 +146,11 @@ kit::Async<std::vector<DiscoveredModel>> DiscoverModels(ModelProfileInput endpoi
       if (!response.Succeeded()) {
         co_return CatalogResult::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "Could not load the model catalog."});
       }
-      if (const int status = response.Value().StatusCode(); status < 200 || status >= 300) {
+      if (const int status = response->StatusCode(); status < 200 || status >= 300) {
         co_return CatalogResult::Failure({.code = kit::ErrorCode::ProviderFailure,
             .message = "The model endpoint returned HTTP " + std::to_string(status) + "."});
       }
-      auto read = co_await response.Value().ReadBytesAsync();
+      auto read = co_await response->ReadBytesAsync();
       if (!read.Succeeded()) {
         co_return CatalogResult::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "Could not read the model catalog."});
       }

@@ -370,7 +370,7 @@ Async<std::shared_ptr<const SessionSnapshot>> RuntimeState::ReadSession(SessionI
   if (!user.Succeeded()) co_return Result::Failure(user.Error());
   if (user.Value() != bound)
     co_return Fail<std::shared_ptr<const SessionSnapshot>>(ErrorCode::PermissionDenied, "The acting principal changed");
-  if (review_artifacts.Value().empty()) visible_approval_artifacts.erase({bound, id});
+  if (review_artifacts->empty()) visible_approval_artifacts.erase({bound, id});
   else visible_approval_artifacts.insert_or_assign({bound, id}, std::move(review_artifacts).Value());
   auto current = Snapshot(session, bound, history);
   if (!current) co_return Fail<std::shared_ptr<const SessionSnapshot>>(ErrorCode::NotFound, "Session unavailable");
@@ -626,7 +626,7 @@ Async<std::shared_ptr<Conversation>> RuntimeState::Open(SessionId id) {
 Async<SessionPage> RuntimeState::List(SessionFilter filter, std::optional<PageCursor> cursor, std::optional<RunId> bound) {
   auto actor = Actor(bound, Capability::DiscoverSession);
   if (!actor.Succeeded()) co_return AgentResult<SessionPage>::Failure(actor.Error());
-  const auto user = actor.Value().principal;
+  const auto user = actor->principal;
   if (!filter.page_size || filter.page_size > 500) {
     co_return Fail<SessionPage>(ErrorCode::InvalidArgument, "Use a page size from 1 to 500");
   }
@@ -648,8 +648,8 @@ Async<SessionPage> RuntimeState::List(SessionFilter filter, std::optional<PageCu
         (!filter.include_ephemeral && session.retention == SessionRetention::Ephemeral) ||
         (filter.project && filter.project != summary.project) ||
         (filter.agent && *filter.agent != summary.agent.id)) continue;
-    if (bound && actor.Value().session != id) {
-      const auto& permitted = agents.at(actor.Value().agent->id).collaboration_targets;
+    if (bound && actor->session != id) {
+      const auto& permitted = agents.at(actor->agent->id).collaboration_targets;
       if (std::ranges::find(permitted, summary.agent.id) == permitted.end()) continue;
     }
     auto access = co_await Require(CollaborationAccess(actor.Value(), Capability::DiscoverSession, *published));
@@ -690,10 +690,10 @@ Async<HistoryPage> RuntimeState::ReadHistory(SessionId id, HistoryQuery query, s
   }
   const auto& origin = found->second.origin;
   if (origin.kind == SessionOriginKind::SideChat &&
-      (bound || !origin.creator || origin.creator->principal != actor.Value().principal))
+      (bound || !origin.creator || origin.creator->principal != actor->principal))
     co_return Fail<HistoryPage>(ErrorCode::NotFound, "Session unavailable");
-  if (bound && actor.Value().session != id) {
-    const auto& allowed = agents.at(actor.Value().agent->id).collaboration_targets;
+  if (bound && actor->session != id) {
+    const auto& allowed = agents.at(actor->agent->id).collaboration_targets;
     if (std::ranges::find(allowed, found->second.summary.agent.id) == allowed.end()) {
       co_return Fail<HistoryPage>(ErrorCode::PermissionDenied, "History is outside the declared collaboration scope");
     }
@@ -702,10 +702,10 @@ Async<HistoryPage> RuntimeState::ReadHistory(SessionId id, HistoryQuery query, s
   if (!readable.Succeeded()) co_return AgentResult<HistoryPage>::Failure(readable.Error());
   auto loaded = co_await LoadSession(id);
   if (!loaded.Succeeded()) co_return AgentResult<HistoryPage>::Failure(loaded.Error());
-  auto selections = co_await VisibleSelections(id, actor.Value().principal);
+  auto selections = co_await VisibleSelections(id, actor->principal);
   if (!selections.Succeeded()) co_return AgentResult<HistoryPage>::Failure(selections.Error());
   const bool selection_visible = origin.kind != SessionOriginKind::SideChat ||
-      selections.Value().size() == origin.side_chat_selection.size();
+      selections->size() == origin.side_chat_selection.size();
   auto sources = co_await VisibleHistorySources(*Published(found->second), actor.Value());
   if (!sources.Succeeded()) co_return AgentResult<HistoryPage>::Failure(sources.Error());
   auto versions = co_await VisibleHistoryArtifacts(*Published(found->second), actor.Value(), sources.Value());
@@ -722,7 +722,7 @@ Async<HistoryPage> RuntimeState::ReadHistory(SessionId id, HistoryQuery query, s
   }
   const auto through = query.through_sequence.value_or(session.sequence);
   if (through > session.sequence) co_return Fail<HistoryPage>(ErrorCode::InvalidArgument, "History boundary is uncommitted");
-  auto key = HistoryKey(actor.Value().principal, id, through);
+  auto key = HistoryKey(actor->principal, id, through);
   if (bound) key += CursorPart(bound->value) + ":";
   auto before = ReadCursor(query.before, key);
   if (!before.Succeeded()) co_return AgentResult<HistoryPage>::Failure(before.Error());
@@ -736,9 +736,9 @@ Async<HistoryPage> RuntimeState::ReadHistory(SessionId id, HistoryQuery query, s
       return conclusion && !VisibleConclusion(*conclusion, selections.Value());
     });
     const bool inherited = message.ref.session != id;
-    if ((inherited && !sources.Value().contains(message.ref.session)) ||
+    if ((inherited && !sources->contains(message.ref.session)) ||
         !FilterHistoryArtifacts(message, versions.Value(), inherited)) continue;
-    if (!inherited) FilterContentInteractions(message, session, actor.Value().principal);
+    if (!inherited) FilterContentInteractions(message, session, actor->principal);
     if (page.messages.size() == query.page_size) {
       page.older = Cursor(key, page.messages.back().sequence);
       break;

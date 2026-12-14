@@ -191,7 +191,7 @@ kit::AgentResult<GitResult> RunGit(huxerui::File scratch, std::filesystem::path 
   const auto info = output.Stat();
   if (!info.Succeeded())
     return Result::Failure({.code = kit::ErrorCode::PersistenceFailure, .message = "Git diagnostics are unavailable"});
-  if (info.Value().size > 1024 * 1024)
+  if (info->size > 1024 * 1024)
     return Result::Failure({.code = kit::ErrorCode::BudgetExceeded, .message = "Git diagnostics exceed the capture limit"});
   auto content = output.ReadString();
   if (!content.Succeeded()) return Result::Failure({.code = kit::ErrorCode::ProviderFailure, .message = "Could not read Git diagnostics"});

@@ -16,7 +16,7 @@ void Check(bool condition, const char* message) {
 std::string Part(huxerui::archive::ArchiveReader& deck, std::string_view path) {
   auto result = deck.ReadEntry(path);
   if (!result.Succeeded()) throw std::runtime_error(result.Error().message);
-  return {reinterpret_cast<const char*>(result.Value().data()), result.Value().size()};
+  return {reinterpret_cast<const char*>(result->data()), result->size()};
 }
 
 void Verify(const huxerui::File& destination) {
@@ -26,7 +26,7 @@ void Verify(const huxerui::File& destination) {
       {{"What changed", {"Approval links the plan to the working copy", "UTF-8 sample: \xe6\xb5\x8b\xe8\xaf\x95"}, SlideLayout::Cover},
        {"Verified <export>", {"Use the edited outline", "Preserve quotes \" and apostrophes '"}, SlideLayout::Flow}}};
   auto outlined = ReadPresentationOutline(WritePresentationOutline(approved));
-  Check(outlined.Succeeded() && outlined.Value().slides == approved.slides,
+  Check(outlined.Succeeded() && outlined->slides == approved.slides,
         "approved outline changed during round trip");
   auto written = CreatePptx(outlined.Value(), destination);
   if (!written.Succeeded()) throw std::runtime_error(written.Error().message);
@@ -153,7 +153,7 @@ void VerifyEditableVisuals(const huxerui::File& folder) {
   auto plan = deck.ReadEntry("ppt/ganwork/plan.json");
   Check(plan.Succeeded(), "preview layout was not packaged with the presentation");
   auto restored = ReadPackedPresentationPlan(plan.Value());
-  Check(restored.Succeeded() && restored.Value().slides == outline.slides && restored.Value().supplied_data == user_data,
+  Check(restored.Succeeded() && restored->slides == outline.slides && restored->supplied_data == user_data,
       "the staged preview lost a layout or source");
   const std::vector<PptxTextChange> changed{{2, "Repeat", "Review again"}};
   Check(ReworkPptxText(target, {}, changed, {}).Succeeded(), "a native diagram text selection could not be reworked");
@@ -164,10 +164,10 @@ void VerifyEditableVisuals(const huxerui::File& folder) {
   Check(ReworkPptxText(target, revised, changed, {}).Succeeded(), "a diagram rework did not create a new version");
   auto updated = huxerui::archive::ArchiveReader::Open(revised);
   Check(updated.Succeeded(), "could not open the reworked visual presentation");
-  auto metadata = updated.Value().ReadEntry("ppt/ganwork/plan.json");
+  auto metadata = updated->ReadEntry("ppt/ganwork/plan.json");
   Check(metadata.Succeeded(), "could not read the reworked slide plan");
   auto after = ReadPackedPresentationPlan(metadata.Value());
-  Check(after.Succeeded() && after.Value().slides[1].bullets.back() == "Review again" &&
+  Check(after.Succeeded() && after->slides[1].bullets.back() == "Review again" &&
       Part(updated.Value(), "ppt/slides/slide2.xml").find(">Repeat</a:t>") == std::string::npos,
       "the reworked presentation kept obsolete text in the slide or packaged plan");
 }
@@ -204,7 +204,7 @@ void VerifyThemesAndNewLayouts(const huxerui::File& folder) {
         theme,
     };
     const auto round_trip = ReadPresentationOutline(WritePresentationOutline(deck));
-    Check(round_trip.Succeeded() && round_trip.Value().theme == theme && round_trip.Value().slides == deck.slides,
+    Check(round_trip.Succeeded() && round_trip->theme == theme && round_trip->slides == deck.slides,
         "themed outline did not round-trip cleanly");
     for (std::size_t page = 0; page < deck.slides.size(); ++page) {
       const auto scene = ComposeSlide(deck, page);
@@ -247,8 +247,8 @@ void VerifyThemesAndNewLayouts(const huxerui::File& folder) {
   auto plan = zip.ReadEntry("ppt/ganwork/plan.json");
   Check(plan.Succeeded(), "themed deck plan.json was not packaged");
   auto restored = ReadPackedPresentationPlan(plan.Value());
-  Check(restored.Succeeded() && restored.Value().theme == PresentationTheme::Midnight &&
-      restored.Value().slides == midnight_deck.slides,
+  Check(restored.Succeeded() && restored->theme == PresentationTheme::Midnight &&
+      restored->slides == midnight_deck.slides,
       "packaged plan.json lost theme or new layouts");
   const auto reworked = folder.Child("agentkit-themed-reworked-" + kit::NewCommandId().value + ".pptx");
   DeleteFile reworked_cleanup{reworked};
@@ -268,7 +268,7 @@ void VerifyThemesAndNewLayouts(const huxerui::File& folder) {
   };
   Check(bespoke.custom_palette->ink == 0xF8FAFC, "low-contrast custom ink was not auto-corrected for readability");
   const auto bespoke_rt = ReadPresentationOutline(WritePresentationOutline(bespoke));
-  Check(bespoke_rt.Succeeded() && bespoke_rt.Value().custom_palette == bespoke.custom_palette,
+  Check(bespoke_rt.Succeeded() && bespoke_rt->custom_palette == bespoke.custom_palette,
       "custom Agent palette did not round-trip cleanly");
   const auto bespoke_file = folder.Child("agentkit-bespoke-" + kit::NewCommandId().value + ".pptx");
   DeleteFile bespoke_cleanup{bespoke_file};
@@ -277,10 +277,10 @@ void VerifyThemesAndNewLayouts(const huxerui::File& folder) {
   Check(bespoke_zip.Succeeded(), "bespoke PPTX could not be opened");
   Check(Part(bespoke_zip.Value(), "ppt/theme/theme1.xml").find("EC4899") != std::string::npos,
       "custom Agent accent color was not written to theme1.xml");
-  auto bespoke_plan = bespoke_zip.Value().ReadEntry("ppt/ganwork/plan.json");
+  auto bespoke_plan = bespoke_zip->ReadEntry("ppt/ganwork/plan.json");
   Check(bespoke_plan.Succeeded(), "bespoke plan.json was not packaged");
   auto bespoke_restored = ReadPackedPresentationPlan(bespoke_plan.Value());
-  Check(bespoke_restored.Succeeded() && bespoke_restored.Value().custom_palette == bespoke.custom_palette,
+  Check(bespoke_restored.Succeeded() && bespoke_restored->custom_palette == bespoke.custom_palette,
       "bespoke custom palette was lost in plan.json");
 
   // Verify full-scenario deck: native table, 4 chart types (line/pie/horizontal_bar), quote, code, serif/mono fonts
@@ -304,8 +304,8 @@ void VerifyThemesAndNewLayouts(const huxerui::File& folder) {
           CoverStyle::Editorial, DeckFontStyle::Serif),
   };
   const auto full_rt = ReadPresentationOutline(WritePresentationOutline(full_deck));
-  Check(full_rt.Succeeded() && full_rt.Value().custom_palette == full_deck.custom_palette &&
-      full_rt.Value().slides == full_deck.slides, "full-scenario outline did not round-trip cleanly");
+  Check(full_rt.Succeeded() && full_rt->custom_palette == full_deck.custom_palette &&
+      full_rt->slides == full_deck.slides, "full-scenario outline did not round-trip cleanly");
   for (std::size_t page = 0; page < full_deck.slides.size(); ++page) {
     const auto scene = ComposeSlide(full_deck, page);
     for (const auto& element : scene.elements) {

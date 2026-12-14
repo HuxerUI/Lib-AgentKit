@@ -111,7 +111,7 @@ kit::Async<kit::RunCompletion> RunExpertTeam(kit::RunContext run, const kit::Sen
             "such as editing a file or running a command. The parent combines the findings. Available experts:" + profiles,
         .output_schema = schema});
     if (!plan.Succeeded()) co_return Completion::Failure(plan.Error());
-    auto work = EncodeJson(*plan.Value().structured);
+    auto work = EncodeJson(*plan->structured);
     state["parent_action"] = work.at("parent_action");
     auto& assignments = work.at("assignments");
     kit::ModelCapabilities media;
@@ -119,7 +119,7 @@ kit::Async<kit::RunCompletion> RunExpertTeam(kit::RunContext run, const kit::Sen
       for (const auto& ref : input.attachments) {
         auto record = co_await run.Artifacts().ReadAsync(ref);
         if (!record.Succeeded()) co_return Completion::Failure(record.Error());
-        if (record.Value().metadata.type.starts_with("image/")) media.image_input = true;
+        if (record->metadata.type.starts_with("image/")) media.image_input = true;
         else media.file_input = true;
       }
     }
@@ -176,7 +176,7 @@ kit::Async<kit::RunCompletion> RunExpertTeam(kit::RunContext run, const kit::Sen
   if (!requests.empty()) {
     auto batch = co_await run.DelegateAsync(Command(run, "experts"), std::move(requests));
     if (!batch.Succeeded()) co_return Completion::Failure(batch.Error());
-    for (std::size_t index = 0; index < batch.Value().size(); ++index) {
+    for (std::size_t index = 0; index < batch->size(); ++index) {
       const auto& child = batch.Value()[index];
       findings += "\n\n" + std::string(names[index]) + "\n";
       if (child.state == kit::RunState::Succeeded && child.result && !child.result->summary.empty()) {
@@ -203,7 +203,7 @@ kit::Async<kit::RunCompletion> RunExpertTeam(kit::RunContext run, const kit::Sen
 
   auto reply = co_await run.CompleteAsync({.instruction = std::move(findings)});
   if (!reply.Succeeded()) co_return Completion::Failure(reply.Error());
-  if (reply.Value().text.empty())
+  if (reply->text.empty())
     co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidState, "The expert team returned no conclusion");
   if (show_plan) {
     progress[1].status = "completed";
@@ -215,9 +215,9 @@ kit::Async<kit::RunCompletion> RunExpertTeam(kit::RunContext run, const kit::Sen
 kit::Async<kit::ToolResult> RunTool(kit::RunContext run, std::string_view action, kit::ToolRequest tool) {
   auto receipt = co_await run.StartToolAsync(Command(run, action), std::move(tool));
   if (!receipt.Succeeded()) co_return kit::AgentResult<kit::ToolResult>::Failure(receipt.Error());
-  auto result = co_await run.WaitForToolAsync(std::get<kit::ToolCallAccepted>(receipt.Value().outcome).call);
-  if (result.Succeeded() && result.Value().outcome != kit::ToolOutcome::Succeeded) {
-    co_return kit::AgentResult<kit::ToolResult>::Failure(result.Value().reason.value_or(kit::AgentError{
+  auto result = co_await run.WaitForToolAsync(std::get<kit::ToolCallAccepted>(receipt->outcome).call);
+  if (result.Succeeded() && result->outcome != kit::ToolOutcome::Succeeded) {
+    co_return kit::AgentResult<kit::ToolResult>::Failure(result->reason.value_or(kit::AgentError{
         .code = kit::ErrorCode::InvalidState, .message = "Tool did not succeed"}));
   }
   co_return result;
@@ -251,7 +251,7 @@ kit::Async<kit::RunCompletion> RunSkillPresentation(kit::RunContext run, kit::Ru
   if (applied == skills.end())
     co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidState, "Activate the Release presentation Skill to use its template");
 
-  PresentationSkillEvidence evidence{applied->skill, std::get<std::string>(std::move(*report.Value().model_value).value)};
+  PresentationSkillEvidence evidence{applied->skill, std::get<std::string>(std::move(*report->model_value).value)};
   co_return co_await RunPresentation(std::move(run), std::move(input), std::move(checkpoint),
                                      std::move(export_directory), std::move(evidence));
 }
@@ -262,9 +262,9 @@ kit::Async<void> ConfirmHandoff(kit::RunContext run, const std::string& target) 
       .presentation = JsonValue{JsonValue::Object{{"kind", JsonValue{std::string(approval_form)}},
           {"target", JsonValue{target}}}}});
   if (!asked.Succeeded()) co_return kit::AgentResult<void>::Failure(asked.Error());
-  auto answer = co_await run.WaitForInputAsync(std::get<kit::InputRequested>(asked.Value().outcome).id);
+  auto answer = co_await run.WaitForInputAsync(std::get<kit::InputRequested>(asked->outcome).id);
   if (!answer.Succeeded()) co_return kit::AgentResult<void>::Failure(answer.Error());
-  if (answer.Value().state != kit::InteractionState::Submitted) {
+  if (answer->state != kit::InteractionState::Submitted) {
     co_return Fail<void>(kit::ErrorCode::AlreadyClosed, "Design briefing was declined");
   }
   co_return kit::AgentResult<void>::Success();
@@ -273,12 +273,12 @@ kit::Async<void> ConfirmHandoff(kit::RunContext run, const std::string& target) 
 kit::Async<kit::SessionReply> Reply(kit::RunContext run, kit::CollaborationMessageId ticket) {
   auto reply = co_await run.Collaboration().WaitForReplyAsync(std::move(ticket));
   if (!reply.Succeeded()) co_return kit::AgentResult<kit::SessionReply>::Failure(reply.Error());
-  if (reply.Value().end != kit::ReplyEnd::Received || !reply.Value().reply ||
-      reply.Value().reply->status != kit::ReplyStatus::Succeeded) {
+  if (reply->end != kit::ReplyEnd::Received || !reply->reply ||
+      reply->reply->status != kit::ReplyStatus::Succeeded) {
     co_return Fail<kit::SessionReply>(kit::ErrorCode::InvalidState,
-        reply.Value().reply ? reply.Value().reply->summary : "The requested assistant did not deliver a result");
+        reply->reply ? reply->reply->summary : "The requested assistant did not deliver a result");
   }
-  co_return kit::AgentResult<kit::SessionReply>::Success(std::move(*reply.Value().reply));
+  co_return kit::AgentResult<kit::SessionReply>::Success(std::move(*reply->reply));
 }
 
 kit::Async<kit::RunCompletion> DesignBriefing(kit::RunContext run, kit::RunInput input, kit::RunCheckpoint checkpoint) {
@@ -298,16 +298,16 @@ kit::Async<kit::RunCompletion> DesignBriefing(kit::RunContext run, kit::RunInput
                     .title = "Design for " + TextFieldValue(plan, "deck_title")},
         .initial = std::move(work)});
     if (!receipt.Succeeded()) co_return Completion::Failure(receipt.Error());
-    const auto* created = std::get_if<kit::SessionCreated>(&receipt.Value().outcome);
+    const auto* created = std::get_if<kit::SessionCreated>(&receipt->outcome);
     if (!created || !created->initial_request) {
       co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidState, "Design dispatch is waiting for authorization");
     }
     auto approved = co_await Reply(run, *created->initial_request);
     if (!approved.Succeeded()) co_return Completion::Failure(approved.Error());
-    if (approved.Value().artifacts.size() != 1) {
+    if (approved->artifacts.size() != 1) {
       co_return Fail<kit::RunCompletion>(kit::ErrorCode::Conflict, "Expected one approved design artifact");
     }
-    design = approved.Value().artifacts.front();
+    design = approved->artifacts.front();
     auto& fields = std::get<JsonValue::Object>(plan.value);
     fields.insert_or_assign("design_id", JsonValue{design.id.value});
     fields.insert_or_assign("design_version", JsonValue{static_cast<std::int64_t>(design.version)});
@@ -324,11 +324,11 @@ kit::Async<kit::RunCompletion> DesignBriefing(kit::RunContext run, kit::RunInput
       .request_start = true, .reply = kit::ReplyExpectation{.artifact_types = {"presentation/pptx"}}};
   auto receipt = co_await run.Collaboration().SendMessageAsync(Command(run, "deck"), {.to = deck, .body = std::move(work)});
   if (!receipt.Succeeded()) co_return Completion::Failure(receipt.Error());
-  const auto* accepted = std::get_if<kit::MessageAccepted>(&receipt.Value().outcome);
+  const auto* accepted = std::get_if<kit::MessageAccepted>(&receipt->outcome);
   if (!accepted) co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidState, "PPT dispatch is waiting for authorization");
   auto exported = co_await Reply(run, accepted->message);
   if (!exported.Succeeded()) co_return Completion::Failure(exported.Error());
-  auto artifacts = std::move(exported).Value().artifacts;
+  auto artifacts = std::move(exported->artifacts);
   artifacts.insert(artifacts.begin(), design);
   co_return Completion::Success({.summary = "Approved design and exported briefing received", .artifacts = std::move(artifacts)});
 }
@@ -357,14 +357,14 @@ kit::AgentResult<void> RegisterGeneralTools(const std::shared_ptr<kit::AgentRunt
       .prepare = [](kit::ToolPrepareContext, kit::ToolRequest request) -> kit::Async<kit::PreparedChange> {
         auto outline = ReadPresentationOutline(request.arguments);
         if (!outline.Succeeded()) co_return kit::AgentResult<kit::PreparedChange>::Failure(outline.Error());
-        if (outline.Value().slides.size() != 1) co_return Fail<kit::PreparedChange>(kit::ErrorCode::InvalidArgument, "Use exactly one slide");
+        if (outline->slides.size() != 1) co_return Fail<kit::PreparedChange>(kit::ErrorCode::InvalidArgument, "Use exactly one slide");
         co_return kit::AgentResult<kit::PreparedChange>::Success({
             .preview = {.title = "Return report outline"}, .execution_data = std::move(request.arguments)});
       },
       .execute = [](kit::ToolContext, kit::PreparedToolCall call) -> kit::Async<kit::ToolExecutionResult> {
         auto outline = ReadPresentationOutline(call.change.execution_data);
         if (!outline.Succeeded()) co_return kit::AgentResult<kit::ToolExecutionResult>::Failure(outline.Error());
-        const auto& slide = outline.Value().slides.front();
+        const auto& slide = outline->slides.front();
         auto rendered = "## " + slide.title;
         for (const auto& bullet : slide.bullets) rendered += "\n- " + bullet;
         co_return kit::AgentResult<kit::ToolExecutionResult>::Success({.outcome = kit::ToolOutcome::Succeeded,
@@ -443,7 +443,7 @@ kit::Async<kit::RunCompletion> RunGeneral(kit::RunContext run, kit::RunInput inp
               "on their existing routes.") : std::string{}),
       .output_schema = RouteSchema(offer_experts)});
   if (!decision.Succeeded()) co_return Completion::Failure(decision.Error());
-  const auto& route = TextFieldValue(*decision.Value().structured, "route");
+  const auto& route = TextFieldValue(*decision->structured, "route");
   if (route == expert_team) {
     auto allowed = co_await AllowsWorkspaceTools(run, GeneralAgent, runtime, *settings);
     if (!allowed.Succeeded()) co_return Completion::Failure(allowed.Error());
@@ -456,11 +456,11 @@ kit::Async<kit::RunCompletion> RunGeneral(kit::RunContext run, kit::RunInput inp
     auto report = co_await RunTool(run, "report", {ReadReport, JsonValue{input.input.text}});
     if (!report.Succeeded()) co_return Completion::Failure(report.Error());
     auto draft = co_await run.CompleteAsync({.instruction = "Create a one-slide outline of the supplied report:\n" +
-        std::get<std::string>(report.Value().model_value->value), .output_schema = PresentationOutlineSchema()});
+        std::get<std::string>(report->model_value->value), .output_schema = PresentationOutlineSchema()});
     if (!draft.Succeeded()) co_return Completion::Failure(draft.Error());
-    auto outline = co_await RunTool(run, "outline", {PrepareReleaseOutline, std::move(*draft.Value().structured)});
+    auto outline = co_await RunTool(run, "outline", {PrepareReleaseOutline, std::move(*draft->structured)});
     if (!outline.Succeeded()) co_return Completion::Failure(outline.Error());
-    co_return Completion::Success({.structured = outline.Value().model_value});
+    co_return Completion::Success({.structured = outline->model_value});
   }
   const bool release = route == WorkspaceRelease;
   if (route != "design-briefing" && !release) {
@@ -469,7 +469,7 @@ kit::Async<kit::RunCompletion> RunGeneral(kit::RunContext run, kit::RunInput inp
     if (allowed.Value()) co_return co_await AnswerWithWorkspaceTools(run, tests_configured, false);
     auto reply = co_await run.CompleteAsync({.instruction = std::string(GeneralAnswerInstruction)});
     if (!reply.Succeeded()) co_return Completion::Failure(reply.Error());
-    if (reply.Value().text.empty())
+    if (reply->text.empty())
       co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidArgument, "The answer route requires a text response");
     co_return Completion::Success({});
   }
@@ -479,28 +479,28 @@ kit::Async<kit::RunCompletion> RunGeneral(kit::RunContext run, kit::RunInput inp
 
   auto owner = co_await FindRunSession(run, GeneralAgent);
   if (!owner.Succeeded()) co_return Completion::Failure(owner.Error());
-  if (!owner.Value().project) co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidArgument, "Open this request in a project conversation");
-  if (release && !owner.Value().workspace) {
+  if (!owner->project) co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidArgument, "Open this request in a project conversation");
+  if (release && !owner->workspace) {
     co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidArgument, "Open a workspace before proposing a release goal");
   }
-  auto decks = co_await run.Sessions().ListAsync({.project = owner.Value().project, .agent = PptAgent, .page_size = 1}, {});
+  auto decks = co_await run.Sessions().ListAsync({.project = owner->project, .agent = PptAgent, .page_size = 1}, {});
   if (!decks.Succeeded()) co_return Completion::Failure(decks.Error());
-  if (decks.Value().sessions.empty()) {
+  if (decks->sessions.empty()) {
     co_return Fail<kit::RunCompletion>(kit::ErrorCode::NotFound, "Open a PPT conversation in this project before starting this work");
   }
-  const auto& deck = decks.Value().sessions.front();
+  const auto& deck = decks->sessions.front();
   if (release) {
     kit::GoalDefinition goal{.objective = input.input.text,
         .completion_conditions = JsonValue{JsonValue::Object{{"kind", JsonValue{std::string(WorkspaceRelease)}},
-            {"project", JsonValue{owner.Value().project->value}}, {"workspace", JsonValue{owner.Value().workspace->value}},
+            {"project", JsonValue{owner->project->value}}, {"workspace", JsonValue{owner->workspace->value}},
             {"deck", JsonValue{deck.id.value}}}}, .completion = kit::GoalCompletionPolicy::RequireConfirmation};
     auto proposed = co_await run.Goals().UpdateAsync(Command(run, "release-goal"), kit::ProposeGoal{{std::move(goal)}});
     if (!proposed.Succeeded()) co_return Completion::Failure(proposed.Error());
     co_return Completion::Success({.summary = "Release goal proposed. Review the budget and enable it from Goal. Presentation: " + deck.title});
   }
   kit::RunCheckpoint next{.stage = "design-briefing", .schema_version = 1, .state = JsonValue{JsonValue::Object{
-      {"project", JsonValue{owner.Value().project->value}},
-      {"workspace", JsonValue{owner.Value().workspace ? owner.Value().workspace->value : std::string{}}},
+      {"project", JsonValue{owner->project->value}},
+      {"workspace", JsonValue{owner->workspace ? owner->workspace->value : std::string{}}},
       {"deck", JsonValue{deck.id.value}}, {"deck_title", JsonValue{deck.title}}}}};
   auto saved = co_await run.SaveCheckpointAsync(next);
   if (!saved.Succeeded()) co_return Completion::Failure(saved.Error());

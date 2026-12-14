@@ -137,9 +137,9 @@ kit::Async<kit::ArtifactDraft> StageDesignDocument(huxerui::File directory, kit:
   }
   kit::ArtifactDraft draft{.id = base ? base->id : kit::ArtifactId{std::string(prefix) + handle},
       .expected_latest = base ? std::optional{base->version} : std::nullopt,
-      .type = std::string(type), .name = verified.Value().title, .storage_handle = handle, .size_bytes = bytes.size()};
+      .type = std::string(type), .name = verified->title, .storage_handle = handle, .size_bytes = bytes.size()};
   if (source) draft.dependencies.push_back({.input = {*source}});
-  for (const auto& node : verified.Value().nodes) draft.parts.push_back({{node.id}, node.label});
+  for (const auto& node : verified->nodes) draft.parts.push_back({{node.id}, node.label});
   if (base) draft.published_effect = BoardPublicationEffect(*base, {base->id, base->version + 1});
   co_return Result::Success(std::move(draft));
 }
@@ -149,10 +149,10 @@ kit::Async<kit::ArtifactPreview> ReadDesignVersion(const std::shared_ptr<kit::Ag
   using Result = kit::AgentResult<kit::ArtifactPreview>;
   auto record = co_await runtime->Artifacts().ReadAsync(artifact);
   if (!record.Succeeded()) co_return Result::Failure(record.Error());
-  if (record.Value().session != session || record.Value().metadata.type != type)
+  if (record->session != session || record->metadata.type != type)
     co_return Fail<kit::ArtifactPreview>(kit::ErrorCode::PermissionDenied, "The design version belongs to another conversation");
   auto preview = co_await runtime->Artifacts().PreviewAsync(artifact);
-  if (preview.Succeeded() && !preview.Value().structured)
+  if (preview.Succeeded() && !preview->structured)
     co_return Fail<kit::ArtifactPreview>(kit::ErrorCode::NotFound, "The design version has no document");
   co_return preview;
 }
@@ -164,9 +164,9 @@ kit::CommandId Stage(const kit::RunContext& run, std::string_view stage) {
 kit::Async<kit::ToolResult> Invoke(kit::RunContext run, std::string_view stage, kit::ToolRequest request) {
   auto receipt = co_await run.StartToolAsync(Stage(run, stage), std::move(request));
   if (!receipt.Succeeded()) co_return kit::AgentResult<kit::ToolResult>::Failure(receipt.Error());
-  auto result = co_await run.WaitForToolAsync(std::get<kit::ToolCallAccepted>(receipt.Value().outcome).call);
-  if (result.Succeeded() && result.Value().outcome != kit::ToolOutcome::Succeeded) {
-    co_return kit::AgentResult<kit::ToolResult>::Failure(result.Value().reason.value_or(kit::AgentError{
+  auto result = co_await run.WaitForToolAsync(std::get<kit::ToolCallAccepted>(receipt->outcome).call);
+  if (result.Succeeded() && result->outcome != kit::ToolOutcome::Succeeded) {
+    co_return kit::AgentResult<kit::ToolResult>::Failure(result->reason.value_or(kit::AgentError{
         .code = kit::ErrorCode::InvalidState, .message = "Design tool did not succeed"}));
   }
   co_return result;
@@ -211,7 +211,7 @@ kit::AgentResult<DesignBoard> VerifyDesignFeedback(const std::optional<JsonValue
   // Keep the original placement of the selected component unless feedback removes it.
   auto baseline = outside(*previous);
   const auto result = outside(*document);
-  if (std::ranges::none_of(board.Value().nodes, [&](const auto& node) { return node.id == target; })) {
+  if (std::ranges::none_of(board->nodes, [&](const auto& node) { return node.id == target; })) {
     for (auto& node : baseline.at("components"))
       std::erase_if(node.at("children").get_ref<Json::array_t&>(), [&](const Json& child) {
         return child.get_ref<const std::string&>() == target;
@@ -237,7 +237,7 @@ kit::ArtifactStore WithDesignArtifacts(kit::ArtifactStore fallback, huxerui::Fil
       auto design = ParseDesign(doc);
       if (!design.Succeeded()) co_return kit::AgentResult<kit::ArtifactPreview>::Failure(design.Error());
       co_return kit::AgentResult<kit::ArtifactPreview>::Success(
-          {.artifact = request.artifact, .structured = std::move(doc), .summary = design.Value().title});
+          {.artifact = request.artifact, .structured = std::move(doc), .summary = design->title});
     } catch (const Json::exception&) {
       co_return Fail<kit::ArtifactPreview>(kit::ErrorCode::InvalidState, "The saved design document is invalid");
     }
@@ -260,7 +260,7 @@ kit::ArtifactStore WithDesignArtifacts(kit::ArtifactStore fallback, huxerui::Fil
         }
         auto artifact = co_await preview(std::move(request.resource));
         if (!artifact.Succeeded()) co_return kit::AgentResult<std::string>::Failure(artifact.Error());
-        auto design = ParseDesign(*artifact.Value().structured);
+        auto design = ParseDesign(*artifact->structured);
         if (!design.Succeeded()) co_return kit::AgentResult<std::string>::Failure(design.Error());
         const auto& board = design.Value();
         std::string text;
@@ -315,7 +315,7 @@ kit::ToolResourceResolver DesignChangeResources(std::shared_ptr<std::weak_ptr<ki
       co_return Fail<std::vector<kit::ResourceAccess>>(kit::ErrorCode::NotFound, "Design unavailable in this conversation");
     auto record = co_await owner->Artifacts().ReadAsync(*current);
     if (!record.Succeeded()) co_return Result::Failure(record.Error());
-    if (record.Value().session != invocation.session || record.Value().metadata.type != type)
+    if (record->session != invocation.session || record->metadata.type != type)
       co_return Fail<std::vector<kit::ResourceAccess>>(kit::ErrorCode::PermissionDenied, "Design change target is unavailable");
     co_return Result::Success({{target.target, BoardResource(*current), invocation.phase == kit::ToolAccessPhase::Prepare
         ? kit::ResourceAccessMode::Read : kit::ResourceAccessMode::Write, {}}});
@@ -347,8 +347,8 @@ kit::ChangeAdapters WithDesignChanges(kit::ChangeAdapters changes, huxerui::File
     auto to = co_await ReadDesignVersion(owner, request.session, *previous);
     if (!to.Succeeded()) co_return Result::Failure(to.Error());
     co_return Result::Success({.preview = {.title = "Review design restore",
-        .summary = "Current v" + std::to_string(current->version) + "   \xc2\xb7   " + from.Value().summary +
-            "\nRestore v" + std::to_string(previous->version) + "   \xc2\xb7   " + to.Value().summary,
+        .summary = "Current v" + std::to_string(current->version) + "   \xc2\xb7   " + from->summary +
+            "\nRestore v" + std::to_string(previous->version) + "   \xc2\xb7   " + to->summary,
         .artifacts = {*current, *previous}},
         .targets = std::move(request.expected_current), .inputs = {{*current}, {*previous}},
         .execution_data = JsonValue{JsonValue::Object{{"base", DesignReference(*current)}, {"restore", DesignReference(*previous)}}},
@@ -372,9 +372,9 @@ kit::ChangeAdapters WithDesignChanges(kit::ChangeAdapters changes, huxerui::File
     }
     const auto record = co_await owner->Artifacts().ReadAsync(*current);
     if (!record.Succeeded()) co_return reject(record.Error());
-    auto source = co_await ReadDesignVersion(owner, record.Value().session, *previous);
+    auto source = co_await ReadDesignVersion(owner, record->session, *previous);
     if (!source.Succeeded()) co_return reject(source.Error());
-    auto draft = co_await StageDesignDocument(directory, std::move(context), *source.Value().structured, current, previous);
+    auto draft = co_await StageDesignDocument(directory, std::move(context), *source->structured, current, previous);
     if (!draft.Succeeded()) co_return reject(draft.Error());
     std::vector<kit::ArtifactDraft> drafts;
     drafts.push_back(std::move(draft).Value());
@@ -399,8 +399,8 @@ kit::ChangeAdapters WithDesignChanges(kit::ChangeAdapters changes, huxerui::File
     if (!target.Succeeded()) co_return Result::Failure(target.Error());
     auto candidate = co_await ReadDesignVersion(owner, context.artifact->session, request.candidate_artifact);
     if (!candidate.Succeeded()) co_return Result::Failure(candidate.Error());
-    const auto summary = "Current v" + std::to_string(current->version) + "   \xc2\xb7   " + target.Value().summary +
-        "\nSelected candidate v" + std::to_string(request.candidate_artifact.version) + "   \xc2\xb7   " + candidate.Value().summary;
+    const auto summary = "Current v" + std::to_string(current->version) + "   \xc2\xb7   " + target->summary +
+        "\nSelected candidate v" + std::to_string(request.candidate_artifact.version) + "   \xc2\xb7   " + candidate->summary;
     co_return Result::Success({
         .preview = {.title = "Review design adoption", .summary = summary, .artifacts = {*current, request.candidate_artifact}},
         .targets = std::move(request.targets), .inputs = {{*current}, {request.candidate_artifact}},
@@ -423,11 +423,11 @@ kit::ChangeAdapters WithDesignChanges(kit::ChangeAdapters changes, huxerui::File
     }
     auto record = co_await owner->Artifacts().ReadAsync(*selected);
     if (!record.Succeeded()) co_return reject(record.Error());
-    auto candidate = co_await ReadDesignVersion(owner, record.Value().session, *selected);
+    auto candidate = co_await ReadDesignVersion(owner, record->session, *selected);
     if (!candidate.Succeeded()) co_return reject(candidate.Error());
-    auto draft = co_await StageDesignDocument(directory, std::move(context), *candidate.Value().structured, current, selected);
+    auto draft = co_await StageDesignDocument(directory, std::move(context), *candidate->structured, current, selected);
     if (!draft.Succeeded()) co_return reject(draft.Error());
-    draft.Value().dependencies.push_back({.input = {*current}});
+    draft->dependencies.push_back({.input = {*current}});
     std::vector<kit::ArtifactDraft> drafts;
     drafts.push_back(std::move(draft).Value());
     co_return Result::Success({.outcome = kit::ToolOutcome::Succeeded, .new_artifacts = std::move(drafts)});
@@ -463,7 +463,7 @@ kit::AgentResult<void> RegisterDesignTools(const std::shared_ptr<kit::AgentRunti
         if (!runtime) co_return Fail<kit::SendInput>(kit::ErrorCode::RuntimeClosed, "Design runtime unavailable");
         auto record = co_await runtime->Artifacts().ReadAsync(context.artifact);
         if (!record.Succeeded()) co_return Result::Failure(record.Error());
-        if (record.Value().session != context.session)
+        if (record->session != context.session)
           co_return Fail<kit::SendInput>(kit::ErrorCode::PermissionDenied, "Open the conversation that owns this design");
         auto opened = co_await runtime->Sessions().OpenAsync(context.session);
         if (!opened.Succeeded()) co_return Result::Failure(opened.Error());
@@ -477,8 +477,8 @@ kit::AgentResult<void> RegisterDesignTools(const std::shared_ptr<kit::AgentRunti
         const auto& part = std::get<std::string>(Property(payload, "part")->value);
         kit::SourceSlice source{context.artifact};
         if (!redesign && !part.empty()) {
-          const auto node = std::ranges::find(record.Value().parts, kit::PartId{part}, &kit::ArtifactPart::id);
-          if (node == record.Value().parts.end())
+          const auto node = std::ranges::find(record->parts, kit::PartId{part}, &kit::ArtifactPart::id);
+          if (node == record->parts.end())
             co_return Fail<kit::SendInput>(kit::ErrorCode::InvalidArgument, "The selected design component is unavailable");
           source.parts.push_back(node->id);
         }
@@ -514,7 +514,7 @@ kit::AgentResult<void> RegisterDesignTools(const std::shared_ptr<kit::AgentRunti
           if (!preview.Succeeded()) co_return kit::AgentResult<kit::PreparedChange>::Failure(preview.Error());
           plan.inputs.push_back({*base});
           plan.execution_data = JsonValue{JsonValue::Object{
-              {"document", *preview.Value().structured},
+              {"document", *preview->structured},
               {"base", DesignReference(*base)}}};
         }
         co_return kit::AgentResult<kit::PreparedChange>::Success(std::move(plan));
@@ -532,14 +532,14 @@ kit::AgentResult<void> RegisterDesignTools(const std::shared_ptr<kit::AgentRunti
       .prepare = [owner](kit::ToolPrepareContext context, kit::ToolRequest request) -> kit::Async<kit::PreparedChange> {
         auto verified = ParseDesign(*Property(request.arguments, "document"));
         if (!verified.Succeeded()) co_return kit::AgentResult<kit::PreparedChange>::Failure(verified.Error());
-        kit::PreparedChange plan{.preview = {.title = "Publish design", .summary = verified.Value().title}};
+        kit::PreparedChange plan{.preview = {.title = "Publish design", .summary = verified->title}};
         try {
           if (const auto base = Base(request.arguments)) {
             const auto runtime = owner.lock();
             if (!runtime) co_return Fail<kit::PreparedChange>(kit::ErrorCode::RuntimeClosed, "Design runtime unavailable");
             auto source = co_await runtime->Artifacts().ReadAsync(*base);
             if (!source.Succeeded()) co_return kit::AgentResult<kit::PreparedChange>::Failure(source.Error());
-            if (source.Value().session != context.actor.session || source.Value().metadata.type != type) {
+            if (source->session != context.actor.session || source->metadata.type != type) {
               co_return Fail<kit::PreparedChange>(kit::ErrorCode::PermissionDenied, "The design base belongs to another session");
             }
             plan.inputs.push_back({*base});
@@ -580,7 +580,7 @@ kit::Async<kit::RunCompletion> RunDesign(kit::RunContext run, kit::RunInput inpu
   if (!checkpoint && input.goal && input.trigger == kit::RunTrigger::Goal) {
     auto goal = co_await run.Goals().ReadDefinitionAsync(*input.goal);
     if (!goal.Succeeded()) co_return Completion::Failure(goal.Error());
-    brief = std::move(goal.Value().objective);
+    brief = std::move(goal->objective);
   }
   const bool review = checkpoint ? checkpoint->stage == DesignReview :
       !action && (input.task || input.work_request || brief.ends_with("\nReview the design first") ||
@@ -624,7 +624,7 @@ kit::Async<kit::RunCompletion> RunDesign(kit::RunContext run, kit::RunInput inpu
         "1) Never nest a bordered card/panel inside another card/panel redundantly; use form or plain inside card/glass/Tabs. "
         "2) For login & registration screens, use a Split (feature) with a hero gradient brand showcase on the left (Badge, display Text, Image aurora/security, and 2-3 Icon feature rows) and a glass/card panel on the right containing real interactive Tabs ('Sign in' and 'Sign up' in the user's language), each with its own form Stack, placeholder-equipped TextFields, between Stack for Remember me + Modal/link Forgot password, one clear primary Button, a labeled Divider, and outline social Buttons. "
         "3) Use concise, natural screen copy in the user's language and put brief design rationale in note.";
-    const auto& latest = baseline.Value().model_value;
+    const auto& latest = baseline->model_value;
     const auto* previous = latest ? Property(*latest, "document") : nullptr;
     const auto* base = latest ? Property(*latest, "base") : nullptr;
     if (previous && redesign) {
@@ -638,17 +638,17 @@ kit::Async<kit::RunCompletion> RunDesign(kit::RunContext run, kit::RunInput inpu
     const auto schema = DesignSurfaceSchema();
     auto model = co_await run.CompleteAsync({.instruction = prompt, .output_schema = schema});
     if (!model.Succeeded()) co_return Completion::Failure(model.Error());
-    auto verified = VerifyDesignFeedback(model.Value().structured, previous, target);
+    auto verified = VerifyDesignFeedback(model->structured, previous, target);
     if (!verified.Succeeded()) {
       prompt += std::string(DesignCorrectionPrefix) + verified.Error().message +
           ". Preserve the requirements and valid node IDs. Return the complete corrected document.";
       model = co_await run.CompleteAsync({.instruction = std::move(prompt), .output_schema = schema});
       if (!model.Succeeded()) co_return Completion::Failure(model.Error());
-      verified = VerifyDesignFeedback(model.Value().structured, previous, target);
+      verified = VerifyDesignFeedback(model->structured, previous, target);
       if (!verified.Succeeded()) co_return Completion::Failure(verified.Error());
     }
     prepared = JsonValue{JsonValue::Object{
-        {"document", *model.Value().structured}, {"base", base && !redesign ? *base : JsonValue{}}}};
+        {"document", *model->structured}, {"base", base && !redesign ? *base : JsonValue{}}}};
     auto saved = co_await run.SaveCheckpointAsync({
         .stage = std::string(review ? DesignReview : publish_stage), .schema_version = 1, .state = prepared});
     if (!saved.Succeeded()) co_return Completion::Failure(saved.Error());
@@ -660,18 +660,18 @@ kit::Async<kit::RunCompletion> RunDesign(kit::RunContext run, kit::RunInput inpu
         .presentation = JsonValue{JsonValue::Object{{"kind", JsonValue{std::string(DesignReview)}},
             {"design", *Property(prepared, "document")}, {"base", *Property(prepared, "base")}}}});
     if (!approval.Succeeded()) co_return Completion::Failure(approval.Error());
-    auto decision = co_await run.WaitForInputAsync(std::get<kit::InputRequested>(approval.Value().outcome).id);
+    auto decision = co_await run.WaitForInputAsync(std::get<kit::InputRequested>(approval->outcome).id);
     if (!decision.Succeeded()) co_return Completion::Failure(decision.Error());
-    if (decision.Value().state != kit::InteractionState::Submitted) {
+    if (decision->state != kit::InteractionState::Submitted) {
       co_return Fail<kit::RunCompletion>(kit::ErrorCode::AlreadyClosed, "Design review closed");
     }
   }
   auto saved = co_await Invoke(run, "publish", {PublishDesign, std::move(prepared)});
   if (!saved.Succeeded()) co_return Completion::Failure(saved.Error());
-  if (saved.Value().published_artifacts.size() != 1) {
+  if (saved->published_artifacts.size() != 1) {
     co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidState, "No design artifact was published");
   }
-  auto artifact = saved.Value().published_artifacts.front();
+  auto artifact = saved->published_artifacts.front();
   if (input.task) {
     auto finished = co_await FinishProjectTask(run, *input.task, {artifact});
     if (!finished.Succeeded()) co_return Completion::Failure(finished.Error());
@@ -680,7 +680,7 @@ kit::Async<kit::RunCompletion> RunDesign(kit::RunContext run, kit::RunInput inpu
     auto reply = co_await run.Collaboration().ReplyAsync(Stage(run, "reply"), *input.work_request,
         {.status = kit::ReplyStatus::Succeeded, .summary = "The design was approved", .artifacts = {artifact}});
     if (!reply.Succeeded()) co_return Completion::Failure(reply.Error());
-    if (!std::holds_alternative<kit::MessageAccepted>(reply.Value().outcome)) {
+    if (!std::holds_alternative<kit::MessageAccepted>(reply->outcome)) {
       co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidState, "Design reply is waiting for confirmation");
     }
   }

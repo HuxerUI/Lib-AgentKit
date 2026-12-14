@@ -34,9 +34,9 @@ kit::CommandId Stage(const kit::RunContext& context, std::string_view stage) {
 kit::Async<kit::ToolResult> Invoke(kit::RunContext context, std::string_view stage, kit::ToolRequest request) {
   auto started = co_await context.StartToolAsync(Stage(context, stage), std::move(request));
   if (!started.Succeeded()) co_return kit::AgentResult<kit::ToolResult>::Failure(started.Error());
-  auto result = co_await context.WaitForToolAsync(std::get<kit::ToolCallAccepted>(started.Value().outcome).call);
-  if (result.Succeeded() && result.Value().outcome != kit::ToolOutcome::Succeeded) {
-    co_return kit::AgentResult<kit::ToolResult>::Failure(result.Value().reason.value_or(kit::AgentError{
+  auto result = co_await context.WaitForToolAsync(std::get<kit::ToolCallAccepted>(started->outcome).call);
+  if (result.Succeeded() && result->outcome != kit::ToolOutcome::Succeeded) {
+    co_return kit::AgentResult<kit::ToolResult>::Failure(result->reason.value_or(kit::AgentError{
         .code = kit::ErrorCode::ProviderFailure, .message = "Workspace tool failed"}));
   }
   co_return result;
@@ -47,13 +47,13 @@ kit::Async<JsonValue> RequestScope(kit::RunContext context) {
       .title = "Choose files to share and edit", .schema = CodeFileListSchema(),
       .presentation = JsonValue{std::string(scope_form)}});
   if (!request.Succeeded()) co_return kit::AgentResult<JsonValue>::Failure(request.Error());
-  auto answer = co_await context.WaitForInputAsync(std::get<kit::InputRequested>(request.Value().outcome).id);
+  auto answer = co_await context.WaitForInputAsync(std::get<kit::InputRequested>(request->outcome).id);
   if (!answer.Succeeded()) co_return kit::AgentResult<JsonValue>::Failure(answer.Error());
-  if (answer.Value().state != kit::InteractionState::Submitted || !answer.Value().value) {
+  if (answer->state != kit::InteractionState::Submitted || !answer->value) {
     co_return kit::AgentResult<JsonValue>::Failure({
         .code = kit::ErrorCode::AlreadyClosed, .message = "Workspace files were not confirmed"});
   }
-  co_return kit::AgentResult<JsonValue>::Success(std::move(*answer.Value().value));
+  co_return kit::AgentResult<JsonValue>::Success(std::move(*answer->value));
 }
 
 struct ScopeDraft {
@@ -226,7 +226,7 @@ kit::Async<kit::RunCompletion> VerifyImplementation(kit::RunContext run, kit::Co
     kit::ArtifactRef implementation, std::optional<kit::TaskExecutionRef> task) {
   auto session = co_await FindRunSession(run, CodeAgent);
   if (!session.Succeeded()) co_return Completion::Failure(session.Error());
-  if (!session.Value().project || !session.Value().workspace) {
+  if (!session->project || !session->workspace) {
     co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "The release workspace is unavailable"});
   }
   kit::WorkRequest work{
@@ -234,18 +234,18 @@ kit::Async<kit::RunCompletion> VerifyImplementation(kit::RunContext run, kit::Co
       .request_start = true, .reply = kit::ReplyExpectation{.artifact_types = {
           std::string(VerificationEvidence), std::string(VerificationScreenshot)}}};
   auto dispatched = co_await run.Sessions().CreateAsync(Stage(run, "verification-session"), {
-      .options = {.agent = VerificationAgent, .project = session.Value().project, .workspace = session.Value().workspace,
-                  .title = "Verify " + session.Value().title},
+      .options = {.agent = VerificationAgent, .project = session->project, .workspace = session->workspace,
+                  .title = "Verify " + session->title},
       .initial = std::move(work)});
   if (!dispatched.Succeeded()) co_return Completion::Failure(dispatched.Error());
-  const auto* created = std::get_if<kit::SessionCreated>(&dispatched.Value().outcome);
+  const auto* created = std::get_if<kit::SessionCreated>(&dispatched->outcome);
   if (!created || !created->initial_request) {
     co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "Verification dispatch is waiting for authorization"});
   }
   auto verified = co_await run.Collaboration().WaitForReplyAsync(*created->initial_request);
   if (!verified.Succeeded()) co_return Completion::Failure(verified.Error());
-  const auto& result = verified.Value().reply;
-  const bool passed = verified.Value().end == kit::ReplyEnd::Received && result &&
+  const auto& result = verified->reply;
+  const bool passed = verified->end == kit::ReplyEnd::Received && result &&
       result->status == kit::ReplyStatus::Succeeded && result->artifacts.size() == 2;
   std::vector<kit::ArtifactRef> artifacts{implementation};
   if (result) artifacts.insert(artifacts.end(), result->artifacts.begin(), result->artifacts.end());
@@ -262,7 +262,7 @@ kit::Async<kit::RunCompletion> VerifyImplementation(kit::RunContext run, kit::Co
       .status = passed ? kit::ReplyStatus::Succeeded : kit::ReplyStatus::Failed,
       .summary = summary, .artifacts = artifacts});
   if (!delivered.Succeeded()) co_return Completion::Failure(delivered.Error());
-  if (!std::holds_alternative<kit::MessageAccepted>(delivered.Value().outcome)) {
+  if (!std::holds_alternative<kit::MessageAccepted>(delivered->outcome)) {
     co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "Implementation reply is waiting for authorization"});
   }
   if (!passed) co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = summary});
@@ -313,14 +313,14 @@ kit::Async<kit::RunCompletion> RunCode(
     if (!scope.Succeeded()) co_return Completion::Failure(scope.Error());
     auto supplements = co_await context.ReadPendingSteersAsync();
     if (!supplements.Succeeded()) co_return Completion::Failure(supplements.Error());
-    if (!supplements.Value().empty()) {
+    if (!supplements->empty()) {
       auto saved = co_await context.SaveCheckpointAsync({
-          .stage = "scope", .schema_version = 1, .steer_through = supplements.Value().back().message});
+          .stage = "scope", .schema_version = 1, .steer_through = supplements->back().message});
       if (!saved.Succeeded()) co_return Completion::Failure(saved.Error());
     }
     auto loaded = co_await Invoke(context, "read", {ReadCodeFiles, std::move(scope).Value()});
     if (!loaded.Succeeded()) co_return Completion::Failure(loaded.Error());
-    auto original = ReadCodeProposal(*loaded.Value().model_value);
+    auto original = ReadCodeProposal(*loaded->model_value);
     if (!original.Succeeded()) co_return Completion::Failure(original.Error());
     std::string prompt = "Propose the smallest edit that solves the user's task. Return a JSON object with files, "
         "an array of objects with path and complete replacement content. Only return changed files, using their exact paths. "
@@ -345,7 +345,7 @@ kit::Async<kit::RunCompletion> RunCode(
     auto proposed = co_await context.CompleteAsync({.instruction = std::move(prompt), .context = std::move(editor_sources),
         .output_schema = CodeProposalSchema(input.work_request.has_value())});
     if (!proposed.Succeeded()) co_return Completion::Failure(proposed.Error());
-    auto changed = ReadCodeProposal(*proposed.Value().structured);
+    auto changed = ReadCodeProposal(*proposed->structured);
     if (!changed.Succeeded()) co_return Completion::Failure(changed.Error());
     auto prepared = PrepareCodePatch(original.Value(), changed.Value());
     if (!prepared.Succeeded()) co_return Completion::Failure(prepared.Error());
@@ -359,9 +359,9 @@ kit::Async<kit::RunCompletion> RunCode(
   auto applied = co_await Invoke(context, "apply", {ApplyCodePatch, std::move(patch)});
   if (!applied.Succeeded()) co_return Completion::Failure(applied.Error());
   if (input.work_request) {
-    if (applied.Value().published_artifacts.size() != 1) co_return Completion::Failure(
+    if (applied->published_artifacts.size() != 1) co_return Completion::Failure(
         {.code = kit::ErrorCode::InvalidState, .message = "The approved write did not publish implementation evidence"});
-    const auto& implementation = applied.Value().published_artifacts.front();
+    const auto& implementation = applied->published_artifacts.front();
     auto saved = co_await context.SaveCheckpointAsync({.stage = "verify", .schema_version = 1,
         .state = JsonValue{JsonValue::Object{{"artifact", JsonValue{implementation.id.value}},
             {"version", JsonValue{static_cast<std::int64_t>(implementation.version)}}}}});
@@ -369,11 +369,11 @@ kit::Async<kit::RunCompletion> RunCode(
     co_return co_await VerifyImplementation(context, *input.work_request, implementation, input.task);
   }
   const bool comparison = input.trigger == kit::RunTrigger::ForkComparison;
-  auto outputs = std::move(applied).Value().published_artifacts;
+  auto outputs = std::move(applied->published_artifacts);
   if (tests_configured) {
     auto tested = co_await Invoke(context, "ctest", {RunCodeTests, comparison ? VerifyCandidateTests : JsonValue{}});
     if (!tested.Succeeded()) co_return Completion::Failure(tested.Error());
-    if (comparison) outputs.insert(outputs.end(), tested.Value().published_artifacts.begin(), tested.Value().published_artifacts.end());
+    if (comparison) outputs.insert(outputs.end(), tested->published_artifacts.begin(), tested->published_artifacts.end());
   }
   if (comparison) {
     const std::string summary = tests_configured ? "Workspace tests passed" : "No test runner configured";
@@ -557,7 +557,7 @@ static View CodeChangeReview(std::shared_ptr<kit::AgentRuntime> runtime, std::sh
           auto result = co_await runtime->Artifacts().PrepareRevertAsync(kit::NewCommandId(), std::move(request));
           preparing = false;
           if (!result.Succeeded()) { status = result.Error().message; co_return; }
-          const auto* accepted = std::get_if<kit::ChangePlanAccepted>(&result.Value().outcome);
+          const auto* accepted = std::get_if<kit::ChangePlanAccepted>(&result->outcome);
           if (accepted && accepted->queue_item) submitted = accepted->queue_item;
           else status = "The reverse patch request could not be tracked.";
         });
@@ -907,9 +907,9 @@ static View WorkspaceDiffContent(std::shared_ptr<kit::Conversation> conversation
         auto record = co_await runtime->Artifacts().ReadAsync(ref);
         auto current = conversation->Snapshot();
         if (!current || current->access_revision != access) break;
-        if (!record.Succeeded() || record.Value().call != call.id ||
-            record.Value().metadata.type != ImplementationEvidence) continue;
-        const auto& dependencies = record.Value().dependencies;
+        if (!record.Succeeded() || record->call != call.id ||
+            record->metadata.type != ImplementationEvidence) continue;
+        const auto& dependencies = record->dependencies;
         const auto edge = std::ranges::find_if(dependencies, [&](const kit::ArtifactDependency& dependency) {
           return dependency.output_part && dependency.input.source == kit::SourceRef{resource};
         });

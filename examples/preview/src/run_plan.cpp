@@ -89,7 +89,7 @@ Task<void> RecordRunPlan(kit::RunContext run, std::string_view revision, std::ve
   auto receipt = co_await run.StartToolAsync({"ganwork:plan/" + run.Id().value + "/" + std::string(revision)},
       {UpdateRunPlan, DecodeJson({{"steps", std::move(rows)}})});
   if (!receipt.Succeeded()) co_return;
-  if (const auto* call = std::get_if<kit::ToolCallAccepted>(&receipt.Value().outcome))
+  if (const auto* call = std::get_if<kit::ToolCallAccepted>(&receipt->outcome))
     static_cast<void>(co_await run.WaitForToolAsync(call->call));
 }
 
@@ -121,7 +121,7 @@ View RunPlanCard(kit::RunId run, kit::JsonValue plan, std::shared_ptr<kit::Conve
       if (!awaited_reply) co_return;
       auto record = co_await runtime->Collaboration().ReadMessageAsync(*awaited_reply);
       if (!record.Succeeded()) co_return;
-      auto target = co_await runtime->Sessions().OpenAsync(record.Value().summary.to);
+      auto target = co_await runtime->Sessions().OpenAsync(record->summary.to);
       if (!target.Succeeded()) co_return;
       auto observed = co_await target.Value()->ObserveAsync([remote](auto change) {
         remote = change.Succeeded() ? std::move(change).Value() : std::shared_ptr<const kit::SessionSnapshot>{};

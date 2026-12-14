@@ -38,7 +38,7 @@ Async<Receipt<ToolCallAccepted>> RuntimeState::RequestTool(RunId id, CommandId c
   };
   if (auto existing = duplicate()) {
     auto receipt = co_await ReplayReceipt(std::move(*existing));
-    if (receipt.Succeeded()) ScheduleHostedTool(run, std::get<ToolCallAccepted>(receipt.Value().outcome).call);
+    if (receipt.Succeeded()) ScheduleHostedTool(run, std::get<ToolCallAccepted>(receipt->outcome).call);
     co_return receipt;
   }
   if (run.UsingHostedModelTools())
@@ -61,7 +61,7 @@ Async<Receipt<ToolCallAccepted>> RuntimeState::RequestTool(RunId id, CommandId c
   if (!CanSchedule(*this, run)) co_return Fail<Receipt<ToolCallAccepted>>(ErrorCode::AlreadyClosed, "Run closed");
   if (auto existing = duplicate()) {
     auto receipt = co_await ReplayReceipt(std::move(*existing));
-    if (receipt.Succeeded()) ScheduleHostedTool(run, std::get<ToolCallAccepted>(receipt.Value().outcome).call);
+    if (receipt.Succeeded()) ScheduleHostedTool(run, std::get<ToolCallAccepted>(receipt->outcome).call);
     co_return receipt;
   }
   if (run.UsingHostedModelTools())

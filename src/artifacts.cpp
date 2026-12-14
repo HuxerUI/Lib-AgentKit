@@ -221,7 +221,7 @@ Async<std::vector<StoredArtifact>> RuntimeState::ResolveModelAttachments(const S
   for (const auto& ref : refs) {
     auto artifact = co_await ReadArtifact(ref, actor);
     if (!artifact.Succeeded()) co_return Result::Failure(artifact.Error());
-    if (!SupportsAttachment(caps, artifact.Value().record.metadata.type))
+    if (!SupportsAttachment(caps, artifact->record.metadata.type))
       co_return Fail<std::vector<StoredArtifact>>(ErrorCode::Unsupported, "The selected model does not accept this attachment type");
     attachments.push_back(std::move(artifact).Value());
   }
@@ -337,10 +337,10 @@ Async<void> RuntimeState::PrepareModelAttachments(const SessionData& session, co
       const auto chunk = std::min<std::uint64_t>(available, 32 * 1024 - 1) + 1;
       auto read = co_await stream.ReadAsync(static_cast<std::size_t>(chunk));
       if (!read.Succeeded()) co_return Fail<void>(ErrorCode::ProviderFailure, "The attachment could not be read");
-      if (read.Value().empty()) break;
-      if (read.Value().size() > available) co_return Fail<void>(ErrorCode::BudgetExceeded, "Attachments exceed the Run context budget");
-      remaining -= read.Value().size() * copies;
-      data->insert(data->end(), read.Value().begin(), read.Value().end());
+      if (read->empty()) break;
+      if (read->size() > available) co_return Fail<void>(ErrorCode::BudgetExceeded, "Attachments exceed the Run context budget");
+      remaining -= read->size() * copies;
+      data->insert(data->end(), read->begin(), read->end());
     }
     if (data->empty()) co_return Fail<void>(ErrorCode::InvalidArgument, "The attachment is empty");
     if (meta.size_bytes && data->size() != *meta.size_bytes)
@@ -420,7 +420,7 @@ Async<StoredArtifact> RuntimeState::ReadActionArtifact(SessionId target, Princip
 Async<std::string> RuntimeState::ReadConversationArtifactName(std::shared_ptr<Conversation> conversation, ArtifactRef ref) {
   auto stored = co_await conversation->state_->ReadActionArtifact(conversation->id_, conversation->principal_, std::move(ref));
   if (!stored.Succeeded()) co_return AgentResult<std::string>::Failure(stored.Error());
-  co_return AgentResult<std::string>::Success(std::move(stored).Value().record.metadata.name);
+  co_return AgentResult<std::string>::Success(std::move(stored->record.metadata.name));
 }
 
 Async<StoredArtifact> RuntimeState::ReadApprovalArtifact(SessionId target, PrincipalId principal, ArtifactRef ref) {
@@ -478,7 +478,7 @@ Async<StoredArtifact> RuntimeState::ReadApprovalArtifact(SessionId target, Princ
     if (epoch != access_revision || !user.Succeeded() || user.Value() != principal)
       co_return Fail<StoredArtifact>(ErrorCode::Conflict, "Approval artifact access changed");
     if (!adoption) {
-      const auto source = sessions.find(artifact.Value().record.session);
+      const auto source = sessions.find(artifact->record.session);
       const auto* owner = source == sessions.end() ? nullptr : Published(source->second);
       if (!owner || owner->summary.project != project)
         co_return Fail<StoredArtifact>(ErrorCode::PermissionDenied, "Approval artifact belongs to a different project");
@@ -528,14 +528,14 @@ Async<ArtifactPreview> RuntimeState::PreviewArtifact(ArtifactRef ref, std::optio
   auto found = co_await authorize();
   if (!found.Succeeded()) co_return Result::Failure(found.Error());
   if (!options.artifact_store.preview) co_return Fail<ArtifactPreview>(ErrorCode::Unsupported, "Artifact preview is unavailable");
-  auto preview = co_await options.artifact_store.preview({actor, ref, found.Value().handle});
+  auto preview = co_await options.artifact_store.preview({actor, ref, found->handle});
   if (!preview.Succeeded()) co_return preview;
-  if (preview.Value().artifact != ref) co_return Fail<ArtifactPreview>(ErrorCode::Conflict, "Preview did not resolve the requested version");
+  if (preview->artifact != ref) co_return Fail<ArtifactPreview>(ErrorCode::Conflict, "Preview did not resolve the requested version");
   found = co_await authorize();
   if (!found.Succeeded()) co_return Result::Failure(found.Error());
-  preview.Value().type = found.Value().record.metadata.type;
-  preview.Value().access_revision = access_revision;
-  preview.Value().name = found.Value().record.metadata.name;
+  preview->type = found->record.metadata.type;
+  preview->access_revision = access_revision;
+  preview->name = found->record.metadata.name;
   co_return preview;
 }
 
@@ -552,7 +552,7 @@ Async<ArtifactImpact> RuntimeState::InspectArtifactImpact(ArtifactImpactQuery qu
   std::optional<SourceChange> recorded;
   std::optional<SharedContextRef> withdrawn_context;
   if (query.change_command) {
-    const auto* command = FindProjectCommand(actor.Value().principal, *query.change_command, true);
+    const auto* command = FindProjectCommand(actor->principal, *query.change_command, true);
     const auto* change = command ? command->SourceChangeResult() : nullptr;
     if (!change || command->progress.accepted.project != query.project || (bound && command->actor != bound))
       co_return Fail<ArtifactImpact>(ErrorCode::NotFound, "Source change is unavailable");
@@ -643,7 +643,7 @@ Async<ArtifactImpact> RuntimeState::InspectArtifactImpact(ArtifactImpactQuery qu
   }
   auto refreshed = co_await ProjectAccess(query.project, bound, Capability::ReadProject);
   if (!refreshed.Succeeded()) co_return Result::Failure(refreshed.Error());
-  if (refreshed.Value().principal != actor.Value().principal) {
+  if (refreshed->principal != actor->principal) {
     co_return Fail<ArtifactImpact>(ErrorCode::PermissionDenied, "The acting principal changed");
   }
   if (access_revision != access || project_revision() != revision || project_sessions() != captured) {
@@ -682,7 +682,7 @@ Async<CommandReceipt> RuntimeState::RecordSourceChange(ProjectId id, CommandId c
   if (!permitted.Succeeded()) co_return Result::Failure(permitted.Error());
   auto current = Actor(bound, Capability::RecordSourceChange);
   if (!current.Succeeded()) co_return Result::Failure(current.Error());
-  if (current.Value().principal != actor.Value().principal)
+  if (current->principal != actor->principal)
     co_return Fail<CommandReceipt>(ErrorCode::PermissionDenied, "The acting principal changed");
 
   prior = ReplayProject<std::monostate>(actor.Value(), id, command, key);
@@ -850,9 +850,9 @@ Async<ArtifactRecord> ArtifactChanges::ReadAsync(ArtifactRef artifact) {
     if (!actor.Succeeded()) co_return AgentResult<ArtifactRecord>::Failure(actor.Error());
     auto found = co_await state->ReadArtifact(std::move(ref), actor.Value());
     if (!found.Succeeded()) co_return AgentResult<ArtifactRecord>::Failure(found.Error());
-    auto record = std::move(found).Value().record;
+    auto record = std::move(found->record);
     if (record.source_change) {
-      const auto* command = state->FindProjectCommand(actor.Value().principal, *record.source_change, true);
+      const auto* command = state->FindProjectCommand(actor->principal, *record.source_change, true);
       if (!command || (bound && command->actor != bound)) record.source_change.reset();
     }
     co_return AgentResult<ArtifactRecord>::Success(std::move(record));
@@ -876,22 +876,22 @@ Async<ArtifactPreview> ArtifactChanges::PreviewAsync(ArtifactRef artifact) {
   return [](std::shared_ptr<detail::RuntimeState> state, ArtifactRef ref, std::optional<RunId> bound) -> Async<ArtifactPreview> {
     auto actor = state->Actor(bound, Capability::ReadArtifact);
     if (!actor.Succeeded()) co_return AgentResult<ArtifactPreview>::Failure(actor.Error());
-    if (!bound) co_return co_await state->PreviewArtifact(std::move(ref), {}, actor.Value().principal);
+    if (!bound) co_return co_await state->PreviewArtifact(std::move(ref), {}, actor->principal);
     auto found = co_await state->ReadArtifact(ref, actor.Value());
     if (!found.Succeeded()) co_return AgentResult<ArtifactPreview>::Failure(found.Error());
     if (!state->options.artifact_store.preview)
       co_return detail::Fail<ArtifactPreview>(ErrorCode::Unsupported, "Artifact preview is unavailable");
-    auto preview = co_await state->options.artifact_store.preview({actor.Value(), ref, found.Value().handle});
+    auto preview = co_await state->options.artifact_store.preview({actor.Value(), ref, found->handle});
     if (!preview.Succeeded()) co_return preview;
-    if (preview.Value().artifact != ref)
+    if (preview->artifact != ref)
       co_return detail::Fail<ArtifactPreview>(ErrorCode::Conflict, "Preview did not resolve the requested version");
     auto current = state->Actor(bound, Capability::ReadArtifact);
     if (!current.Succeeded()) co_return AgentResult<ArtifactPreview>::Failure(current.Error());
     found = co_await state->ReadArtifact(ref, current.Value());
     if (!found.Succeeded()) co_return AgentResult<ArtifactPreview>::Failure(found.Error());
-    preview.Value().type = found.Value().record.metadata.type;
-    preview.Value().access_revision = state->access_revision;
-    preview.Value().name = found.Value().record.metadata.name;
+    preview->type = found->record.metadata.type;
+    preview->access_revision = state->access_revision;
+    preview->name = found->record.metadata.name;
     co_return preview;
   }(state_, std::move(artifact), actor_);
 }
@@ -905,7 +905,7 @@ Async<AsyncInputStream> ArtifactChanges::OpenAsync(ArtifactRef artifact) {
     if (!state->options.artifact_store.open) {
       co_return detail::Fail<AsyncInputStream>(ErrorCode::Unsupported, "Artifact byte stream is unavailable");
     }
-    auto opened = co_await state->options.artifact_store.open({actor.Value(), ref, std::move(found).Value().handle});
+    auto opened = co_await state->options.artifact_store.open({actor.Value(), ref, std::move(found->handle)});
     if (!opened.Succeeded()) co_return opened;
     auto current = state->Actor(bound, Capability::ReadArtifact);
     if (!current.Succeeded()) co_return AgentResult<AsyncInputStream>::Failure(current.Error());

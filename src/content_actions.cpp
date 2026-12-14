@@ -186,7 +186,7 @@ Async<CommandReceipt> RuntimeState::DispatchRenderedAction(SessionId id, Princip
       if (!artifact.Succeeded()) co_return Result::Failure(artifact.Error());
       access = co_await CheckOperation(ArtifactPermit(session, user, target), confirmation, {});
       if (!access.Succeeded()) co_return Result::Failure(access.Error());
-      const auto registration = artifact_actions.find({artifact.Value().record.metadata.type, target.action});
+      const auto registration = artifact_actions.find({artifact->record.metadata.type, target.action});
       if (registration == artifact_actions.end()) co_return Fail<CommandReceipt>(ErrorCode::InvalidArgument, "Unknown artifact action");
       auto valid = CheckPayload(target.payload, registration->second.payload_schema);
       if (!valid.Succeeded()) co_return Result::Failure(valid.Error());
@@ -253,7 +253,7 @@ Async<bool> RuntimeState::CheckRenderedCommit(const RenderedExecution& execution
       co_return Fail<bool>(ErrorCode::Conflict, "Artifact action no longer matches its command");
     auto artifact = co_await ReadActionArtifact(key.session, user, action.artifact);
     if (!artifact.Succeeded()) co_return Result::Failure(artifact.Error());
-    const auto registration = artifact_actions.find({artifact.Value().record.metadata.type, action.action});
+    const auto registration = artifact_actions.find({artifact->record.metadata.type, action.action});
     if (registration == artifact_actions.end())
       co_return Fail<bool>(ErrorCode::Conflict, "Artifact action registration changed");
     auto valid = CheckPayload(action.payload, registration->second.payload_schema);

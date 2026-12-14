@@ -587,11 +587,11 @@ View ReportDocumentInlineView(kit::ArtifactRef artifact, std::shared_ptr<kit::Ag
   Lifecycle([tasks, runtime, artifact, access_revision, loaded, status] {
     auto worker = tasks.Launch([runtime, artifact, loaded, status]() -> Task<void> {
       auto preview = co_await runtime->Artifacts().PreviewAsync(artifact);
-      if (!preview.Succeeded() || !preview.Value().structured) {
+      if (!preview.Succeeded() || !preview->structured) {
         status = preview.Succeeded() ? "Report preview is unavailable." : preview.Error().message;
         co_return;
       }
-      auto parsed = ParseReportDocument(*preview.Value().structured);
+      auto parsed = ParseReportDocument(*preview->structured);
       if (!parsed.Succeeded()) {
         status = parsed.Error().message;
         co_return;
@@ -1093,7 +1093,7 @@ kit::ArtifactStore WithReportDocumentArtifacts(kit::ArtifactStore fallback, File
       co_return kit::AgentResult<kit::ArtifactPreview>::Success({
           .artifact = request.artifact,
           .structured = std::move(structured),
-          .summary = !parsed.Value().summary.empty() ? parsed.Value().summary : parsed.Value().title,
+          .summary = !parsed->summary.empty() ? parsed->summary : parsed->title,
       });
     } catch (const Json::exception&) {
       co_return Fail<kit::ArtifactPreview>(kit::ErrorCode::InvalidState, "Saved report document is corrupted.");
@@ -1117,10 +1117,10 @@ kit::ArtifactStore WithReportDocumentArtifacts(kit::ArtifactStore fallback, File
           co_return Fail<std::string>(kit::ErrorCode::Unsupported, "The artifact has no text selection adapter.");
         }
         auto loaded = co_await preview(std::move(request.resource));
-        if (!loaded.Succeeded() || !loaded.Value().structured) {
+        if (!loaded.Succeeded() || !loaded->structured) {
           co_return Fail<std::string>(kit::ErrorCode::NotFound, "Report document is unavailable.");
         }
-        auto parsed = ParseReportDocument(*loaded.Value().structured);
+        auto parsed = ParseReportDocument(*loaded->structured);
         if (!parsed.Succeeded()) co_return kit::AgentResult<std::string>::Failure(parsed.Error());
         const auto& doc = parsed.Value();
         std::string text;
@@ -1190,7 +1190,7 @@ kit::AgentResult<void> RegisterReportDocumentTools(
           plan_data["base_version"] = base->version;
         }
         kit::PreparedChange plan{
-            .preview = {.title = "Publish report", .summary = parsed.Value().title},
+            .preview = {.title = "Publish report", .summary = parsed->title},
             .execution_data = DecodeJson(plan_data),
         };
         if (base) plan.inputs.push_back({*base});

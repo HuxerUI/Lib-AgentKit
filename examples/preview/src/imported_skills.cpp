@@ -153,7 +153,7 @@ ImportedSkillSource::ImportedSkillSource(File registry) : registry_(std::move(re
 kit::Async<void> ImportedSkillSource::Restore() {
   if (!registry_.Exists()) co_return kit::AgentResult<void>::Success();
   auto stat = co_await registry_.StatAsync();
-  if (!stat.Succeeded() || stat.Value().size > registry_limit)
+  if (!stat.Succeeded() || stat->size > registry_limit)
     co_return Failure<void>(kit::ErrorCode::PersistenceFailure, "The imported Skill registry is unavailable or too large");
   auto raw = co_await registry_.ReadStringAsync();
   if (!raw.Succeeded()) co_return Failure<void>(kit::ErrorCode::PersistenceFailure, "Could not read imported Skills");

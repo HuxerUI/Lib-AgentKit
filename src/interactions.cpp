@@ -339,7 +339,7 @@ Async<Receipt<RunSteered>> RuntimeState::Steer(std::shared_ptr<RuntimeState> sel
   if (run.view.state == RunState::Cancelling) {
     co_return Fail<Receipt<RunSteered>>(ErrorCode::InvalidState, "Target run is cancelling");
   }
-  if (!attachments.Value().empty() && attachment_epoch != self->access_revision)
+  if (!attachments->empty() && attachment_epoch != self->access_revision)
     co_return Fail<Receipt<RunSteered>>(ErrorCode::Conflict, "Attachment authorization changed");
   valid = self->CommitInputAttachments(session, input, std::move(attachments).Value());
   if (!valid.Succeeded()) co_return AgentResult<Receipt<RunSteered>>::Failure(valid.Error());

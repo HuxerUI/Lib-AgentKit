@@ -116,7 +116,7 @@ kit::Async<kit::ToolExecutionResult> ExecuteTests(kit::ToolContext context, File
   if (grants.size() != 1) co_return Failed(kit::ErrorCode::PermissionDenied, "Test directory is unavailable");
   auto root = File(grants.front().resource.value);
   auto info = co_await root.StatAsync();
-  if (!info.Succeeded() || info.Value().type != FileType::Directory) {
+  if (!info.Succeeded() || info->type != FileType::Directory) {
     co_return Failed(kit::ErrorCode::NotFound, "Test directory is unavailable");
   }
   if (context.StopToken().stop_requested()) {
@@ -181,7 +181,7 @@ kit::Async<kit::ToolExecutionResult> ExecuteTests(kit::ToolContext context, File
       .model_value = kit::JsonValue{static_cast<std::int64_t>(code)},
       .blocks = {{{kit::NewCommandId().value}, kit::TextBlock{summary, false}}}};
   auto properties = co_await log.StatAsync();
-  if (properties.Succeeded() && properties.Value().size <= 64 * 1024) {
+  if (properties.Succeeded() && properties->size <= 64 * 1024) {
     auto diagnostics = co_await log.ReadStringAsync();
     if (diagnostics.Succeeded()) {
       auto display = CTestDisplayLog(diagnostics.Value());
@@ -329,18 +329,18 @@ kit::AgentResult<void> RegisterCodeTests(
           }
           auto read = co_await owner->Artifacts().ReadAsync(artifact);
           if (!read.Succeeded()) co_return Prepared::Failure(read.Error());
-          if (read.Value().metadata.type != ImplementationEvidence) co_return Prepared::Failure(
+          if (read->metadata.type != ImplementationEvidence) co_return Prepared::Failure(
               {.code = kit::ErrorCode::InvalidArgument, .message = "Verification requires applied workspace evidence"});
           auto draft = co_await owner->Artifacts().PreviewAsync(artifact);
           if (!draft.Succeeded()) co_return Prepared::Failure(draft.Error());
-          if (!draft.Value().structured) co_return Prepared::Failure(
+          if (!draft->structured) co_return Prepared::Failure(
               {.code = kit::ErrorCode::InvalidState, .message = "Implementation evidence is missing"});
-          auto current = co_await RunWorker(VerifyWorkspaceVersions, File(cwd), *draft.Value().structured);
+          auto current = co_await RunWorker(VerifyWorkspaceVersions, File(cwd), *draft->structured);
           if (!current.Succeeded()) co_return Prepared::Failure(current.Error());
           plan.preview.artifacts.push_back(artifact);
           if (capture) plan.preview.summary += ". The configured test will capture the implementation in a separate screenshot file.";
           plan.execution_data = JsonValue{JsonValue::Object{{"executable", JsonValue{executable.Path()}},
-              {"implementation", std::move(*draft.Value().structured)}, {"capture_png", JsonValue{capture}}}};
+              {"implementation", std::move(*draft->structured)}, {"capture_png", JsonValue{capture}}}};
         }
         co_return Prepared::Success(std::move(plan));
       },
@@ -386,21 +386,21 @@ kit::Async<kit::RunCompletion> RunVerification(kit::RunContext run, kit::RunInpu
   const auto command = "verify:" + run.Id().value;
   auto receipt = co_await run.StartToolAsync({command + "/ctest"}, {RunCodeTests, JsonValue{true}});
   if (!receipt.Succeeded()) co_return Completion::Failure(receipt.Error());
-  auto tested = co_await run.WaitForToolAsync(std::get<kit::ToolCallAccepted>(receipt.Value().outcome).call);
+  auto tested = co_await run.WaitForToolAsync(std::get<kit::ToolCallAccepted>(receipt->outcome).call);
   if (!tested.Succeeded()) co_return Completion::Failure(tested.Error());
-  const auto passed = tested.Value().outcome == kit::ToolOutcome::Succeeded && tested.Value().published_artifacts.size() == 2;
-  const auto error = tested.Value().reason.value_or(kit::AgentError{.code = kit::ErrorCode::InvalidState,
+  const auto passed = tested->outcome == kit::ToolOutcome::Succeeded && tested->published_artifacts.size() == 2;
+  const auto error = tested->reason.value_or(kit::AgentError{.code = kit::ErrorCode::InvalidState,
       .message = "Workspace verification did not produce a report"});
   auto reply = co_await run.Collaboration().ReplyAsync({command + "/reply"}, *input.work_request,
       {.status = passed ? kit::ReplyStatus::Succeeded : kit::ReplyStatus::Failed,
        .summary = passed ? "Verified workspace file versions, CTest results and implementation screenshot" : error.message,
-       .artifacts = tested.Value().published_artifacts});
+       .artifacts = tested->published_artifacts});
   if (!reply.Succeeded()) co_return Completion::Failure(reply.Error());
-  if (!std::holds_alternative<kit::MessageAccepted>(reply.Value().outcome)) {
+  if (!std::holds_alternative<kit::MessageAccepted>(reply->outcome)) {
     co_return Completion::Failure({.code = kit::ErrorCode::InvalidState, .message = "Verification reply is waiting for authorization"});
   }
   if (!passed) co_return Completion::Failure(error);
-  co_return Completion::Success({.summary = "Workspace verification passed", .artifacts = tested.Value().published_artifacts});
+  co_return Completion::Success({.summary = "Workspace verification passed", .artifacts = tested->published_artifacts});
 }
 
 } // namespace agentkit_preview

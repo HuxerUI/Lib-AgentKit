@@ -107,7 +107,7 @@ kit::Async<Bitmap> RenderSlideBitmapAsync(
   std::optional<ImageAsset> screenshot;
   if (scene.screenshot && screenshot_page == page_index + 1 && runtime) {
     auto loaded = co_await LoadPresentationScreenshot(runtime, artifact, page_index + 1, temporary_dir);
-    if (loaded.Succeeded()) screenshot = std::move(loaded).Value().image;
+    if (loaded.Succeeded()) screenshot = std::move(loaded->image);
   }
 
   try {
@@ -278,7 +278,7 @@ kit::Async<PresentationMediaExportResult> ExportPresentationPdfAsync(
     const auto scene = ComposeSlide(outline, i, screenshot_page == i + 1);
     Bytes jpeg;
     try {
-      jpeg = co_await bitmap.Value().EncodeAsync({
+      jpeg = co_await bitmap->EncodeAsync({
           .format = ImageFormat::Jpeg,
           .jpeg_quality = 92,
           .jpeg_background = SlideRgb(scene.background),
@@ -288,8 +288,8 @@ kit::Async<PresentationMediaExportResult> ExportPresentationPdfAsync(
           std::string("Could not encode slide image: ") + error.what());
     }
     rasters.push_back({
-        static_cast<int>(bitmap.Value().PixelWidth()),
-        static_cast<int>(bitmap.Value().PixelHeight()),
+        static_cast<int>(bitmap->PixelWidth()),
+        static_cast<int>(bitmap->PixelHeight()),
         std::move(jpeg),
     });
   }
@@ -349,7 +349,7 @@ kit::Async<PresentationMediaExportResult> ExportPresentationPngsAsync(
         i, screenshot_page, temporary_dir, make_slide_view);
     if (!bitmap.Succeeded()) co_return kit::AgentResult<PresentationMediaExportResult>::Failure(bitmap.Error());
     const File temp_png = temporary_dir.Child("ppt-slide-" + kit::NewCommandId().value + ".png");
-    const bool written = co_await bitmap.Value().SaveAsync(temp_png, {.format = ImageFormat::Png});
+    const bool written = co_await bitmap->SaveAsync(temp_png, {.format = ImageFormat::Png});
     if (!written) {
       co_return Fail<PresentationMediaExportResult>(kit::ErrorCode::PersistenceFailure,
           "Could not encode PNG for slide " + std::to_string(i + 1) + ".");
