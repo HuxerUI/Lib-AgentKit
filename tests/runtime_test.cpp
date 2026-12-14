@@ -1,3 +1,5 @@
+#include <catch2/catch_session.hpp>
+#include <catch2/catch_test_macros.hpp>
 #include <huxerui/agentkit.h>
 #include <huxerui/agentkit/mcp.h>
 #include <huxerui/huxerui.h>
@@ -2225,6 +2227,82 @@ Task<void> VerifyTextAttachmentExpansion() {
   Take(co_await runtime->CloseAsync());
 }
 
+void RunRuntimeCase(std::function<Task<void>()> scenario) {
+  bool complete = false;
+  std::exception_ptr error;
+  Application application{
+      []() -> View { return Text("AgentKit runtime test"); },
+      {.application_hooks = {[&](ApplicationContext&) {
+        UseApplicationTaskScope().Launch([&]() -> Task<void> {
+          try {
+            co_await scenario();
+          } catch (...) { error = std::current_exception(); }
+          complete = true;
+        });
+      }}}};
+  testing::UiTest ui(application);
+  ui.PumpUntil([&] { return complete; }, {.timeout = 10s, .step = 5ms});
+  REQUIRE(complete);
+  if (error) std::rethrow_exception(error);
+}
+
+TEST_CASE("Runtime: conversation lifecycle, streaming, tools, and approvals", "[runtime][core]") {
+  RunRuntimeCase([]() -> Task<void> {
+    auto host = std::make_shared<HostState>();
+    auto runtime = MakeRuntime(host);
+    co_await VerifyRuntime(runtime, host);
+  });
+}
+
+TEST_CASE("Runtime: form constraints", "[runtime][forms]") {
+  RunRuntimeCase([]() -> Task<void> {
+    co_await VerifyFormConstraints(MakeRuntime(std::make_shared<HostState>()));
+  });
+}
+
+TEST_CASE("Runtime: tool review outcomes", "[runtime][review]") {
+  RunRuntimeCase([]() -> Task<void> {
+    for (auto review : {ReviewCase::Approve, ReviewCase::Deny, ReviewCase::Defer, ReviewCase::Failed,
+                        ReviewCase::Timeout, ReviewCase::NoReviewer, ReviewCase::HumanRequired,
+                        ReviewCase::Revoked, ReviewCase::Superseded, ReviewCase::Cancelled, ReviewCase::Stale}) {
+      co_await VerifyToolReview(review);
+    }
+  });
+}
+
+TEST_CASE("Runtime: side chat sessions", "[runtime][side-chat]") {
+  RunRuntimeCase([]() -> Task<void> {
+    auto side_host = std::make_shared<HostState>();
+    co_await VerifySideChat(MakeRuntime(side_host), side_host);
+  });
+}
+
+TEST_CASE("Runtime: tool catalog, MCP catalog, and host resource context", "[runtime][catalog]") {
+  RunRuntimeCase([]() -> Task<void> {
+    co_await VerifyToolCatalog();
+    co_await VerifyMcpCatalog();
+    co_await VerifyHostResourceContext();
+  });
+}
+
+TEST_CASE("Runtime: model attachments, web tools, live status, and text attachment expansion", "[runtime][attachments][web]") {
+  RunRuntimeCase([]() -> Task<void> {
+    co_await VerifyModelAttachments();
+    co_await VerifyWebToolsAndLiveStatus();
+    co_await VerifyTextAttachmentExpansion();
+  });
+}
+
+TEST_CASE("Runtime: content application rendering", "[runtime][ui]") {
+  VerifyContentApplication();
+}
+
+TEST_CASE("Runtime: parallel tool scheduler", "[runtime][tool-schedule][.]") {
+  RunRuntimeCase([]() -> Task<void> {
+    co_await VerifyToolScheduler();
+  });
+}
+
 int main(int argc, char** argv) {
 #if defined(AGENTKIT_TEST_MCP_TRANSPORTS)
   const bool mcp_http = argc == 3 && std::string_view(argv[1]) == "--mcp-http";
@@ -2245,51 +2323,9 @@ int main(int argc, char** argv) {
     }
   }
 #endif
-  const bool scheduling = argc == 2 && std::string_view(argv[1]) == "--tool-schedule";
-  bool complete = false;
-  std::exception_ptr error;
-  Application application{
-      []() -> View { return Text("AgentKit runtime test"); },
-      {.application_hooks = {[&](ApplicationContext&) {
-        auto host = std::make_shared<HostState>();
-        auto runtime = MakeRuntime(host);
-        UseApplicationTaskScope().Launch([&, host, runtime]() -> Task<void> {
-          try {
-            if (scheduling) {
-              co_await VerifyToolScheduler();
-              complete = true;
-              co_return;
-            }
-            co_await VerifyRuntime(runtime, host);
-            co_await VerifyFormConstraints(MakeRuntime(std::make_shared<HostState>()));
-            for (auto review : {ReviewCase::Approve, ReviewCase::Deny, ReviewCase::Defer, ReviewCase::Failed,
-                                ReviewCase::Timeout, ReviewCase::NoReviewer, ReviewCase::HumanRequired,
-                                ReviewCase::Revoked, ReviewCase::Superseded, ReviewCase::Cancelled, ReviewCase::Stale}) {
-              co_await VerifyToolReview(review);
-            }
-            auto side_host = std::make_shared<HostState>();
-            co_await VerifySideChat(MakeRuntime(side_host), side_host);
-            co_await VerifyToolCatalog();
-            co_await VerifyMcpCatalog();
-            co_await VerifyHostResourceContext();
-            co_await VerifyModelAttachments();
-            co_await VerifyWebToolsAndLiveStatus();
-            co_await VerifyTextAttachmentExpansion();
-          } catch (...) { error = std::current_exception(); }
-          complete = true;
-        });
-      }}}};
-  try {
-    {
-      testing::UiTest ui(application);
-      ui.PumpUntil([&] { return complete; }, {.timeout = 10s, .step = 5ms});
-      if (error) std::rethrow_exception(error);
-    }
-    if (!scheduling) VerifyContentApplication();
-    std::cout << "AgentKit runtime acceptance passed\n";
-    return 0;
-  } catch (const std::exception& failure) {
-    std::cerr << failure.what() << '\n';
-    return 1;
+  if (argc == 2 && std::string_view(argv[1]) == "--tool-schedule") {
+    const char* catch_argv[] = {argv[0], "[tool-schedule]"};
+    return Catch::Session().run(2, catch_argv);
   }
+  return Catch::Session().run(argc, argv);
 }

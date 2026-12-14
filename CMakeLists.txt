@@ -168,11 +168,14 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS)
     if (NOT TARGET HuxerUI::testing)
         find_package(HuxerUI CONFIG REQUIRED COMPONENTS testing PATHS "${HUXERUI_HOME}")
     endif ()
+    include(cmake/Testing.cmake)
+    agentkit_ensure_catch2()
+    include(Catch OPTIONAL)
     enable_testing()
     if (HUXERUI_AGENTKIT_BUILD_VIEWS)
         add_executable(huxerui_agentkit_runtime_tests tests/runtime_test.cpp)
         huxerui_use_library(huxerui_agentkit_runtime_tests TARGET HuxerUI::AgentKit)
-        target_link_libraries(huxerui_agentkit_runtime_tests PRIVATE HuxerUI::testing)
+        target_link_libraries(huxerui_agentkit_runtime_tests PRIVATE HuxerUI::testing Catch2::Catch2)
         set_property(TARGET huxerui_agentkit_runtime_tests APPEND PROPERTY HUXERUI_RESOURCE_PACKAGE_INPUTS
                 "${HUXERUI_BUILTIN_RESOURCE_PACKAGE}")
         target_compile_definitions(huxerui_agentkit_runtime_tests PRIVATE
@@ -205,12 +208,14 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS)
     if (MSVC)
         target_compile_options(huxerui_agentkit_sqlite_tests PRIVATE /bigobj)
     endif ()
-    target_link_libraries(huxerui_agentkit_sqlite_tests PRIVATE HuxerUI::AgentKitRuntime HuxerUI::testing nlohmann_json::nlohmann_json)
+    target_link_libraries(huxerui_agentkit_sqlite_tests PRIVATE
+            HuxerUI::AgentKitRuntime HuxerUI::testing nlohmann_json::nlohmann_json Catch2::Catch2WithMain)
     agentkit_host_use_sqlite_session_store(huxerui_agentkit_sqlite_tests)
     add_test(NAME huxerui_agentkit_sqlite_tests COMMAND huxerui_agentkit_sqlite_tests)
 
     add_executable(huxerui_agentkit_delegation_tests tests/delegation_test.cpp)
-    target_link_libraries(huxerui_agentkit_delegation_tests PRIVATE HuxerUI::AgentKitRuntime HuxerUI::testing)
+    target_link_libraries(huxerui_agentkit_delegation_tests PRIVATE
+            HuxerUI::AgentKitRuntime HuxerUI::testing Catch2::Catch2WithMain)
     agentkit_host_use_sqlite_session_store(huxerui_agentkit_delegation_tests)
     add_test(NAME huxerui_agentkit_delegation_tests COMMAND huxerui_agentkit_delegation_tests)
     set_tests_properties(huxerui_agentkit_delegation_tests PROPERTIES TIMEOUT 45)
@@ -220,7 +225,7 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS)
     )
     target_include_directories(huxerui_agentkit_model_tests PRIVATE src)
     target_link_libraries(huxerui_agentkit_model_tests PRIVATE
-            HuxerUI::AgentKitRuntime HuxerUI::testing nlohmann_json::nlohmann_json)
+            HuxerUI::AgentKitRuntime HuxerUI::testing nlohmann_json::nlohmann_json Catch2::Catch2)
     agentkit_host_use_sqlite_session_store(huxerui_agentkit_model_tests)
     add_test(NAME huxerui_agentkit_model_tests COMMAND huxerui_agentkit_model_tests)
 endif ()
@@ -232,104 +237,133 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
     include(examples/preview/cmake/Office.cmake)
     include(cmake/HostTerminal.cmake)
     include(examples/preview/cmake/Skills.cmake)
+    include(examples/preview/cmake/A2ui.cmake)
+    include(examples/preview/cmake/LinkNavigation.cmake)
+    include(examples/preview/cmake/MarkdownImages.cmake)
+    include(examples/preview/cmake/CodeEditor.cmake)
+
+    huxerui_add_library(huxerui_agentkit_preview_core
+            SOURCES
+                examples/preview/src/app.cpp
+                examples/preview/src/attachment_imports.cpp
+                examples/preview/src/pdf_documents.cpp
+                examples/preview/src/office_documents.cpp
+                examples/preview/src/imported_skills.cpp
+                examples/preview/src/mcp_connections.cpp
+                examples/preview/src/mcp_stdio.cpp
+                examples/preview/src/mcp_oauth.cpp
+                examples/preview/src/mcp_templates.cpp
+                examples/preview/src/code_workspace.cpp
+                examples/preview/src/code_tools.cpp
+                examples/preview/src/code_tests.cpp
+                examples/preview/src/code_workflow.cpp
+                examples/preview/src/command_allowlist.cpp
+                examples/preview/src/code_goal.cpp
+                examples/preview/src/design.cpp
+                examples/preview/src/design_surface.cpp
+                examples/preview/src/design_to_code.cpp
+                examples/preview/src/design_view.cpp
+                examples/preview/src/fork_review_view.cpp
+                examples/preview/src/conversation_collaboration.cpp
+                examples/preview/src/git_process.cpp
+                examples/preview/src/goal_view.cpp
+                examples/preview/src/general_workflow.cpp
+                examples/preview/src/link_navigation.cpp
+                examples/preview/src/local_files.cpp
+                examples/preview/src/host_tools.cpp
+                examples/preview/src/ssh_workspace.cpp
+                examples/preview/src/ssh_workspace_protocol.cpp
+                examples/preview/src/markdown_images.cpp
+                examples/preview/src/release_skill.cpp
+                examples/preview/src/report_chart.cpp
+                examples/preview/src/report_document.cpp
+                examples/preview/src/reply_actions.cpp
+                examples/preview/src/run_plan.cpp
+                examples/preview/src/model_catalog.cpp
+                examples/preview/src/run_settings.cpp
+                examples/preview/src/preview_settings.cpp
+                examples/preview/src/settings_transfer.cpp
+                examples/preview/src/project_instructions.cpp
+                examples/preview/src/release_workflow.cpp
+                examples/preview/src/side_chat.cpp
+                examples/preview/src/workbench_panel.cpp
+                examples/preview/src/user_memory.cpp
+                examples/preview/src/workspace_evidence.cpp
+                examples/preview/src/workspace_index.cpp
+                examples/preview/src/worktree.cpp
+                examples/preview/src/presentation.cpp
+                examples/preview/src/presentation_export.cpp
+                examples/preview/src/presentation_scene.cpp
+                examples/preview/src/presentation_images.cpp
+                examples/preview/src/presentation_tools.cpp
+                examples/preview/src/presentation_view.cpp
+                examples/preview/src/presentation_workflow.cpp
+                examples/preview/src/sqlite_store.cpp
+            RESOURCES
+                examples/preview/resources
+            RESOURCE_NAMESPACE
+                app
+    )
+    if (MSVC)
+        target_compile_options(huxerui_agentkit_preview_core PRIVATE /bigobj)
+    endif ()
+    target_include_directories(huxerui_agentkit_preview_core PUBLIC
+            "${CMAKE_CURRENT_SOURCE_DIR}/examples/preview/src"
+    )
+    agentkit_preview_embed_skills(huxerui_agentkit_preview_core)
+    huxerui_use_library(huxerui_agentkit_preview_core TARGET HuxerUI::AgentKit PUBLIC)
+    agentkit_preview_link_a2ui(huxerui_agentkit_preview_core)
+    target_compile_definitions(huxerui_agentkit_preview_core PUBLIC AGENTKIT_PREVIEW_TEST
+            AGENTKIT_PREVIEW_CTEST="${CMAKE_CTEST_COMMAND}" AGENTKIT_PREVIEW_CMAKE="${CMAKE_COMMAND}")
+    find_program(HUXERUI_AGENTKIT_TEST_BROWSER NAMES chrome chrome.exe chromium chromium-browser msedge msedge.exe
+            HINTS "$ENV{ProgramFiles}/Google/Chrome/Application" "$ENV{ProgramW6432}/Google/Chrome/Application"
+                  "$ENV{LOCALAPPDATA}/Google/Chrome/Application")
+    if (HUXERUI_AGENTKIT_TEST_BROWSER)
+        target_compile_definitions(huxerui_agentkit_preview_core PUBLIC
+                AGENTKIT_PREVIEW_BROWSER="${HUXERUI_AGENTKIT_TEST_BROWSER}")
+    endif ()
+    target_link_libraries(huxerui_agentkit_preview_core PUBLIC HuxerUI::Markdown nlohmann_json::nlohmann_json)
+    if (WIN32)
+        target_link_libraries(huxerui_agentkit_preview_core PUBLIC crypt32 winhttp bcrypt ws2_32 shell32 ole32 sapi)
+    endif ()
+    agentkit_preview_link_navigation(huxerui_agentkit_preview_core)
+    agentkit_preview_link_markdown_images(huxerui_agentkit_preview_core)
+    agentkit_host_use_sqlite_session_store(huxerui_agentkit_preview_core)
+    agentkit_preview_link_archive(huxerui_agentkit_preview_core)
+    agentkit_preview_link_pdf(huxerui_agentkit_preview_core)
+    if (TARGET HuxerUI::PDF AND TARGET HuxerUI::huxerui_static)
+        get_target_property(agentkit_pdf_target HuxerUI::PDF ALIASED_TARGET)
+        if (agentkit_pdf_target)
+            foreach (link_property IN ITEMS LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
+                get_property(pdf_links TARGET ${agentkit_pdf_target} PROPERTY ${link_property})
+                list(REMOVE_ITEM pdf_links HuxerUI::huxerui)
+                set_property(TARGET ${agentkit_pdf_target} PROPERTY ${link_property} ${pdf_links})
+            endforeach ()
+        endif ()
+    endif ()
+    agentkit_preview_link_media(huxerui_agentkit_preview_core)
+    agentkit_preview_link_office(huxerui_agentkit_preview_core)
+    agentkit_host_link_terminal(huxerui_agentkit_preview_core)
+    agentkit_preview_link_code_editor(huxerui_agentkit_preview_core)
+
     add_executable(huxerui_agentkit_preview_tests
             tests/preview_test.cpp
             tests/project_instructions_test.cpp
-            examples/preview/src/app.cpp
-            examples/preview/src/attachment_imports.cpp
-            examples/preview/src/pdf_documents.cpp
-            examples/preview/src/office_documents.cpp
-            examples/preview/src/imported_skills.cpp
-            examples/preview/src/mcp_connections.cpp
-            examples/preview/src/mcp_stdio.cpp
-            examples/preview/src/mcp_oauth.cpp
-            examples/preview/src/mcp_templates.cpp
-            examples/preview/src/code_workspace.cpp
-            examples/preview/src/code_tools.cpp
-            examples/preview/src/code_tests.cpp
-            examples/preview/src/code_workflow.cpp
-            examples/preview/src/command_allowlist.cpp
-            examples/preview/src/code_goal.cpp
-            examples/preview/src/design.cpp
-            examples/preview/src/design_surface.cpp
-            examples/preview/src/design_to_code.cpp
-            examples/preview/src/design_view.cpp
-            examples/preview/src/fork_review_view.cpp
-            examples/preview/src/conversation_collaboration.cpp
-            examples/preview/src/git_process.cpp
-            examples/preview/src/goal_view.cpp
-            examples/preview/src/general_workflow.cpp
-            examples/preview/src/link_navigation.cpp
-            examples/preview/src/local_files.cpp
-            examples/preview/src/host_tools.cpp
-            examples/preview/src/ssh_workspace.cpp
-            examples/preview/src/ssh_workspace_protocol.cpp
-            examples/preview/src/markdown_images.cpp
-            examples/preview/src/release_skill.cpp
-            examples/preview/src/report_chart.cpp
-            examples/preview/src/report_document.cpp
-            examples/preview/src/reply_actions.cpp
-            examples/preview/src/run_plan.cpp
-            examples/preview/src/model_catalog.cpp
-            examples/preview/src/run_settings.cpp
-            examples/preview/src/preview_settings.cpp
-            examples/preview/src/settings_transfer.cpp
-            examples/preview/src/project_instructions.cpp
-            examples/preview/src/release_workflow.cpp
-            examples/preview/src/side_chat.cpp
-            examples/preview/src/workbench_panel.cpp
-            examples/preview/src/user_memory.cpp
-            examples/preview/src/workspace_evidence.cpp
-            examples/preview/src/workspace_index.cpp
-            examples/preview/src/worktree.cpp
-            examples/preview/src/presentation.cpp
-            examples/preview/src/presentation_export.cpp
-            examples/preview/src/presentation_scene.cpp
-            examples/preview/src/presentation_images.cpp
-            examples/preview/src/presentation_tools.cpp
-            examples/preview/src/presentation_view.cpp
-            examples/preview/src/presentation_workflow.cpp
-            examples/preview/src/sqlite_store.cpp
     )
     huxerui_enable_codegen(huxerui_agentkit_preview_tests)
     if (MSVC)
         target_compile_options(huxerui_agentkit_preview_tests PRIVATE /bigobj)
     endif ()
-    agentkit_preview_embed_skills(huxerui_agentkit_preview_tests)
-    huxerui_use_library(huxerui_agentkit_preview_tests TARGET HuxerUI::AgentKit)
-    include(examples/preview/cmake/A2ui.cmake)
-    agentkit_preview_link_a2ui(huxerui_agentkit_preview_tests)
-    huxerui_add_resources(huxerui_agentkit_preview_tests ROOT "${CMAKE_CURRENT_SOURCE_DIR}/examples/preview/resources" NAMESPACE app)
-    get_property(agentkit_preview_test_resources TARGET huxerui_agentkit_preview_tests PROPERTY HUXERUI_RESOURCE_PACKAGE)
-    target_compile_definitions(huxerui_agentkit_preview_tests PRIVATE AGENTKIT_PREVIEW_TEST
-            AGENTKIT_PREVIEW_CTEST="${CMAKE_CTEST_COMMAND}" AGENTKIT_PREVIEW_CMAKE="${CMAKE_COMMAND}"
-            AGENTKIT_TEST_RESOURCE_PACKAGE="${agentkit_preview_test_resources}")
+    huxerui_use_library(huxerui_agentkit_preview_tests TARGET huxerui_agentkit_preview_core)
+    target_compile_definitions(huxerui_agentkit_preview_tests PRIVATE
+            AGENTKIT_TEST_RESOURCE_PACKAGE="$<TARGET_PROPERTY:huxerui_agentkit_preview_tests,HUXERUI_RESOURCE_PACKAGE>")
     # Native acceptance modes load resources from the executable's staged package.
     set_property(TARGET huxerui_agentkit_preview_tests APPEND PROPERTY HUXERUI_RESOURCE_PACKAGE_INPUTS
             "${HUXERUI_BUILTIN_RESOURCE_PACKAGE}")
-    find_program(HUXERUI_AGENTKIT_TEST_BROWSER NAMES chrome chrome.exe chromium chromium-browser msedge msedge.exe
-            HINTS "$ENV{ProgramFiles}/Google/Chrome/Application" "$ENV{ProgramW6432}/Google/Chrome/Application"
-                  "$ENV{LOCALAPPDATA}/Google/Chrome/Application")
-    if (HUXERUI_AGENTKIT_TEST_BROWSER)
-        target_compile_definitions(huxerui_agentkit_preview_tests PRIVATE
-                AGENTKIT_PREVIEW_BROWSER="${HUXERUI_AGENTKIT_TEST_BROWSER}")
-    endif ()
-    target_link_libraries(huxerui_agentkit_preview_tests PRIVATE HuxerUI::testing HuxerUI::Markdown nlohmann_json::nlohmann_json)
-    if (WIN32)
-        target_link_libraries(huxerui_agentkit_preview_tests PRIVATE crypt32 winhttp bcrypt ws2_32 shell32 ole32 sapi)
-    endif ()
-    include(examples/preview/cmake/LinkNavigation.cmake)
-    agentkit_preview_link_navigation(huxerui_agentkit_preview_tests)
-    include(examples/preview/cmake/MarkdownImages.cmake)
-    agentkit_preview_link_markdown_images(huxerui_agentkit_preview_tests)
+    target_link_libraries(huxerui_agentkit_preview_tests PRIVATE HuxerUI::testing Catch2::Catch2)
     agentkit_host_use_sqlite_session_store(huxerui_agentkit_preview_tests)
     agentkit_preview_link_archive(huxerui_agentkit_preview_tests)
     agentkit_preview_link_pdf(huxerui_agentkit_preview_tests)
-    agentkit_preview_link_media(huxerui_agentkit_preview_tests)
-    agentkit_preview_link_office(huxerui_agentkit_preview_tests)
-    agentkit_host_link_terminal(huxerui_agentkit_preview_tests)
-    include(examples/preview/cmake/CodeEditor.cmake)
-    agentkit_preview_link_code_editor(huxerui_agentkit_preview_tests)
     add_test(NAME huxerui_agentkit_preview_tests COMMAND huxerui_agentkit_preview_tests)
     add_test(NAME huxerui_agentkit_localization_tests COMMAND huxerui_agentkit_preview_tests --localization)
     add_test(NAME huxerui_agentkit_code_turn_activity_tests COMMAND huxerui_agentkit_preview_tests --code-turn-activity)
@@ -414,13 +448,36 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
         add_test(NAME huxerui_agentkit_approved_candidate_recovery_tests COMMAND huxerui_agentkit_preview_tests --approved-candidate-recovery)
     endif ()
 
+    add_executable(huxerui_agentkit_ui_tests
+            tests/ui/chat_and_session_ui_test.cpp
+            tests/ui/workbench_and_files_ui_test.cpp
+            tests/ui/settings_and_layout_ui_test.cpp
+            tests/ui/artifacts_and_sidechat_ui_test.cpp
+    )
+    huxerui_enable_codegen(huxerui_agentkit_ui_tests)
+    if (MSVC)
+        target_compile_options(huxerui_agentkit_ui_tests PRIVATE /bigobj)
+    endif ()
+    huxerui_use_library(huxerui_agentkit_ui_tests TARGET huxerui_agentkit_preview_core)
+    target_compile_definitions(huxerui_agentkit_ui_tests PRIVATE
+            AGENTKIT_TEST_RESOURCE_PACKAGE="$<TARGET_PROPERTY:huxerui_agentkit_ui_tests,HUXERUI_RESOURCE_PACKAGE>")
+    set_property(TARGET huxerui_agentkit_ui_tests APPEND PROPERTY HUXERUI_RESOURCE_PACKAGE_INPUTS
+            "${HUXERUI_BUILTIN_RESOURCE_PACKAGE}")
+    target_link_libraries(huxerui_agentkit_ui_tests PRIVATE HuxerUI::testing Catch2::Catch2WithMain)
+    if (COMMAND catch_discover_tests)
+        catch_discover_tests(huxerui_agentkit_ui_tests TEST_PREFIX "ui::")
+    else ()
+        add_test(NAME huxerui_agentkit_ui_tests COMMAND huxerui_agentkit_ui_tests)
+    endif ()
+
     add_executable(huxerui_agentkit_presentation_tests
             tests/presentation_test.cpp
             examples/preview/src/presentation.cpp
             examples/preview/src/presentation_scene.cpp
     )
     target_include_directories(huxerui_agentkit_presentation_tests PRIVATE examples/preview/src)
-    target_link_libraries(huxerui_agentkit_presentation_tests PRIVATE HuxerUI::AgentKit HuxerUI::testing nlohmann_json::nlohmann_json)
+    target_link_libraries(huxerui_agentkit_presentation_tests PRIVATE
+            HuxerUI::AgentKit HuxerUI::testing nlohmann_json::nlohmann_json Catch2::Catch2WithMain)
     agentkit_preview_link_archive(huxerui_agentkit_presentation_tests)
     add_test(NAME huxerui_agentkit_presentation_tests COMMAND huxerui_agentkit_presentation_tests)
 endif ()

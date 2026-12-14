@@ -1,5 +1,6 @@
 #include "presentation.h"
 
+#include <catch2/catch_test_macros.hpp>
 #include <huxerui/agentkit/types.h>
 #include <huxerui/archive.h>
 
@@ -10,7 +11,8 @@ namespace {
 namespace kit = huxerui::agentkit;
 
 void Check(bool condition, const char* message) {
-  if (!condition) throw std::runtime_error(message);
+  INFO(message);
+  REQUIRE(condition);
 }
 
 std::string Part(huxerui::archive::ArchiveReader& deck, std::string_view path) {
@@ -336,21 +338,23 @@ void VerifyThemesAndNewLayouts(const huxerui::File& folder) {
 
 } // namespace
 
-int main(int argc, char** argv) {
-  try {
-    const bool keep = argc == 2;
-    auto path = keep ? std::filesystem::path(argv[1]) : std::filesystem::temp_directory_path() /
-        ("agentkit-pptx-" + kit::NewCommandId().value + ".pptx");
-    const huxerui::File file(path.u8string());
-    Verify(file);
-    VerifyEditableVisuals(*file.Parent());
-    VerifyPreviewLayout();
-    VerifyThemesAndNewLayouts(*file.Parent());
-    if (!keep) static_cast<void>(file.Delete());
-    std::cout << "PPTX outline, parts, themes, and no-overwrite behavior passed\n";
-    return 0;
-  } catch (const std::exception& error) {
-    std::cerr << error.what() << '\n';
-    return 1;
-  }
+TEST_CASE("PPTX outline round-trip, parts, rework, and no-overwrite", "[presentation][pptx]") {
+  const auto path = std::filesystem::temp_directory_path() / ("agentkit-pptx-" + kit::NewCommandId().value + ".pptx");
+  const huxerui::File file(path.u8string());
+  Verify(file);
+  static_cast<void>(file.Delete());
+}
+
+TEST_CASE("PPTX editable visual diagrams, charts, and shapes", "[presentation][visuals]") {
+  const auto dir = std::filesystem::temp_directory_path();
+  VerifyEditableVisuals(huxerui::File(dir.u8string()));
+}
+
+TEST_CASE("Presentation slide composition and preview layout", "[presentation][layout]") {
+  VerifyPreviewLayout();
+}
+
+TEST_CASE("Presentation themes, native tables, charts, and code slides", "[presentation][themes]") {
+  const auto dir = std::filesystem::temp_directory_path();
+  VerifyThemesAndNewLayouts(huxerui::File(dir.u8string()));
 }

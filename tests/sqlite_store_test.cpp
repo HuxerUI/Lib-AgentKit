@@ -1,5 +1,6 @@
 #include "sqlite_session_store.h"
 
+#include <catch2/catch_test_macros.hpp>
 #include <huxerui/agentkit/runtime.h>
 #include <huxerui/huxerui.h>
 #include <huxerui/sqlite.h>
@@ -4319,196 +4320,228 @@ void RunInApplication(std::function<huxerui::Task<void>()> scenario,
   if (!done) throw std::runtime_error("Timed out waiting for SQLite scenario at line " + std::to_string(location.line()));
   if (failure) std::rethrow_exception(failure);
 }
+struct TempSqliteDb {
+  std::filesystem::path path;
+  explicit TempSqliteDb(std::string_view tag)
+      : path(std::filesystem::temp_directory_path() / ("agentkit-" + std::string(tag) + "-" + kit::NewCommandId().value + ".sqlite3")) {}
+  huxerui::File FileHandle() const { return huxerui::File(path.u8string()); }
+  ~TempSqliteDb() {
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+    for (const auto* suffix : {"-wal", "-shm", "-journal"}) {
+      auto related = path;
+      related += suffix;
+      std::filesystem::remove(related, ec);
+    }
+  }
+};
 } // namespace
 
-int main() {
-  using namespace huxerui;
-  auto path = std::filesystem::temp_directory_path() / ("agentkit-" + kit::NewCommandId().value + ".sqlite3");
-  auto adoption_path = path;
-  adoption_path += ".adoption";
-  auto comparison_approval_path = path;
-  comparison_approval_path += ".comparison-approval";
-  auto source_review_path = path;
-  source_review_path += ".source-review";
-  auto before_source_review_path = path;
-  before_source_review_path += ".before-source-review";
-  auto source_approval_path = path;
-  source_approval_path += ".source-approval";
-  auto adoption_target = path;
-  adoption_target += ".target.txt";
-  auto cleanup = [&] {
-    std::error_code error;
-    for (const auto* database : {&path, &adoption_path, &comparison_approval_path, &before_source_review_path,
-                                &source_review_path, &source_approval_path}) {
-      std::filesystem::remove(*database, error);
-      for (const auto* suffix : {"-wal", "-shm", "-journal"}) {
-        auto related = *database;
-        related += suffix;
-        std::filesystem::remove(related, error);
-      }
-    }
-    std::filesystem::remove(adoption_target, error);
-  };
-  try {
-    const auto file = File(path.u8string());
-    RunInApplication([&]() -> Task<void> {
-      co_await VerifyStore(file);
-      co_await VerifyRuntimeReopen(file);
-    });
-    RunInApplication([&] { return VerifyColdReply(file); });
-    StreamingCheckpoint streaming;
-    RunInApplication([&] { return SaveStreamingCheckpoint(file, streaming); });
-    RunInApplication([&] { return RecoverStreamingCheckpoint(file, streaming); });
-    ModelPublicationFixture publications;
-    RunInApplication([&] { return VerifyModelPublications(file, publications, false); });
-    RunInApplication([&] { return VerifyModelPublications(file, publications, true); });
-    ResultAccessFixture result_access;
-    RunInApplication([&] { return VerifyResultAccess(file, result_access, false); });
-    RunInApplication([&] { return VerifyResultAccess(file, result_access, true); });
-    for (const bool outcome_known : {false, true}) {
-      auto probe = std::make_shared<EffectProbe>();
-      probe->outcome_known = outcome_known;
-      kit::SessionCreated created;
-      RunInApplication([&] { return StartInterruptedEffect(file, probe, created); });
-      RunInApplication([&] { return RecoverInterruptedEffect(file, probe, created); });
-      if (!outcome_known) RunInApplication([&] { return VerifyReconciledEffect(file, probe, created); });
-    }
-    for (const auto scenario : {ApprovalRestart::Pending, ApprovalRestart::Approved, ApprovalRestart::Revoked,
-                                ApprovalRestart::StoredContinuation, ApprovalRestart::VolatileContinuation}) {
-      auto probe = std::make_shared<EffectProbe>();
-      probe->ask = true;
-      SavedApproval saved;
-      RunInApplication([&] { return SaveApproval(file, probe, saved, scenario); });
-      if (scenario == ApprovalRestart::Pending) {
-        RunInApplication([&] { return UseLegacyToolPlanFields(file, saved.session.session); });
-      }
-      RunInApplication([&] { return ResumeApproval(file, probe, saved, scenario); });
-    }
-    for (kit::Revision restored_version : {1, 2}) {
-      auto probe = std::make_shared<EffectProbe>();
-      probe->ask = true;
-      probe->hold_effect = false;
-      SavedApproval saved;
-      RunInApplication([&] { return VerifyCatalogApproval(file, saved, probe, false, 1); });
-      RunInApplication([&] { return VerifyCatalogApproval(file, saved, probe, true, restored_version); });
-    }
-    {
-      SavedToolTurn saved;
-      RunInApplication([&] { return VerifyStoredToolTurn(file, saved, false); });
-      RunInApplication([&] { return VerifyStoredToolTurn(file, saved, true); });
-    }
-    {
-      SavedRework saved;
-      RunInApplication([&] { return VerifyRework(file, saved, false); });
-      RunInApplication([&] { return UseLegacyReworkPlanField(file, saved.session); });
-      RunInApplication([&] { return VerifyRework(file, saved, true); });
-    }
-    for (const auto scenario : {SourceApprovalCase::Reviewing, SourceApprovalCase::Approved}) {
-      SavedSourceApproval saved;
-      const auto& database = scenario == SourceApprovalCase::Reviewing ? source_review_path : source_approval_path;
-      const File source_file(database.u8string());
-      RunInApplication([&] { return VerifySourceApproval(source_file, saved, scenario, false); });
-      RunInApplication([&] { return VerifySourceApproval(source_file, saved, scenario, true); });
-    }
-    {
-      SavedSourceApproval saved;
-      const File source_file(before_source_review_path.u8string());
-      RunInApplication([&] { return VerifySourceApproval(source_file, saved, SourceApprovalCase::BeforeReview, false); });
-    }
-    for (const auto scenario : {ReviewRestart::Pending, ReviewRestart::Approved, ReviewRestart::ReviewerChanged}) {
-      auto probe = std::make_shared<EffectProbe>();
-      probe->review = true;
-      probe->hold_effect = false;
-      SavedReview saved;
-      RunInApplication([&] { return SaveToolReview(file, probe, saved, scenario); });
-      RunInApplication([&] { return ReopenToolReview(file, probe, saved, scenario); });
-    }
-    for (const auto trigger : {kit::SkillActivationTrigger::User, kit::SkillActivationTrigger::Model}) {
-      SavedSkill saved;
-      RunInApplication([&] { return VerifySkillApproval(file, saved, false, trigger); });
-      RunInApplication([&] { return VerifySkillApproval(file, saved, true, trigger); });
-    }
-    {
-      SavedSkill missing;
-      RunInApplication([&] { return VerifySkillApproval(file, missing, false, kit::SkillActivationTrigger::User); });
-      RunInApplication([&] { return VerifySkillApproval(file, missing, true, kit::SkillActivationTrigger::User, false); });
-    }
-    {
-      SavedSkill revoked;
-      RunInApplication([&] { return VerifySkillApproval(file, revoked, false, kit::SkillActivationTrigger::User); });
-      RunInApplication([&] { return VerifySkillApproval(file, revoked, true, kit::SkillActivationTrigger::User, true, true); });
-    }
-    for (const bool answer_before_restart : {false, true}) {
-      auto probe = std::make_shared<FormProbe>();
-      kit::SessionCreated created;
-      probe->hold_before_wait = answer_before_restart;
-      RunInApplication([&] { return FormRun(file, probe, created, false, answer_before_restart); });
-      probe->hold_before_wait = false;
-      RunInApplication([&] { return FormRun(file, probe, created, true, answer_before_restart); });
-    }
-    auto side_probe = std::make_shared<FormProbe>();
-    side_probe->receive_conclusion = true;
-    StoredSideChat side;
-    RunInApplication([&] { return SaveSideChat(file, side_probe, side); });
-    RunInApplication([&] { return ReopenSideChat(file, side_probe, side); });
-    auto recovery_probe = std::make_shared<FormProbe>();
-    recovery_probe->receive_conclusion = true;
-    StoredSideChat recovery;
-    RunInApplication([&] { return SaveSideChat(file, recovery_probe, recovery, SideChatDelivery::RejectedQueue); });
-    RunInApplication([&] { return RecoverRejectedReferences(file, recovery_probe, recovery); });
-    auto steer_probe = std::make_shared<FormProbe>();
-    steer_probe->receive_conclusion = true;
-    steer_probe->skills = std::make_shared<ReleaseSkillSource>(kit::AgentId{"test.form"});
-    steer_probe->skills->current = recovered_skill.version;
-    StoredSideChat steer;
-    RunInApplication([&] { return SaveSideChat(file, steer_probe, steer, SideChatDelivery::Steer); });
-    RunInApplication([&] { return FinishUnappliedSteer(file, steer_probe, steer); });
-    RunInApplication([&] { return RecoverUnappliedSteer(file, steer_probe, steer); });
-    auto collaboration = std::make_shared<CollaborationFixture>();
-    RunInApplication([&] { return DispatchReviews(file, collaboration); });
-    RunInApplication([&] { return ResumeReviews(file, collaboration); });
-    auto approvals = std::make_shared<OperationFixture>();
-    RunInApplication([&] { return StageCreation(file, approvals); });
-    RunInApplication([&] { return CommitCreationDecision(file, approvals); });
-    RunInApplication([&] { return FinishApprovedOperations(file, approvals); });
-    WorkspaceForkProbe workspace_fork;
-    RunInApplication([&] { return StageWorkspaceFork(file, workspace_fork); });
-    RunInApplication([&] { return ApproveWorkspaceFork(file, workspace_fork); });
-    RunInApplication([&] { return ReopenWorkspaceFork(file, workspace_fork); });
-    RunInApplication([&] { return VerifyArtifactFork(file); });
-    auto project = std::make_shared<ProjectFixture>();
-    RunInApplication([&] { return SetUpProject(file, project); });
-    RunInApplication([&] { return ReopenProject(file, project); });
-    RunInApplication([&] { return RecoverProjectWithdrawal(file, project); });
-    auto comparison = std::make_shared<ForkReviewFixture>();
-    RunInApplication([&] { return StoreForkReview(file, comparison); });
-    RunInApplication([&] { return ResumeForkReview(file, comparison, false); });
-    RunInApplication([&] { return ResumeForkReview(file, comparison, true); });
-    auto comparison_approval = std::make_shared<ForkReviewFixture>();
-    const File comparison_approval_store(comparison_approval_path.u8string());
-    RunInApplication([&] { return StageComparisonApprovals(comparison_approval_store, comparison_approval); });
-    RunInApplication([&] { return DecideComparisonApprovals(comparison_approval_store, comparison_approval); });
-    RunInApplication([&] { return RecoverComparisonApproval(comparison_approval_store, comparison_approval); });
-    auto adoption = std::make_shared<ForkReviewFixture>();
-    const File adoption_store(adoption_path.u8string());
-    adoption->adoption_target.emplace(adoption_target.u8string());
-    Check(adoption->adoption_target->WriteString("main-v1"), "could not seed the adoption target");
-    RunInApplication([&] { return StoreCandidateAdoption(adoption_store, adoption); });
-    RunInApplication([&] { return RecoverCandidateAdoption(adoption_store, adoption, true); });
-    RunInApplication([&] { return RecoverCandidateAdoption(adoption_store, adoption, false); });
-    auto goal = std::make_shared<GoalFixture>();
-    RunInApplication([&] { return ReviseReleaseGoal(file, goal); });
-    RunInApplication([&] { return ReviewRecoveredGoal(file, goal); });
-    RunInApplication([&] { return VerifyPausedGoalDispatch(file); });
-    auto dispatch = std::make_shared<GoalDispatchFixture>();
-    RunInApplication([&] { return ReviseDispatchedGoal(file, dispatch); });
-    RunInApplication([&] { return RecoverDispatchedGoal(file, dispatch); });
-    cleanup();
-    std::cout << "AgentKit SQLite transactions, effects, approvals, collaboration, projects, and goals passed\n";
-    return 0;
-  } catch (const std::exception& error) {
-    cleanup();
-    std::cerr << error.what() << '\n';
-    return 1;
+TEST_CASE("SQLite store: basic persistence, reopen, and cold reply", "[sqlite][store]") {
+  TempSqliteDb db("store");
+  const auto file = db.FileHandle();
+  RunInApplication([&]() -> huxerui::Task<void> {
+    co_await VerifyStore(file);
+    co_await VerifyRuntimeReopen(file);
+  });
+  RunInApplication([&] { return VerifyColdReply(file); });
+}
+
+TEST_CASE("SQLite store: streaming checkpoint and recovery", "[sqlite][streaming]") {
+  TempSqliteDb db("stream");
+  const auto file = db.FileHandle();
+  StreamingCheckpoint streaming;
+  RunInApplication([&] { return SaveStreamingCheckpoint(file, streaming); });
+  RunInApplication([&] { return RecoverStreamingCheckpoint(file, streaming); });
+}
+
+TEST_CASE("SQLite store: model publications and result access", "[sqlite][access]") {
+  TempSqliteDb db("access");
+  const auto file = db.FileHandle();
+  ModelPublicationFixture publications;
+  RunInApplication([&] { return VerifyModelPublications(file, publications, false); });
+  RunInApplication([&] { return VerifyModelPublications(file, publications, true); });
+  ResultAccessFixture result_access;
+  RunInApplication([&] { return VerifyResultAccess(file, result_access, false); });
+  RunInApplication([&] { return VerifyResultAccess(file, result_access, true); });
+}
+
+TEST_CASE("SQLite store: interrupted effects and reconciliation", "[sqlite][effects]") {
+  for (const bool outcome_known : {false, true}) {
+    TempSqliteDb db(outcome_known ? "effect-known" : "effect-unknown");
+    const auto file = db.FileHandle();
+    auto probe = std::make_shared<EffectProbe>();
+    probe->outcome_known = outcome_known;
+    kit::SessionCreated created;
+    RunInApplication([&] { return StartInterruptedEffect(file, probe, created); });
+    RunInApplication([&] { return RecoverInterruptedEffect(file, probe, created); });
+    if (!outcome_known) RunInApplication([&] { return VerifyReconciledEffect(file, probe, created); });
   }
+}
+
+TEST_CASE("SQLite store: approval restarts and catalog approvals", "[sqlite][approvals]") {
+  TempSqliteDb db("approvals");
+  const auto file = db.FileHandle();
+  for (const auto scenario : {ApprovalRestart::Pending, ApprovalRestart::Approved, ApprovalRestart::Revoked,
+                              ApprovalRestart::StoredContinuation, ApprovalRestart::VolatileContinuation}) {
+    auto probe = std::make_shared<EffectProbe>();
+    probe->ask = true;
+    SavedApproval saved;
+    RunInApplication([&] { return SaveApproval(file, probe, saved, scenario); });
+    if (scenario == ApprovalRestart::Pending) {
+      RunInApplication([&] { return UseLegacyToolPlanFields(file, saved.session.session); });
+    }
+    RunInApplication([&] { return ResumeApproval(file, probe, saved, scenario); });
+  }
+  for (kit::Revision restored_version : {1, 2}) {
+    auto probe = std::make_shared<EffectProbe>();
+    probe->ask = true;
+    probe->hold_effect = false;
+    SavedApproval saved;
+    RunInApplication([&] { return VerifyCatalogApproval(file, saved, probe, false, 1); });
+    RunInApplication([&] { return VerifyCatalogApproval(file, saved, probe, true, restored_version); });
+  }
+  SavedToolTurn saved;
+  RunInApplication([&] { return VerifyStoredToolTurn(file, saved, false); });
+  RunInApplication([&] { return VerifyStoredToolTurn(file, saved, true); });
+}
+
+TEST_CASE("SQLite store: rework, source approvals, and tool reviews", "[sqlite][rework][review]") {
+  TempSqliteDb db("rework");
+  const auto file = db.FileHandle();
+  {
+    SavedRework saved;
+    RunInApplication([&] { return VerifyRework(file, saved, false); });
+    RunInApplication([&] { return UseLegacyReworkPlanField(file, saved.session); });
+    RunInApplication([&] { return VerifyRework(file, saved, true); });
+  }
+  for (const auto scenario : {SourceApprovalCase::Reviewing, SourceApprovalCase::Approved}) {
+    TempSqliteDb source_db("source");
+    SavedSourceApproval saved;
+    RunInApplication([&] { return VerifySourceApproval(source_db.FileHandle(), saved, scenario, false); });
+    RunInApplication([&] { return VerifySourceApproval(source_db.FileHandle(), saved, scenario, true); });
+  }
+  {
+    TempSqliteDb before_db("before-source");
+    SavedSourceApproval saved;
+    RunInApplication([&] { return VerifySourceApproval(before_db.FileHandle(), saved, SourceApprovalCase::BeforeReview, false); });
+  }
+  for (const auto scenario : {ReviewRestart::Pending, ReviewRestart::Approved, ReviewRestart::ReviewerChanged}) {
+    auto probe = std::make_shared<EffectProbe>();
+    probe->review = true;
+    probe->hold_effect = false;
+    SavedReview saved;
+    RunInApplication([&] { return SaveToolReview(file, probe, saved, scenario); });
+    RunInApplication([&] { return ReopenToolReview(file, probe, saved, scenario); });
+  }
+}
+
+TEST_CASE("SQLite store: skill approvals and form persistence", "[sqlite][skills][forms]") {
+  TempSqliteDb db("skills");
+  const auto file = db.FileHandle();
+  for (const auto trigger : {kit::SkillActivationTrigger::User, kit::SkillActivationTrigger::Model}) {
+    SavedSkill saved;
+    RunInApplication([&] { return VerifySkillApproval(file, saved, false, trigger); });
+    RunInApplication([&] { return VerifySkillApproval(file, saved, true, trigger); });
+  }
+  {
+    SavedSkill missing;
+    RunInApplication([&] { return VerifySkillApproval(file, missing, false, kit::SkillActivationTrigger::User); });
+    RunInApplication([&] { return VerifySkillApproval(file, missing, true, kit::SkillActivationTrigger::User, false); });
+  }
+  {
+    SavedSkill revoked;
+    RunInApplication([&] { return VerifySkillApproval(file, revoked, false, kit::SkillActivationTrigger::User); });
+    RunInApplication([&] { return VerifySkillApproval(file, revoked, true, kit::SkillActivationTrigger::User, true, true); });
+  }
+  for (const bool answer_before_restart : {false, true}) {
+    auto probe = std::make_shared<FormProbe>();
+    kit::SessionCreated created;
+    probe->hold_before_wait = answer_before_restart;
+    RunInApplication([&] { return FormRun(file, probe, created, false, answer_before_restart); });
+    probe->hold_before_wait = false;
+    RunInApplication([&] { return FormRun(file, probe, created, true, answer_before_restart); });
+  }
+}
+
+TEST_CASE("SQLite store: side chat, rejected queue, and unapplied steer recovery", "[sqlite][side-chat]") {
+  TempSqliteDb db("sidechat");
+  const auto file = db.FileHandle();
+  auto side_probe = std::make_shared<FormProbe>();
+  side_probe->receive_conclusion = true;
+  StoredSideChat side;
+  RunInApplication([&] { return SaveSideChat(file, side_probe, side); });
+  RunInApplication([&] { return ReopenSideChat(file, side_probe, side); });
+  auto recovery_probe = std::make_shared<FormProbe>();
+  recovery_probe->receive_conclusion = true;
+  StoredSideChat recovery;
+  RunInApplication([&] { return SaveSideChat(file, recovery_probe, recovery, SideChatDelivery::RejectedQueue); });
+  RunInApplication([&] { return RecoverRejectedReferences(file, recovery_probe, recovery); });
+  auto steer_probe = std::make_shared<FormProbe>();
+  steer_probe->receive_conclusion = true;
+  steer_probe->skills = std::make_shared<ReleaseSkillSource>(kit::AgentId{"test.form"});
+  steer_probe->skills->current = recovered_skill.version;
+  StoredSideChat steer;
+  RunInApplication([&] { return SaveSideChat(file, steer_probe, steer, SideChatDelivery::Steer); });
+  RunInApplication([&] { return FinishUnappliedSteer(file, steer_probe, steer); });
+  RunInApplication([&] { return RecoverUnappliedSteer(file, steer_probe, steer); });
+}
+
+TEST_CASE("SQLite store: collaboration, operations, workspace/artifact forks, and projects", "[sqlite][collaboration][fork]") {
+  TempSqliteDb db("collab");
+  const auto file = db.FileHandle();
+  auto collaboration = std::make_shared<CollaborationFixture>();
+  RunInApplication([&] { return DispatchReviews(file, collaboration); });
+  RunInApplication([&] { return ResumeReviews(file, collaboration); });
+  auto approvals = std::make_shared<OperationFixture>();
+  RunInApplication([&] { return StageCreation(file, approvals); });
+  RunInApplication([&] { return CommitCreationDecision(file, approvals); });
+  RunInApplication([&] { return FinishApprovedOperations(file, approvals); });
+  WorkspaceForkProbe workspace_fork;
+  RunInApplication([&] { return StageWorkspaceFork(file, workspace_fork); });
+  RunInApplication([&] { return ApproveWorkspaceFork(file, workspace_fork); });
+  RunInApplication([&] { return ReopenWorkspaceFork(file, workspace_fork); });
+  RunInApplication([&] { return VerifyArtifactFork(file); });
+  auto project = std::make_shared<ProjectFixture>();
+  RunInApplication([&] { return SetUpProject(file, project); });
+  RunInApplication([&] { return ReopenProject(file, project); });
+  RunInApplication([&] { return RecoverProjectWithdrawal(file, project); });
+}
+
+TEST_CASE("SQLite store: fork comparison reviews and candidate adoption recovery", "[sqlite][comparison]") {
+  TempSqliteDb db("comparison");
+  auto comparison = std::make_shared<ForkReviewFixture>();
+  RunInApplication([&] { return StoreForkReview(db.FileHandle(), comparison); });
+  RunInApplication([&] { return ResumeForkReview(db.FileHandle(), comparison, false); });
+  RunInApplication([&] { return ResumeForkReview(db.FileHandle(), comparison, true); });
+
+  TempSqliteDb approval_db("comp-approval");
+  auto comparison_approval = std::make_shared<ForkReviewFixture>();
+  RunInApplication([&] { return StageComparisonApprovals(approval_db.FileHandle(), comparison_approval); });
+  RunInApplication([&] { return DecideComparisonApprovals(approval_db.FileHandle(), comparison_approval); });
+  RunInApplication([&] { return RecoverComparisonApproval(approval_db.FileHandle(), comparison_approval); });
+
+  TempSqliteDb adoption_db("adoption");
+  auto adoption_target = adoption_db.path;
+  adoption_target += ".target.txt";
+  auto adoption = std::make_shared<ForkReviewFixture>();
+  adoption->adoption_target.emplace(adoption_target.u8string());
+  REQUIRE(adoption->adoption_target->WriteString("main-v1"));
+  RunInApplication([&] { return StoreCandidateAdoption(adoption_db.FileHandle(), adoption); });
+  RunInApplication([&] { return RecoverCandidateAdoption(adoption_db.FileHandle(), adoption, true); });
+  RunInApplication([&] { return RecoverCandidateAdoption(adoption_db.FileHandle(), adoption, false); });
+  std::error_code ec;
+  std::filesystem::remove(adoption_target, ec);
+}
+
+TEST_CASE("SQLite store: goal revision, pause, and dispatched goal recovery", "[sqlite][goals]") {
+  TempSqliteDb db("goals");
+  const auto file = db.FileHandle();
+  auto goal = std::make_shared<GoalFixture>();
+  RunInApplication([&] { return ReviseReleaseGoal(file, goal); });
+  RunInApplication([&] { return ReviewRecoveredGoal(file, goal); });
+  RunInApplication([&] { return VerifyPausedGoalDispatch(file); });
+  auto dispatch = std::make_shared<GoalDispatchFixture>();
+  RunInApplication([&] { return ReviseDispatchedGoal(file, dispatch); });
+  RunInApplication([&] { return RecoverDispatchedGoal(file, dispatch); });
 }

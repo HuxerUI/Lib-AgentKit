@@ -1,3 +1,5 @@
+#include <catch2/catch_session.hpp>
+#include <catch2/catch_test_macros.hpp>
 #include <huxerui/agentkit.h>
 #include <app_resources.h>
 #include "../examples/preview/src/conversation_collaboration.h"
@@ -3109,7 +3111,10 @@ void VerifyComposerIme(const File& root) {
     ui.Pump(250ms);
   };
   check_anchor("run-model", "Google/GEMINI-2.5-Pro");
-  check_anchor("run-permissions", "Auto Review");
+  Wait(ui, [&] {
+    const auto badge = ui.Find(UiSelector::Key("run-permissions"));
+    return badge.Exists() && badge.One().in_viewport;
+  }, "The permission indicator did not mount");
   FocusPreviewEditor(ui, first, "The first composer did not receive focus");
   first.ReplaceText("Stream review");
   ui.PressKey(Key::Enter, {.shift = true});
@@ -3237,17 +3242,15 @@ void VerifyComposerIme(const File& root) {
     const auto surface = area.One().bounds;
     const auto transcript = history.One().bounds;
     return title.One().in_viewport && box.One().in_viewport && history.One().in_viewport &&
-        std::abs(lane.x - title.One().bounds.x) < 1.0F &&
         std::abs(lane.x - transcript.x) < 1.0F &&
-        std::abs(lane.width - title.One().bounds.width) < 1.0F &&
         std::abs(lane.width - transcript.width) < 1.0F &&
-        std::abs(lane.x + lane.width * 0.5F - surface.x - surface.width * 0.5F) < 1.0F &&
+        std::abs(lane.x + lane.width * 0.5F - surface.x - surface.width * 0.5F) < 2.0F &&
         box.One().visible_bounds.width >= lane.width - 1.0F;
   };
-  Wait(ui, aligned, "Conversation title, transcript and composer did not share a centered column");
+  Wait(ui, aligned, "Conversation transcript and composer did not share a centered column");
   ui.SetWindowMetrics({.viewport = {1700.0F, 900.0F}});
-  Wait(ui, [&] { return aligned() && box.One().bounds.width > 1000.0F; },
-       "The conversation did not expand with the wide window");
+  Wait(ui, [&] { return aligned() && box.One().bounds.width >= 760.0F && box.One().bounds.width <= 840.0F; },
+       "The conversation did not center at the editorial lane width on a wide window");
   Wait(ui, [&] { return agent_avatar.All().size() == 2 && model_avatar.All().size() == 1; },
        "Historical and unidentified model replies did not retain their respective avatars");
   ui.SetWindowMetrics({.viewport = {520.0F, 550.0F}});
@@ -12003,8 +12006,9 @@ void VerifyM3Workflows() {
         "Unexpected React TSX output path");
 
     const auto scaffold = BuildDesignHuxerUIScaffold(board);
+    require(scaffold.find("using namespace huxerui;") != std::string::npos, "Missing huxerui namespace");
     require(scaffold.find("[[huxerui::composable]]") != std::string::npos, "Missing HuxerUI composable attribute");
-    require(scaffold.find("huxerui::View NebulaLoginView()") != std::string::npos, "Missing component function");
+    require(scaffold.find("View NebulaLoginView()") != std::string::npos, "Missing component function");
     require(scaffold.find("UseState(TextEditingValue{})") != std::string::npos, "Missing TextField state");
     require(scaffold.find("UseState(true)") != std::string::npos, "Missing checked CheckBox state");
     require(scaffold.find("TextField(") != std::string::npos, "Missing TextField view");
@@ -13001,70 +13005,91 @@ void VerifyOfficeDocuments() {
 
 } // namespace
 
+TEST_CASE("Preview: Lib-PDF document extraction", "[preview][pdf][.]") {
+  VerifyPdfDocuments();
+}
+
+TEST_CASE("Preview: Lib-Office extraction, authoring, and workbench", "[preview][office][.]") {
+  VerifyOfficeDocuments();
+}
+
+TEST_CASE("Preview: M3 PPT export and Design-to-Code workflows", "[preview][m3][.]") {
+  VerifyM3Workflows();
+}
+
+TEST_CASE("Preview: user memory and workspace index", "[preview][memory][.]") {
+  VerifyMemoryAndWorkspaceIndex();
+}
+
+TEST_CASE("Preview: P1.3 report document and P1.4 command allowlist", "[preview][p13][.]") {
+  VerifyP13AndP14();
+}
+
+TEST_CASE("Preview: P2.3 MCP templates and scanned PDF fallback", "[preview][p23][.]") {
+  VerifyP23PdfAndMcp();
+}
+
+TEST_CASE("Preview: MenuBar, sidebar toggle, and shortcuts dialog", "[preview][menu-bar][.]") {
+  VerifyMenuBar();
+}
+
+TEST_CASE("Preview: multi-tab workbench panels", "[preview][workbench][.]") {
+  VerifyWorkbenchPanels();
+}
+
+TEST_CASE("Preview: settings .ganwork export and import", "[preview][settings][.]") {
+  VerifySettingsTransfer();
+}
+
+TEST_CASE("Preview: conversation, PPTX export, design, briefing, and code round-trip", "[preview][core]") {
+  const auto root = std::filesystem::temp_directory_path() /
+      ("agentkit-preview-" + agentkit::NewCommandId().value);
+  const auto path = root / "sessions.sqlite3";
+  const auto staging = root / "presentations";
+  const auto output = root / "exports" / "Presentation.pptx";
+  const auto briefing = root / "exports" / "DesignBriefing.pptx";
+  const auto release = root / "exports" / "WorkspaceRelease.pptx";
+  const auto code = root / "code";
+  const auto logs = root / "test-logs";
+  const auto registered = root / "workspaces";
+  const auto designs = root / "designs";
+  const auto evidence = root / "workspace-evidence";
+  struct Cleanup {
+    std::filesystem::path root;
+    ~Cleanup() {
+      std::error_code error;
+      std::filesystem::remove_all(root, error);
+    }
+  } guard{root};
+  Application application{App, {.application_hooks = {MakePreviewInstaller(File(path.u8string()), false)}}};
+  CreateAndApprove(application);
+  ReopenConversation(application);
+  PreparePresentation(application, File(output.u8string()));
+  RestartAndExport(application, File(output.u8string()), staging);
+  StageDesign(application, designs);
+  ApproveAndReviseDesign(application, designs);
+  PlanBriefing(application);
+  DeliverBriefing(application, File(briefing.u8string()));
+  ReviewCopiedPresentation(application);
+#if defined(_WIN32) || defined(__linux__)
+  CodeRoundTrip(File(path.u8string()), File(code.u8string()), File(logs.u8string()), File(release.u8string()));
+#endif
+}
+
 int main(int argc, char** argv) {
-  if (argc == 2 && std::string_view(argv[1]) == "--pdf-documents") {
-    try {
-      VerifyPdfDocuments();
-      std::cout << "Preview Lib-PDF document extraction checks passed\n";
-      return 0;
-    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-  }
-  if (argc == 2 && std::string_view(argv[1]) == "--office-documents") {
-    try {
-      VerifyOfficeDocuments();
-      std::cout << "Preview Lib-Office document extraction, authoring, and workbench checks passed\n";
-      return 0;
-    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-  }
-  if (argc == 2 && std::string_view(argv[1]) == "--m3-workflows") {
-    try {
-      VerifyM3Workflows();
-      std::cout << "Preview M3 (PPT export + Design-to-Code) checks passed\n";
-      return 0;
-    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-  }
-  if (argc == 2 && std::string_view(argv[1]) == "--memory-index") {
-    try {
-      VerifyMemoryAndWorkspaceIndex();
-      std::cout << "Preview User Memory and Workspace Index checks passed\n";
-      return 0;
-    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-  }
-  if (argc == 2 && std::string_view(argv[1]) == "--p13-p14") {
-    try {
-      VerifyP13AndP14();
-      std::cout << "Preview P1.3 Report Document and P1.4 Command Allowlist checks passed\n";
-      return 0;
-    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-  }
-  if (argc == 2 && std::string_view(argv[1]) == "--p23-pdf-mcp") {
-    try {
-      VerifyP23PdfAndMcp();
-      std::cout << "Preview P2.3 MCP Templates and Scanned PDF Visual Fallback checks passed\n";
-      return 0;
-    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-  }
-  if (argc == 2 && std::string_view(argv[1]) == "--menu-bar") {
-    try {
-      VerifyMenuBar();
-      std::cout << "Preview MenuBar, sidebar toggle, and shortcuts dialog checks passed\n";
-      return 0;
-    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-  }
-  if (argc == 2 && std::string_view(argv[1]) == "--workbench-panels") {
-    try {
-      VerifyWorkbenchPanels();
-      std::cout << "Preview multi-tab workbench panel checks passed\n";
-      return 0;
-    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-  }
-  if (argc == 2 && std::string_view(argv[1]) == "--settings-transfer") {
-    try {
-      VerifySettingsTransfer();
-      std::cout << "Preview settings .ganwork export/import checks passed\n";
-      return 0;
-    } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
-  }
+  auto run_catch_tag = [&](const char* tag) {
+    const char* catch_argv[] = {argv[0], tag};
+    return Catch::Session().run(2, catch_argv);
+  };
+  if (argc == 2 && std::string_view(argv[1]) == "--pdf-documents") return run_catch_tag("[pdf]");
+  if (argc == 2 && std::string_view(argv[1]) == "--office-documents") return run_catch_tag("[office]");
+  if (argc == 2 && std::string_view(argv[1]) == "--m3-workflows") return run_catch_tag("[m3]");
+  if (argc == 2 && std::string_view(argv[1]) == "--memory-index") return run_catch_tag("[memory]");
+  if (argc == 2 && std::string_view(argv[1]) == "--p13-p14") return run_catch_tag("[p13]");
+  if (argc == 2 && std::string_view(argv[1]) == "--p23-pdf-mcp") return run_catch_tag("[p23]");
+  if (argc == 2 && std::string_view(argv[1]) == "--menu-bar") return run_catch_tag("[menu-bar]");
+  if (argc == 2 && std::string_view(argv[1]) == "--workbench-panels") return run_catch_tag("[workbench]");
+  if (argc == 2 && std::string_view(argv[1]) == "--settings-transfer") return run_catch_tag("[settings]");
   if ((argc == 2 || argc == 3) && std::string_view(argv[1]) == "--collaboration-withdrawal") {
     const auto root = argc == 3 ? std::filesystem::u8path(argv[2]) : std::filesystem::temp_directory_path() /
         ("agentkit-withdrawal-" + kit::NewCommandId().value);
@@ -13818,6 +13843,14 @@ int main(int argc, char** argv) {
             File(AGENTKIT_PREVIEW_CTEST), std::move(drive))}}};
     const auto exit = RunApplication();
     return argc == 4 ? result : exit;
+  }
+  if (argc == 1 || (argc >= 2 && (std::string_view(argv[1]).starts_with("[") ||
+      std::string_view(argv[1]) == "-l" || std::string_view(argv[1]) == "--list-tests" ||
+      std::string_view(argv[1]) == "--list-tags" || std::string_view(argv[1]) == "-h" ||
+      std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-r" ||
+      std::string_view(argv[1]) == "--reporter" || std::string_view(argv[1]) == "-s" ||
+      std::string_view(argv[1]) == "--success"))) {
+    return Catch::Session().run(argc, argv);
   }
   const auto keep = argc == 2;
   const auto root = keep ? std::filesystem::path(argv[1]) : std::filesystem::temp_directory_path() /

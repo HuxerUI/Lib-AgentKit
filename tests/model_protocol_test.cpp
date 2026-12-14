@@ -1,4 +1,6 @@
 #include "model_provider_internal.h"
+#include <catch2/catch_session.hpp>
+#include <catch2/catch_test_macros.hpp>
 #include "json_wire.h"
 #include "sqlite_session_store.h"
 
@@ -2307,7 +2309,80 @@ void ConfiguredProvider(std::optional<LiveResponseRecovery> recovery = {}, bool 
   if (failure) std::rethrow_exception(failure);
   Check(completed, "The live model test timed out");
 }
+void RunProtocolCase(std::function<Task<void>(TaskScope)> body) {
+  bool done = false;
+  std::exception_ptr failure;
+  Application app{
+      []() -> View { return Text("AgentKit model protocol"); },
+      {.application_hooks = {[&](ApplicationContext&) {
+        auto scope = UseApplicationTaskScope();
+        scope.Launch([&, scope]() -> Task<void> {
+          try {
+            co_await body(scope);
+          } catch (...) { failure = std::current_exception(); }
+          done = true;
+        });
+      }}}};
+  testing::UiTest ui(app);
+  ui.PumpUntil([&] { return done; }, {.timeout = 40s, .step = 2ms, .maximum_frames = 16000});
+  REQUIRE(done);
+  if (failure) std::rethrow_exception(failure);
+}
 } // namespace
+
+TEST_CASE("Chat Completions: tool protocol, JSON tool calls, and retry recovery", "[model][chat]") {
+  RunProtocolCase([](TaskScope scope) -> Task<void> {
+    co_await ToolProtocol(scope);
+    co_await JsonToolCalls(scope);
+    co_await RetryJsonToolResponse(scope, true, 3, true);
+    co_await RetryJsonToolResponse(scope, false, 4, false);
+    co_await RetryJsonToolResponse(scope, true, 2, false);
+    co_await PrivateState(scope);
+  });
+}
+
+TEST_CASE("Chat Completions: structured output, errors, deadlines, and compaction", "[model][chat][compaction]") {
+  RunProtocolCase([](TaskScope scope) -> Task<void> {
+    co_await StructuredOutput(scope, kit::ChatOutputFormat::JsonSchema);
+    co_await StructuredOutput(scope, kit::ChatOutputFormat::JsonObject);
+    co_await ErrorsAndCancellation(scope);
+    co_await StreamDeadlines(scope);
+    co_await ContextCompaction(scope);
+    co_await ContextToolBudget(scope);
+  });
+}
+
+TEST_CASE("Responses API: tools, reasoning summary, SQLite recovery, and dialects", "[model][responses]") {
+  RunProtocolCase([](TaskScope scope) -> Task<void> {
+    co_await ResponsesToolProtocol(scope);
+    co_await ResponsesReasoningSummary(scope);
+    co_await ResponsesSqliteRecovery(scope);
+    co_await CompatibleResponsesProtocol(scope, kit::ResponsesDialect::DeepSeek, false);
+    co_await CompatibleResponsesProtocol(scope, kit::ResponsesDialect::GlmCompatible, false);
+    co_await CompatibleResponsesProtocol(scope, kit::ResponsesDialect::GlmCompatible, true);
+    co_await ResponsesStructuredAndFailures(scope);
+  });
+}
+
+TEST_CASE("Messages API: Anthropic & DeepSeek dialects, structured output, and failures", "[model][messages]") {
+  RunProtocolCase([](TaskScope scope) -> Task<void> {
+    co_await MessagesToolProtocol(scope, kit::MessagesDialect::Anthropic);
+    co_await MessagesToolProtocol(scope, kit::MessagesDialect::DeepSeek);
+    co_await MessagesStructuredAndFailures(scope);
+  });
+}
+
+TEST_CASE("Gemini & Interactions APIs: tools, structured output, failures, and inline attachments", "[model][gemini]") {
+  RunProtocolCase([](TaskScope scope) -> Task<void> {
+    co_await GeminiToolProtocol(scope);
+    co_await GeminiStructuredAndFailures(scope);
+    co_await GeminiInlineAttachments(scope);
+    co_await InteractionsToolProtocol(scope, false);
+    co_await InteractionsToolProtocol(scope, true);
+    co_await InteractionsStructuredAndFailures(scope);
+    co_await GeminiInlineAttachments(scope, true);
+  });
+}
 
 int main(int argc, char** argv) {
   if (argc == 4 && std::string_view(argv[1]) == "--configured-responses-recovery") {
@@ -2365,55 +2440,5 @@ int main(int argc, char** argv) {
       return 1;
     }
   }
-  bool done = false;
-  std::exception_ptr failure;
-  Application app{
-      []() -> View { return Text("AgentKit model protocol"); },
-      {.application_hooks = {[&](ApplicationContext&) {
-        auto scope = UseApplicationTaskScope();
-        scope.Launch([&, scope]() -> Task<void> {
-          try {
-            co_await ToolProtocol(scope);
-            co_await JsonToolCalls(scope);
-            co_await RetryJsonToolResponse(scope, true, 3, true);
-            co_await RetryJsonToolResponse(scope, false, 4, false);
-            co_await RetryJsonToolResponse(scope, true, 2, false);
-            co_await PrivateState(scope);
-            co_await StructuredOutput(scope, kit::ChatOutputFormat::JsonSchema);
-            co_await StructuredOutput(scope, kit::ChatOutputFormat::JsonObject);
-            co_await ErrorsAndCancellation(scope);
-            co_await StreamDeadlines(scope);
-            co_await ContextCompaction(scope);
-            co_await ContextToolBudget(scope);
-            co_await ResponsesToolProtocol(scope);
-            co_await ResponsesReasoningSummary(scope);
-            co_await ResponsesSqliteRecovery(scope);
-            co_await CompatibleResponsesProtocol(scope, kit::ResponsesDialect::DeepSeek, false);
-            co_await CompatibleResponsesProtocol(scope, kit::ResponsesDialect::GlmCompatible, false);
-            co_await CompatibleResponsesProtocol(scope, kit::ResponsesDialect::GlmCompatible, true);
-            co_await ResponsesStructuredAndFailures(scope);
-            co_await MessagesToolProtocol(scope, kit::MessagesDialect::Anthropic);
-            co_await MessagesToolProtocol(scope, kit::MessagesDialect::DeepSeek);
-            co_await MessagesStructuredAndFailures(scope);
-            co_await GeminiToolProtocol(scope);
-            co_await GeminiStructuredAndFailures(scope);
-            co_await GeminiInlineAttachments(scope);
-            co_await InteractionsToolProtocol(scope, false);
-            co_await InteractionsToolProtocol(scope, true);
-            co_await InteractionsStructuredAndFailures(scope);
-            co_await GeminiInlineAttachments(scope, true);
-          } catch (...) { failure = std::current_exception(); }
-          done = true;
-        });
-      }}}};
-  try {
-    testing::UiTest ui(app);
-    ui.PumpUntil([&] { return done; }, {.timeout = 40s, .step = 2ms, .maximum_frames = 16000});
-    if (failure) std::rethrow_exception(failure);
-    std::cout << "Chat Completions, Responses, Messages and Gemini protocol fixtures passed\n";
-    return 0;
-  } catch (const std::exception& error) {
-    std::cerr << error.what() << '\n';
-    return 1;
-  }
+  return Catch::Session().run(argc, argv);
 }

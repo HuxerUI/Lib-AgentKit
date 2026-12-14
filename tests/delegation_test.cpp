@@ -1,5 +1,6 @@
 #include "sqlite_session_store.h"
 
+#include <catch2/catch_test_macros.hpp>
 #include <huxerui/agentkit/runtime.h>
 #include <huxerui/huxerui.h>
 #include <huxerui/testing/ui_test.h>
@@ -519,44 +520,72 @@ Task<void> VerifyRecovery(File file, bool model_driven) {
   Take(co_await runtime->CloseAsync());
 }
 
-} // namespace
-
-int main() {
-  const auto path = std::filesystem::temp_directory_path() / ("agentkit-delegation-" + NewCommandId().value + ".sqlite3");
+void RunDelegationScenario(std::function<Task<void>()> scenario) {
   bool done = false;
   std::exception_ptr failure;
   Application app{[]() -> View { return Text("AgentKit delegation"); },
       {.application_hooks = {[&](ApplicationContext&) {
         UseApplicationTaskScope().Launch([&]() -> Task<void> {
           try {
-            co_await VerifyModelPanel();
-            co_await VerifyBudgetsAndScope();
-            co_await VerifyModelOverrideRejection();
-            co_await VerifyDelegatedAttachment();
-            co_await VerifyCancellation();
-            co_await VerifyRevocation();
-            co_await VerifyRetryWithUnknownChildEffect();
-            co_await VerifyRecovery(File(path.u8string()), false);
-            co_await VerifyRecovery(File(path.u8string()), true);
+            co_await scenario();
           } catch (...) { failure = std::current_exception(); }
           done = true;
         });
       }}}};
-  try {
-    testing::UiTest ui(app);
-    const auto deadline = std::chrono::steady_clock::now() + 30s;
-    while (!done && std::chrono::steady_clock::now() < deadline) {
-      ui.Pump(2ms);
-      std::this_thread::sleep_for(2ms);
+  testing::UiTest ui(app);
+  const auto deadline = std::chrono::steady_clock::now() + 30s;
+  while (!done && std::chrono::steady_clock::now() < deadline) {
+    ui.Pump(2ms);
+    std::this_thread::sleep_for(2ms);
+  }
+  REQUIRE(done);
+  if (failure) std::rethrow_exception(failure);
+}
+
+} // namespace
+
+TEST_CASE("Delegation: model panel", "[delegation]") {
+  RunDelegationScenario([] { return VerifyModelPanel(); });
+}
+
+TEST_CASE("Delegation: budgets and scope", "[delegation]") {
+  RunDelegationScenario([] { return VerifyBudgetsAndScope(); });
+}
+
+TEST_CASE("Delegation: model override rejection", "[delegation]") {
+  RunDelegationScenario([] { return VerifyModelOverrideRejection(); });
+}
+
+TEST_CASE("Delegation: delegated attachment forwarding", "[delegation]") {
+  RunDelegationScenario([] { return VerifyDelegatedAttachment(); });
+}
+
+TEST_CASE("Delegation: cancellation propagation", "[delegation]") {
+  RunDelegationScenario([] { return VerifyCancellation(); });
+}
+
+TEST_CASE("Delegation: access revocation", "[delegation]") {
+  RunDelegationScenario([] { return VerifyRevocation(); });
+}
+
+TEST_CASE("Delegation: retry with unknown child effect", "[delegation]") {
+  RunDelegationScenario([] { return VerifyRetryWithUnknownChildEffect(); });
+}
+
+TEST_CASE("Delegation: SQLite recovery (host-driven and model-driven)", "[delegation][recovery]") {
+  const auto path = std::filesystem::temp_directory_path() / ("agentkit-delegation-" + NewCommandId().value + ".sqlite3");
+  struct Guard {
+    std::filesystem::path p;
+    ~Guard() {
+      std::error_code ec;
+      std::filesystem::remove(p, ec);
+      for (const auto* s : {"-wal", "-shm", "-journal"}) std::filesystem::remove(std::filesystem::path(p).concat(s), ec);
     }
-    Check(done, "delegation tests timed out");
-    if (failure) std::rethrow_exception(failure);
-    std::error_code error;
-    std::filesystem::remove(path, error);
-    std::cout << "AgentKit delegation, parallel experts, budgets, cancellation and SQLite recovery passed\n";
-    return 0;
-  } catch (const std::exception& error) {
-    std::cerr << error.what() << '\n';
-    return 1;
+  } guard{path};
+  SECTION("host-driven") {
+    RunDelegationScenario([&] { return VerifyRecovery(File(path.u8string()), false); });
+  }
+  SECTION("model-driven") {
+    RunDelegationScenario([&] { return VerifyRecovery(File(path.u8string()), true); });
   }
 }
