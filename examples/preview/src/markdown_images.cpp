@@ -15,9 +15,9 @@
 #include <stb_image.h>
 
 namespace agentkit_preview {
+using namespace huxerui;
 namespace {
 
-using namespace huxerui;
 constexpr std::size_t max_bytes = 8 * 1024 * 1024;
 
 bool IsImageUrl(std::string_view destination) {
@@ -74,7 +74,7 @@ Task<ImageAsset> LoadImage(std::shared_ptr<HttpClient> client, std::string desti
 
 std::shared_ptr<huxerui::agentkit::AgentChatImageLoader> MakePreviewImageLoader() {
   return std::make_shared<huxerui::agentkit::AgentChatImageLoader>(
-      [client = std::make_shared<huxerui::HttpClient>()](huxerui::agentkit::AgentChatImage image) {
+      [client = std::make_shared<HttpClient>()](agentkit::AgentChatImage image) {
         return LoadImage(client, std::move(image.destination));
       });
 }

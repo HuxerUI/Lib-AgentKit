@@ -290,10 +290,10 @@ std::string BuildDesignHuxerUIScaffold(const DesignBoard& board, std::string_vie
     out << "\n";
   }
   out << "#include <huxerui/huxerui.h>\n\n";
-  out << "namespace ui {\n\n";
+  out << "namespace ui {\n";
+  out << "using namespace huxerui;\n\n";
   out << "[[huxerui::composable]]\n";
-  out << "huxerui::View " << fn_name << "() {\n";
-  out << "  using namespace huxerui;\n";
+  out << "View " << fn_name << "() {\n";
   out << "  const auto& colors = UseTheme().colors;\n";
 
   std::map<std::string_view, std::string> state_vars;

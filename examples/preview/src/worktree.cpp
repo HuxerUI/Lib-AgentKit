@@ -22,11 +22,11 @@
 #endif
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 namespace {
 
-namespace kit = huxerui::agentkit;
 namespace fs = std::filesystem;
-using huxerui::File;
 using Json = nlohmann::json;
 using namespace std::chrono_literals;
 
@@ -559,7 +559,7 @@ kit::Async<WorktreePreview> WorktreeForks::PrepareAsync(kit::PrincipalId princip
   auto source = workspaces_->Find(workspace);
   if (!source) co_return Fail<WorktreePreview>(kit::ErrorCode::NotFound, "The source workspace is unavailable");
   try {
-    co_return co_await huxerui::RunWorker(Prepare, directory_, std::move(*source), std::move(principal),
+    co_return co_await RunWorker(Prepare, directory_, std::move(*source), std::move(principal),
         std::move(boundary), std::move(project), std::move(title), std::move(revision), std::move(directory),
         std::move(branch), std::optional<kit::CommandId>{});
   } catch (const std::exception& error) {
@@ -573,7 +573,7 @@ kit::Async<std::vector<WorktreePreview>> WorktreeForks::PrepareComparisonAsync(k
   if (!source)
     co_return Fail<std::vector<WorktreePreview>>(kit::ErrorCode::NotFound, "The source workspace is unavailable");
   try {
-    co_return co_await huxerui::RunWorker(PrepareComparison, directory_, std::move(*source), std::move(principal),
+    co_return co_await RunWorker(PrepareComparison, directory_, std::move(*source), std::move(principal),
         std::move(command), std::move(request));
   } catch (const std::exception& error) {
     co_return Fail<std::vector<WorktreePreview>>(kit::ErrorCode::PersistenceFailure, error.what());
@@ -587,7 +587,7 @@ kit::Async<std::vector<WorktreePreview>> WorktreeForks::PendingAsync(
   co_return Result::Success({});
 #else
   try {
-    auto candidates = co_await huxerui::RunWorker(Pending, directory_, std::move(principal));
+    auto candidates = co_await RunWorker(Pending, directory_, std::move(principal));
     std::vector<WorktreePreview> result;
     for (auto& copy : candidates) {
       if (copy.comparison) {
@@ -615,9 +615,9 @@ kit::Async<std::optional<kit::WorkspaceId>> WorktreeForks::AllocateAsync(kit::Wo
   auto source = workspaces_->Find(choice->workspace);
   if (!source) co_return Fail<std::optional<kit::WorkspaceId>>(kit::ErrorCode::PermissionDenied, "The source workspace is unavailable");
   try {
-    auto lock = co_await huxerui::RunWorker(LockPlan, directory_, choice->copy_plan->id);
+    auto lock = co_await RunWorker(LockPlan, directory_, choice->copy_plan->id);
     if (!lock.Succeeded()) co_return Result::Failure(lock.Error());
-    auto allocated = co_await huxerui::RunWorker(Allocate, directory_, std::move(*source), request);
+    auto allocated = co_await RunWorker(Allocate, directory_, std::move(*source), request);
     if (!allocated.Succeeded()) co_return Result::Failure(allocated.Error());
     kit::WorkspaceId id{choice->copy_plan->id.value};
     auto saved = co_await workspaces_->RegisterForkAsync(id, std::move(allocated).Value(), request.project);
@@ -632,9 +632,9 @@ kit::Async<void> WorktreeForks::ConfirmAsync(kit::WorkspaceCopyPlanRef plan, kit
   if (!Identifier(plan.id.value) || plan.version != 1)
     co_return Fail<void>(kit::ErrorCode::InvalidArgument, "The worktree preview is invalid");
   try {
-    auto lock = co_await huxerui::RunWorker(LockPlan, directory_, plan.id);
+    auto lock = co_await RunWorker(LockPlan, directory_, plan.id);
     if (!lock.Succeeded()) co_return kit::AgentResult<void>::Failure(lock.Error());
-    co_return co_await huxerui::RunWorker(Confirm, directory_, std::move(plan), std::move(command), std::move(session));
+    co_return co_await RunWorker(Confirm, directory_, std::move(plan), std::move(command), std::move(session));
   } catch (const std::exception& error) {
     co_return Fail<void>(kit::ErrorCode::PersistenceFailure, error.what());
   }
@@ -646,12 +646,12 @@ kit::Async<void> WorktreeForks::DiscardAsync(std::shared_ptr<kit::AgentRuntime> 
   if (!Identifier(ref.id.value) || ref.version != 1)
     co_return Fail<void>(kit::ErrorCode::InvalidArgument, "The worktree preview is invalid");
   try {
-    auto lock = co_await huxerui::RunWorker(LockPlan, directory_, ref.id);
+    auto lock = co_await RunWorker(LockPlan, directory_, ref.id);
     if (!lock.Succeeded()) co_return Result::Failure(lock.Error());
-    auto journal = co_await huxerui::RunWorker(ReadDiscardPlan, directory_, ref, std::move(command), std::move(principal));
+    auto journal = co_await RunWorker(ReadDiscardPlan, directory_, ref, std::move(command), std::move(principal));
     if (!journal.Succeeded()) co_return Result::Failure(journal.Error());
     const auto& plan = journal.Value();
-    auto checked = co_await huxerui::RunWorker(CheckDiscard, directory_, plan);
+    auto checked = co_await RunWorker(CheckDiscard, directory_, plan);
     if (!checked.Succeeded()) co_return Result::Failure(checked.Error());
     const kit::WorkspaceId workspace{ref.id.value};
     auto registry = co_await workspaces_->CheckForkRegistrationAsync(
@@ -662,12 +662,12 @@ kit::Async<void> WorktreeForks::DiscardAsync(std::shared_ptr<kit::AgentRuntime> 
         : runtime->Sessions().AbandonWorkspaceForkAsync(plan.preview.command, plan.preview.request, workspace);
     auto abandoned = co_await std::move(retire);
     if (!abandoned.Succeeded()) co_return abandoned;
-    auto removed = co_await huxerui::RunWorker(RemoveCheckout, directory_, plan);
+    auto removed = co_await RunWorker(RemoveCheckout, directory_, plan);
     if (!removed.Succeeded()) co_return removed;
     registry = co_await workspaces_->RemoveForkRegistrationAsync(
         workspace, plan.destination, plan.scope, plan.preview.request.options.project);
     if (!registry.Succeeded()) co_return registry;
-    co_return co_await huxerui::RunWorker(FinishDiscard, directory_, plan);
+    co_return co_await RunWorker(FinishDiscard, directory_, plan);
   } catch (const std::exception& error) {
     co_return Fail<void>(kit::ErrorCode::PersistenceFailure, error.what());
   }

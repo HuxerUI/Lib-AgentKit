@@ -1125,7 +1125,7 @@ kit::ToolResourceResolver CodeResources(std::shared_ptr<CodeWorkspaces> workspac
     }
     if (invocation.tool.id == RunCodeTests || invocation.tool.id == RunWorkspaceTests) {
       auto info = co_await root->StatAsync();
-      if (!info.Succeeded() || info->type != huxerui::FileType::Directory) {
+      if (!info.Succeeded() || info->type != FileType::Directory) {
         co_return Fail<std::vector<kit::ResourceAccess>>(kit::ErrorCode::PermissionDenied, "Test directory changed");
       }
       co_return Grants::Success({{{root->Path()}, {}, kit::ResourceAccessMode::Read, {}}});

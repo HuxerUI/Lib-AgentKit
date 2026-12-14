@@ -15,10 +15,9 @@
 #endif
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 namespace {
-
-namespace kit = huxerui::agentkit;
-using huxerui::File;
 
 template<class T>
 kit::AgentResult<T> Unavailable(std::string message) {
@@ -37,7 +36,7 @@ bool PendingWorktree(const std::filesystem::path& path) {
     const auto dotgit = File((folder / ".git").u8string());
     const auto info = dotgit.Stat();
     if (info.Succeeded()) {
-      if (info->type != huxerui::FileType::File || info->size > 8192) return false;
+      if (info->type != FileType::File || info->size > 8192) return false;
       auto pointer = dotgit.ReadString();
       if (!pointer.Succeeded() || !pointer->starts_with("gitdir: ")) return false;
       auto target = pointer->substr(8);
@@ -150,7 +149,7 @@ kit::AgentResult<void> CheckForkRegistration(File directory, const kit::Workspac
 } // namespace
 
 #ifdef __EMSCRIPTEN__
-CodeWorkspaces::CodeWorkspaces(huxerui::File directory, huxerui::File browser_store)
+CodeWorkspaces::CodeWorkspaces(File directory, File browser_store)
     : directory_(std::move(directory)), browser_store_(std::move(browser_store)),
       editor_(std::make_shared<CodeEditorDrafts>(directory_.Child("editor-drafts"))) {}
 
@@ -165,7 +164,7 @@ kit::Async<std::optional<kit::WorkspaceId>> CodeWorkspaces::PickBrowserAsync() {
   co_return Result::Success(id);
 }
 #else
-CodeWorkspaces::CodeWorkspaces(huxerui::File directory)
+CodeWorkspaces::CodeWorkspaces(File directory)
     : directory_(std::move(directory)), editor_(std::make_shared<CodeEditorDrafts>(directory_.Child("editor-drafts"))) {}
 #endif
 
@@ -182,17 +181,17 @@ kit::Async<void> CodeWorkspaces::LoadAsync() {
     co_return kit::AgentResult<void>::Failure({
         .code = kit::ErrorCode::PersistenceFailure, .message = "Could not open the workspace registry"});
   }
-  auto entries = co_await huxerui::RunWorker(ReadRegisteredDirectories, directory_);
+  auto entries = co_await RunWorker(ReadRegisteredDirectories, directory_);
   for (auto& entry : entries) workspaces_.try_emplace(entry.id, std::move(entry));
 #endif
   co_return kit::AgentResult<void>::Success();
 }
 
-kit::Async<kit::WorkspaceId> CodeWorkspaces::AddAsync(File folder, std::optional<huxerui::FileReference> grant) {
-  if (grant && (!grant->CanWrite() || grant->Type() != huxerui::FileType::Directory)) {
+kit::Async<kit::WorkspaceId> CodeWorkspaces::AddAsync(File folder, std::optional<FileReference> grant) {
+  if (grant && (!grant->CanWrite() || grant->Type() != FileType::Directory)) {
     co_return Unavailable<kit::WorkspaceId>("Choose a writable local directory");
   }
-  auto path = co_await huxerui::RunWorker(ImportableDirectory, std::move(folder));
+  auto path = co_await RunWorker(ImportableDirectory, std::move(folder));
   if (path.empty()) co_return Unavailable<kit::WorkspaceId>("The workspace is unavailable or its copy still needs recovery");
   for (auto& [id, workspace] : workspaces_) {
     if (workspace.root != path) continue;
@@ -233,7 +232,7 @@ kit::Async<kit::WorkspaceId> CodeWorkspaces::AddSshAsync(SshWorkspace remote) {
 #endif
 
 kit::Async<void> CodeWorkspaces::RegisterForkAsync(kit::WorkspaceId id, File folder, std::optional<kit::ProjectId> project) {
-  auto path = co_await huxerui::RunWorker(CanonicalDirectory, std::move(folder));
+  auto path = co_await RunWorker(CanonicalDirectory, std::move(folder));
   if (!ValidWorkspaceId(id.value) || path.empty()) co_return Unavailable<void>("The allocated workspace directory is unavailable");
   const auto target = directory_.Child(id.value + ".workspace");
   const auto pending = directory_.Child(kit::NewCommandId().value + ".pending");
@@ -243,7 +242,7 @@ kit::Async<void> CodeWorkspaces::RegisterForkAsync(kit::WorkspaceId id, File fol
   auto written = co_await pending.WriteStringAsync(contents);
   if (!written || !co_await pending.MoveToAsync(target)) {
     static_cast<void>(co_await pending.DeleteAsync());
-    auto source = co_await huxerui::RunWorker(ReadWorkspace, target, id);
+    auto source = co_await RunWorker(ReadWorkspace, target, id);
     if (!source || !source->prepared_fork || source->root != path || source->fork_project != project)
       co_return kit::AgentResult<void>::Failure({
           .code = kit::ErrorCode::PersistenceFailure, .message = "Could not register the allocated workspace"});
@@ -257,14 +256,14 @@ kit::Async<void> CodeWorkspaces::CheckForkRegistrationAsync(kit::WorkspaceId id,
   if (!ValidWorkspaceId(id.value)) co_return Unavailable<void>("Invalid worktree workspace ID");
   if (auto found = workspaces_.find(id); found != workspaces_.end() && found->second.grant)
     co_return Unavailable<void>("The worktree has been opened separately");
-  co_return co_await huxerui::RunWorker(CheckForkRegistration, directory_, std::move(id), std::move(checkout),
+  co_return co_await RunWorker(CheckForkRegistration, directory_, std::move(id), std::move(checkout),
                                       std::move(scope), std::move(project), false);
 }
 
 kit::Async<void> CodeWorkspaces::RemoveForkRegistrationAsync(kit::WorkspaceId id, std::filesystem::path checkout,
     std::filesystem::path scope, std::optional<kit::ProjectId> project) {
   if (!ValidWorkspaceId(id.value)) co_return Unavailable<void>("Invalid worktree workspace ID");
-  auto removed = co_await huxerui::RunWorker(CheckForkRegistration, directory_, id, std::move(checkout),
+  auto removed = co_await RunWorker(CheckForkRegistration, directory_, id, std::move(checkout),
                                            std::move(scope), std::move(project), true);
   if (removed.Succeeded()) workspaces_.erase(id);
   co_return removed;

@@ -24,8 +24,10 @@
 #endif
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 
-std::optional<huxerui::StringResource> HostToolLabel(const huxerui::agentkit::ToolId& id) {
+std::optional<StringResource> HostToolLabel(const kit::ToolId& id) {
   if (id == RunPowerShell) return app::strings::ui_tool_powershell;
   if (id == WebSearch) return app::strings::ui_tool_web_search;
   if (id == WebFetch) return app::strings::ui_tool_web_fetch;
@@ -84,7 +86,7 @@ bool ValidSearchEndpointUrl(std::string_view url) {
       std::ranges::any_of(url, [](unsigned char ch) { return ch <= 32 || ch == 127 || ch == '\\'; })) {
     return false;
   }
-  const auto parsed = huxerui::Uri::Parse(url);
+  const auto parsed = Uri::Parse(url);
   if (!parsed || !parsed->Authority() || parsed->Authority()->empty() ||
       parsed->Authority()->find('@') != std::string_view::npos) {
     return false;
@@ -103,8 +105,8 @@ bool ValidSearchEndpointUrl(std::string_view url) {
   return lower_host == "127.0.0.1" || lower_host == "localhost" || lower_host == "[::1]";
 }
 
-std::string WebToolLabel(huxerui::StringResource label) {
-  return huxerui::UseService<huxerui::Resources>()->GetString(label);
+std::string WebToolLabel(StringResource label) {
+  return UseService<Resources>()->GetString(label);
 }
 
 } // namespace
@@ -525,7 +527,7 @@ Execution ExecutePowerShell(Json plan, std::stop_token stop, std::shared_ptr<Loc
   const auto stopped = [&] { return Interrupted(*access, revision, stop); };
   if (stopped()) return Cancelled();
   const auto folder = plan.at("directory").get<std::string>();
-  const huxerui::File directory(folder);
+  const File directory(folder);
   if (const auto task = plan.find("task"); task != plan.end()) {
     auto task_folder = access->ResolveTaskDirectory({task->get<std::string>()});
     if (!task_folder.Succeeded() || task_folder.Value() != folder || !directory.CreateDirectories())
@@ -556,8 +558,8 @@ Execution ExecutePowerShell(Json plan, std::stop_token stop, std::shared_ptr<Loc
 
 using Prepared = kit::AgentResult<kit::PreparedChange>;
 
-std::string Label(huxerui::StringResource label) {
-  return huxerui::UseService<huxerui::Resources>()->GetString(label);
+std::string Label(StringResource label) {
+  return UseService<Resources>()->GetString(label);
 }
 
 kit::Async<kit::PreparedChange> PreparePowerShell(const LocalFileAccess& access,
@@ -572,7 +574,7 @@ kit::Async<kit::PreparedChange> PreparePowerShell(const LocalFileAccess& access,
   const auto timeout = arguments.value("timeout_seconds", 45);
   Json plan{{"command", command}, {"directory", folder}, {"timeout_seconds", timeout}, {"revision", access.Current()->revision}};
   if (!context.readable.front().current) plan["task"] = context.actor.run->value;
-  const auto details = huxerui::UseService<huxerui::Resources>()->GetString(app::strings::ui_tool_powershell_approval);
+  const auto details = UseService<Resources>()->GetString(app::strings::ui_tool_powershell_approval);
   co_return Prepared::Success({.preview = {.title = Label(app::strings::ui_tool_powershell),
       .summary = details + "\n" + folder + "\n\n" + command},
       .execution_data = DecodeJson(std::move(plan)), .undo_support = kit::UndoSupport::None});
@@ -645,7 +647,7 @@ kit::ToolResourceResolver HostToolResources(std::shared_ptr<CodeWorkspaces> work
     if (invocation.tool.id != RunPowerShell || invocation.phase != kit::ToolAccessPhase::Prepare)
       co_return Result::Success({});
     const auto arguments = EncodeJson(invocation.arguments);
-    std::optional<huxerui::File> folder;
+    std::optional<File> folder;
     const auto directory = arguments.value("working_directory", std::string{});
     if (!directory.empty()) {
       if (directory.size() > 4096 || !fs::u8path(directory).is_absolute())
@@ -679,12 +681,12 @@ kit::AgentResult<void> RegisterHostTools(const std::shared_ptr<kit::AgentRuntime
       .execute = [access](kit::ToolContext context, kit::PreparedToolCall call) -> kit::Async<kit::ToolExecutionResult> {
         auto data = EncodeJson(call.change.execution_data);
         auto live = std::make_shared<LiveProcessStream>();
-        std::optional<huxerui::TaskHandle> pump;
+        std::optional<TaskHandle> pump;
         try {
-          pump = huxerui::UseApplicationTaskScope().Launch([context, live]() mutable -> huxerui::Task<void> {
+          pump = UseApplicationTaskScope().Launch([context, live]() mutable -> Task<void> {
             std::uint64_t published = 0;
             while (!live->done.load(std::memory_order_acquire) && !context.StopToken().stop_requested()) {
-              co_await huxerui::Delay(std::chrono::milliseconds(150));
+              co_await Delay(std::chrono::milliseconds(150));
               if (live->done.load(std::memory_order_acquire) || context.StopToken().stop_requested()) break;
               std::string snapshot;
               {
@@ -699,7 +701,7 @@ kit::AgentResult<void> RegisterHostTools(const std::shared_ptr<kit::AgentRuntime
           });
         } catch (const std::logic_error&) {
         }
-        auto result = co_await huxerui::RunWorker(ExecutePowerShell, std::move(data), context.StopToken(), access, live);
+        auto result = co_await RunWorker(ExecutePowerShell, std::move(data), context.StopToken(), access, live);
         live->done.store(true, std::memory_order_release);
         if (pump) pump->Cancel();
         co_return result;

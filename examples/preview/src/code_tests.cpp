@@ -13,11 +13,11 @@
 #include <sstream>
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
+namespace term = terminal;
 namespace {
 
-namespace kit = huxerui::agentkit;
-namespace term = huxerui::terminal;
-using namespace huxerui;
 using namespace std::chrono_literals;
 using Result = kit::AgentResult<kit::ToolExecutionResult>;
 using kit::JsonValue;

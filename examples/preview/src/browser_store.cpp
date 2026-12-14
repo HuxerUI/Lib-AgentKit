@@ -7,13 +7,14 @@
 #include <unordered_map>
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 namespace {
-namespace kit = huxerui::agentkit;
 using Json = nlohmann::json;
 using Reply = kit::AgentResult<Json>;
 using storage::Fail;
 
-std::unordered_map<std::uint32_t, huxerui::CallbackCompletion<Reply>> pending;
+std::unordered_map<std::uint32_t, CallbackCompletion<Reply>> pending;
 std::uint32_t next_request = 0;
 
 extern "C" EMSCRIPTEN_KEEPALIVE void AgentKitPreviewStorageCompleted(std::uint32_t id, int success, const char* text) {
@@ -49,14 +50,14 @@ EM_JS(void, StartStorageOperation, (std::uint32_t id, const char* database, cons
 });
 
 kit::Async<Json> Request(const std::string& database, const char* operation, Json request = nullptr) {
-  auto start = [database, operation, request = request.dump()](huxerui::CallbackCompletion<Reply> reply) {
+  auto start = [database, operation, request = request.dump()](CallbackCompletion<Reply> reply) {
     do { ++next_request; } while (pending.contains(next_request));
     const auto id = next_request;
     pending.emplace(id, std::move(reply));
     StartStorageOperation(id, database.c_str(), operation, request.c_str());
     return std::function<void()>{[id] { pending.erase(id); }};
   };
-  co_return co_await huxerui::AwaitCallback<Reply>(std::move(start));
+  co_return co_await AwaitCallback<Reply>(std::move(start));
 }
 
 kit::Revision DecodeRevision(const Json& value) {
@@ -248,7 +249,7 @@ private:
 };
 
 template<class T, class Decode>
-kit::Async<T> WorkspaceRequest(huxerui::File store, const char* operation, Json payload, Decode decode) {
+kit::Async<T> WorkspaceRequest(File store, const char* operation, Json payload, Decode decode) {
   Reply reply = co_await Request("agentkit-preview:" + store.Path(), operation, std::move(payload));
   if (!reply.Succeeded()) co_return kit::AgentResult<T>::Failure(reply.Error());
   try {
@@ -273,7 +274,7 @@ BrowserWorkspace DecodeWorkspace(const Json& value) {
 }
 } // namespace
 
-kit::Async<PreviewStores> OpenPreviewStoresAsync(huxerui::File file) {
+kit::Async<PreviewStores> OpenPreviewStoresAsync(File file) {
   auto database = "agentkit-preview:" + file.Path();
   auto opened = co_await Request(database, "open");
   if (!opened.Succeeded()) co_return kit::AgentResult<PreviewStores>::Failure(opened.Error());
@@ -281,7 +282,7 @@ kit::Async<PreviewStores> OpenPreviewStoresAsync(huxerui::File file) {
       std::make_shared<BrowserComposerPreferences>(database), std::make_shared<BrowserNavigationStore>(std::move(database))});
 }
 
-kit::Async<std::vector<BrowserWorkspace>> LoadBrowserWorkspaces(huxerui::File store) {
+kit::Async<std::vector<BrowserWorkspace>> LoadBrowserWorkspaces(File store) {
   co_return co_await WorkspaceRequest<std::vector<BrowserWorkspace>>(std::move(store), "loadWorkspaces", nullptr,
       [](const Json& value) {
         std::vector<BrowserWorkspace> folders;
@@ -290,7 +291,7 @@ kit::Async<std::vector<BrowserWorkspace>> LoadBrowserWorkspaces(huxerui::File st
       });
 }
 
-kit::Async<std::optional<BrowserWorkspace>> PickBrowserWorkspace(huxerui::File store) {
+kit::Async<std::optional<BrowserWorkspace>> PickBrowserWorkspace(File store) {
   Json request{{"id", kit::NewCommandId().value}};
   co_return co_await WorkspaceRequest<std::optional<BrowserWorkspace>>(std::move(store), "pickWorkspace", std::move(request),
       [](const Json& value) {
@@ -299,14 +300,14 @@ kit::Async<std::optional<BrowserWorkspace>> PickBrowserWorkspace(huxerui::File s
       });
 }
 
-kit::Async<void> AuthorizeBrowserWorkspace(huxerui::File store, kit::WorkspaceId workspace) {
+kit::Async<void> AuthorizeBrowserWorkspace(File store, kit::WorkspaceId workspace) {
   Json request{{"id", std::move(workspace.value)}};
   co_return co_await WorkspaceRequest<void>(std::move(store), "authorizeWorkspace", std::move(request),
       [](const Json&) { return kit::AgentResult<void>::Success(); });
 }
 
 kit::Async<std::vector<BrowserWorkspaceEntry>> ListBrowserWorkspaceReports(
-    huxerui::File store, kit::WorkspaceId workspace, std::string path) {
+    File store, kit::WorkspaceId workspace, std::string path) {
   Json request{{"id", std::move(workspace.value)}, {"path", std::move(path)}};
   co_return co_await WorkspaceRequest<std::vector<BrowserWorkspaceEntry>>(std::move(store), "listWorkspaceReports", std::move(request),
       [](const Json& value) {
@@ -318,7 +319,7 @@ kit::Async<std::vector<BrowserWorkspaceEntry>> ListBrowserWorkspaceReports(
 }
 
 kit::Async<BrowserWorkspaceReport> ReadBrowserWorkspaceReport(
-    huxerui::File store, kit::WorkspaceId workspace, std::string path) {
+    File store, kit::WorkspaceId workspace, std::string path) {
   Json request{{"id", std::move(workspace.value)}, {"path", std::move(path)}};
   co_return co_await WorkspaceRequest<BrowserWorkspaceReport>(std::move(store), "readWorkspaceReport", std::move(request),
       [](const Json& value) {

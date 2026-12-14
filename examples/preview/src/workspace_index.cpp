@@ -13,9 +13,9 @@
 #include <sstream>
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 namespace {
-
-namespace kit = huxerui::agentkit;
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
 using kit::JsonValue;
@@ -544,7 +544,7 @@ kit::AgentResult<void> RegisterWorkspaceIndex(
           }
         }
         if (!requested) co_return Result::Success({});
-        auto snap = co_await huxerui::RunWorker(
+        auto snap = co_await RunWorker(
             [cache](kit::WorkspaceId id, fs::path root, std::stop_token stop) {
               return cache->RefreshSync(id, root, stop);
             },
@@ -562,7 +562,7 @@ kit::AgentResult<void> RegisterWorkspaceIndex(
         if (request.workspace.value.empty()) co_return kit::AgentResult<Sources>::Success({});
         const auto ws = workspaces->Find(request.workspace);
         if (!ws || ws->root.empty() || ws->ssh) co_return kit::AgentResult<Sources>::Success({});
-        auto snap = co_await huxerui::RunWorker(
+        auto snap = co_await RunWorker(
             [cache](kit::WorkspaceId id, fs::path root, std::stop_token stop) {
               return cache->RefreshSync(id, root, stop);
             },
@@ -622,7 +622,7 @@ kit::AgentResult<void> RegisterWorkspaceIndex(
         const auto kind = exec.value("kind", std::string{"all"});
         const auto limit = static_cast<std::size_t>(std::clamp(exec.value("limit", 25), 1, 50));
 
-        auto found = co_await huxerui::RunWorker(
+        auto found = co_await RunWorker(
             [cache](kit::WorkspaceId id, fs::path root, std::string q, std::string k, std::size_t lim, std::stop_token stop) {
               return cache->QuerySync(id, root, q, k, lim, stop);
             },

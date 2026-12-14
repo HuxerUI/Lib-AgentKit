@@ -16,10 +16,9 @@
 #include <span>
 
 namespace agentkit_preview {
-namespace {
-
 using namespace huxerui;
-namespace kit = huxerui::agentkit;
+namespace kit = agentkit;
+namespace {
 
 constexpr std::size_t max_visual_png_bytes = 3500 * 1024;
 
@@ -99,9 +98,9 @@ void AppendBounded(std::string& dst, std::string_view chunk, std::size_t limit, 
 }
 
 #if defined(AGENTKIT_PREVIEW_HAS_PDF) && AGENTKIT_PREVIEW_HAS_PDF
-Bytes TryRenderPagePng(const huxerui::pdf::PdfDocument& document, int page, int width) {
+Bytes TryRenderPagePng(const pdf::PdfDocument& document, int page, int width) {
   try {
-    huxerui::pdf::RenderOptions opts;
+    pdf::RenderOptions opts;
     opts.width = width;
     opts.background_rgb = 0xFFFFFF;
     const auto bitmap = document.Render(page, opts);
@@ -111,14 +110,14 @@ Bytes TryRenderPagePng(const huxerui::pdf::PdfDocument& document, int page, int 
   }
 }
 
-huxerui::pdf::PageRotation NextRotation(huxerui::pdf::PageRotation current) {
+pdf::PageRotation NextRotation(pdf::PageRotation current) {
   switch (current) {
-  case huxerui::pdf::PageRotation::None: return huxerui::pdf::PageRotation::Clockwise90;
-  case huxerui::pdf::PageRotation::Clockwise90: return huxerui::pdf::PageRotation::Clockwise180;
-  case huxerui::pdf::PageRotation::Clockwise180: return huxerui::pdf::PageRotation::Clockwise270;
-  case huxerui::pdf::PageRotation::Clockwise270: return huxerui::pdf::PageRotation::None;
+  case pdf::PageRotation::None: return pdf::PageRotation::Clockwise90;
+  case pdf::PageRotation::Clockwise90: return pdf::PageRotation::Clockwise180;
+  case pdf::PageRotation::Clockwise180: return pdf::PageRotation::Clockwise270;
+  case pdf::PageRotation::Clockwise270: return pdf::PageRotation::None;
   }
-  return huxerui::pdf::PageRotation::None;
+  return pdf::PageRotation::None;
 }
 
 [[huxerui::composable]]
@@ -126,23 +125,23 @@ View PdfArtifactReviewView(kit::ArtifactRef artifact, File pdf_file) {
   constexpr std::array<float, 5> zoom_steps{0.75F, 1.0F, 1.25F, 1.5F, 2.0F};
   const auto page = UseState(0);
   const auto zoom_index = UseState(std::size_t{1});
-  const auto rotation = UseState(huxerui::pdf::PageRotation::None);
+  const auto rotation = UseState(pdf::PageRotation::None);
 
   Lifecycle([page, zoom_index, rotation] {
     page = 0;
     zoom_index = std::size_t{1};
-    rotation = huxerui::pdf::PageRotation::None;
+    rotation = pdf::PageRotation::None;
   }, artifact, pdf_file.Path());
 
   const float zoom = zoom_steps[std::min(zoom_index.Get(), zoom_steps.size() - 1)];
-  huxerui::pdf::PdfOptions options;
+  pdf::PdfOptions options;
   options.page = page.Get();
   options.page_width = 720.0F;
   options.zoom = zoom;
   options.render_scale = 1.5F;
   options.rotation = rotation.Get();
 
-  const auto session = huxerui::pdf::UsePdf(huxerui::pdf::PdfSource(pdf_file), options);
+  const auto session = pdf::UsePdf(pdf::PdfSource(pdf_file), options);
   const auto snapshot = session.Snapshot();
   const int page_count = snapshot.metadata ? snapshot.metadata->pages : 0;
   const int clamped_page = page_count > 0 ? std::clamp(page.Get(), 0, page_count - 1) : 0;
@@ -194,21 +193,21 @@ View PdfArtifactReviewView(kit::ArtifactRef artifact, File pdf_file) {
       Background(colors.surface_container_low), CrossAlign(CrossAxisAlignment::Center));
 
   View body;
-  if (snapshot.status == huxerui::pdf::PdfStatus::Failed && snapshot.error) {
+  if (snapshot.status == pdf::PdfStatus::Failed && snapshot.error) {
     body = Column{
         Text(snapshot.error->message).With(Foreground(colors.error)),
     }.With(Padding(20.0F), Grow(), CrossAlign(CrossAxisAlignment::Center));
   } else if (snapshot.output) {
     const float display_w = std::max(240.0F, options.page_width * zoom);
     const double aspect = snapshot.output->size.width > 0.0 && snapshot.output->size.height > 0.0
-        ? (rotation.Get() == huxerui::pdf::PageRotation::Clockwise90 ||
-           rotation.Get() == huxerui::pdf::PageRotation::Clockwise270
+        ? (rotation.Get() == pdf::PageRotation::Clockwise90 ||
+           rotation.Get() == pdf::PageRotation::Clockwise270
                ? snapshot.output->size.width / snapshot.output->size.height
                : snapshot.output->size.height / snapshot.output->size.width)
         : 1.414;
     const float display_h = std::max(240.0F, static_cast<float>(display_w * aspect));
     auto page_card = Column{
-        huxerui::pdf::PdfPage(session).With(Frame{.width = display_w, .height = display_h}),
+        pdf::PdfPage(session).With(Frame{.width = display_w, .height = display_h}),
     }.With(CornerRadius(6.0F), Border{colors.outline}, Background(Color::Rgb(255, 255, 255)));
     body = ScrollView(
         Column{std::move(page_card)}
@@ -245,9 +244,9 @@ Bytes RenderPdfThumbnailPng(const Bytes& raw_bytes, int width) {
   if (raw_bytes.empty() || width <= 0) return {};
 #if defined(AGENTKIT_PREVIEW_HAS_PDF) && AGENTKIT_PREVIEW_HAS_PDF
   try {
-    huxerui::pdf::OpenOptions options;
+    pdf::OpenOptions options;
     options.max_bytes = std::max<std::size_t>(raw_bytes.size(), 1);
-    auto document = huxerui::pdf::PdfDocument::FromBytes(
+    auto document = pdf::PdfDocument::FromBytes(
         std::span<const std::byte>(raw_bytes.data(), raw_bytes.size()), options);
     if (document.PageCount() <= 0) return {};
     return TryRenderPagePng(document, 0, std::clamp(width, 64, 1024));
@@ -268,9 +267,9 @@ kit::AgentResult<ExtractedPdf> ExtractPdfDocument(std::string_view, const Bytes&
   }
 #if defined(AGENTKIT_PREVIEW_HAS_PDF) && AGENTKIT_PREVIEW_HAS_PDF
   try {
-    huxerui::pdf::OpenOptions options;
+    pdf::OpenOptions options;
     options.max_bytes = std::max<std::size_t>(raw_bytes.size(), 1);
-    auto document = huxerui::pdf::PdfDocument::FromBytes(
+    auto document = pdf::PdfDocument::FromBytes(
         std::span<const std::byte>(raw_bytes.data(), raw_bytes.size()), options);
     const int page_count = document.PageCount();
     if (page_count <= 0) {
@@ -340,8 +339,8 @@ kit::AgentResult<ExtractedPdf> ExtractPdfDocument(std::string_view, const Bytes&
         .visual_fallback_png = {},
         .thumbnail_png = std::move(thumb_png),
     });
-  } catch (const huxerui::pdf::PdfException& error) {
-    if (error.Code() == huxerui::pdf::PdfErrorCode::Password) {
+  } catch (const pdf::PdfException& error) {
+    if (error.Code() == pdf::PdfErrorCode::Password) {
       return Fail<ExtractedPdf>(kit::ErrorCode::InvalidArgument,
           "This PDF is password-protected and cannot be extracted.");
     }

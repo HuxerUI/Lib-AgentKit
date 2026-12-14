@@ -9,9 +9,9 @@
 #include <set>
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 namespace {
-
-namespace kit = huxerui::agentkit;
 using kit::JsonValue;
 using Json = nlohmann::json;
 
@@ -66,7 +66,7 @@ bool SafeId(std::string_view id) {
   });
 }
 
-std::optional<huxerui::File> DesignFile(const huxerui::File& directory, std::string_view handle) {
+std::optional<File> DesignFile(const File& directory, std::string_view handle) {
   if (!SafeId(handle)) return {};
   return directory.Child(std::string(handle) + ".design.json");
 }
@@ -117,7 +117,7 @@ JsonValue DesignReference(const kit::ArtifactRef& ref) {
   return Value(Json{{"id", ref.id.value}, {"version", ref.version}});
 }
 
-kit::Async<kit::ArtifactDraft> StageDesignDocument(huxerui::File directory, kit::ToolContext context, const JsonValue& document,
+kit::Async<kit::ArtifactDraft> StageDesignDocument(File directory, kit::ToolContext context, const JsonValue& document,
     std::optional<kit::ArtifactRef> base, std::optional<kit::ArtifactRef> source) {
   using Result = kit::AgentResult<kit::ArtifactDraft>;
   auto verified = ParseDesign(document);
@@ -176,7 +176,7 @@ kit::AgentResult<DesignBoard> VerifyGeneratedDesign(const std::optional<JsonValu
   if (!document) return Fail<DesignBoard>(kit::ErrorCode::ProviderFailure, "The model returned no design document");
   auto board = ParseDesign(*document);
   if (!board.Succeeded()) return board;
-  if (auto rejected = CheckDesignSurface(huxerui::UseApplicationTaskScope(), board.Value()))
+  if (auto rejected = CheckDesignSurface(UseApplicationTaskScope(), board.Value()))
     return Fail<DesignBoard>(kit::ErrorCode::InvalidArgument, std::move(*rejected));
   return board;
 }
@@ -224,7 +224,7 @@ kit::AgentResult<DesignBoard> VerifyDesignFeedback(const std::optional<JsonValue
 
 } // namespace
 
-kit::ArtifactStore WithDesignArtifacts(kit::ArtifactStore fallback, huxerui::File directory) {
+kit::ArtifactStore WithDesignArtifacts(kit::ArtifactStore fallback, File directory) {
   auto preview = [fallback = std::move(fallback.preview), directory](
       kit::ArtifactResolveRequest request) -> kit::Async<kit::ArtifactPreview> {
     if (!request.artifact.id.value.starts_with(prefix)) co_return co_await fallback(std::move(request));
@@ -244,13 +244,13 @@ kit::ArtifactStore WithDesignArtifacts(kit::ArtifactStore fallback, huxerui::Fil
   };
   return {
       .preview = preview,
-      .open = [fallback = fallback.open, directory](kit::ArtifactResolveRequest request) -> kit::Async<huxerui::AsyncInputStream> {
+      .open = [fallback = fallback.open, directory](kit::ArtifactResolveRequest request) -> kit::Async<AsyncInputStream> {
         if (!request.artifact.id.value.starts_with(prefix)) co_return co_await fallback(std::move(request));
         auto file = DesignFile(directory, request.storage_handle);
-        if (!file) co_return Fail<huxerui::AsyncInputStream>(kit::ErrorCode::NotFound, "Design version unavailable");
+        if (!file) co_return Fail<AsyncInputStream>(kit::ErrorCode::NotFound, "Design version unavailable");
         auto source = co_await file->OpenReadAsync();
-        if (!source.Succeeded()) co_return Fail<huxerui::AsyncInputStream>(kit::ErrorCode::NotFound, "Design document is missing");
-        co_return kit::AgentResult<huxerui::AsyncInputStream>::Success(std::move(source).Value());
+        if (!source.Succeeded()) co_return Fail<AsyncInputStream>(kit::ErrorCode::NotFound, "Design document is missing");
+        co_return kit::AgentResult<AsyncInputStream>::Success(std::move(source).Value());
       },
       .selection = [preview, fallback = std::move(fallback.selection)](
           kit::ArtifactSelectionRequest request) -> kit::Async<std::string> {
@@ -322,7 +322,7 @@ kit::ToolResourceResolver DesignChangeResources(std::shared_ptr<std::weak_ptr<ki
   };
 }
 
-kit::ChangeAdapters WithDesignChanges(kit::ChangeAdapters changes, huxerui::File directory,
+kit::ChangeAdapters WithDesignChanges(kit::ChangeAdapters changes, File directory,
                                      std::shared_ptr<std::weak_ptr<kit::AgentRuntime>> runtime) {
   changes.prepare_revert = [fallback = std::move(changes.prepare_revert), runtime](
       kit::ChangePrepareContext context, kit::RevertRequest request) -> kit::Async<kit::PreparedChange> {
@@ -449,7 +449,7 @@ std::optional<kit::RevertRequest> DesignRevertRequest(const kit::SessionSnapshot
   return {};
 }
 
-kit::AgentResult<void> RegisterDesignTools(const std::shared_ptr<kit::AgentRuntime>& runtime, huxerui::File directory) {
+kit::AgentResult<void> RegisterDesignTools(const std::shared_ptr<kit::AgentRuntime>& runtime, File directory) {
   const auto owner = std::weak_ptr<kit::AgentRuntime>(runtime);
   for (const bool redesign : {false, true}) {
     auto action = runtime->RegisterArtifactAction({
@@ -484,7 +484,7 @@ kit::AgentResult<void> RegisterDesignTools(const std::shared_ptr<kit::AgentRunti
         }
         if (!redesign && text.find_first_not_of(" \r\n\t") == std::string::npos)
           co_return Fail<kit::SendInput>(kit::ErrorCode::InvalidArgument, "Enter feedback for the design");
-        if (text.empty()) text = huxerui::UseService<huxerui::Resources>()->GetString(::app::strings::ui_design_redesign);
+        if (text.empty()) text = UseService<Resources>()->GetString(::app::strings::ui_design_redesign);
         co_return Result::Success({.text = std::move(text), .context = {std::move(source)}});
       }});
     if (!action.Succeeded()) return action;
@@ -684,7 +684,7 @@ kit::Async<kit::RunCompletion> RunDesign(kit::RunContext run, kit::RunInput inpu
       co_return Fail<kit::RunCompletion>(kit::ErrorCode::InvalidState, "Design reply is waiting for confirmation");
     }
   }
-  const auto resources = huxerui::UseService<huxerui::Resources>();
+  const auto resources = UseService<Resources>();
   co_return Completion::Success({.summary = resources->GetString(::app::strings::ui_design_ready), .artifacts = {artifact}});
 }
 

@@ -4,9 +4,10 @@
 #include <nlohmann/json.hpp>
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace db = sqlite;
+namespace kit = agentkit;
 namespace {
-namespace db = huxerui::sqlite;
-namespace kit = huxerui::agentkit;
 
 using agentkit_host::storage::RevisionColumn;
 using agentkit_host::storage::StoreError;
@@ -132,7 +133,7 @@ kit::Async<NavigationPreferences> SqliteNavigationStore::EditAsync(kit::Principa
 
 } // namespace
 
-kit::Async<PreviewStores> OpenPreviewStoresAsync(huxerui::File file) {
+kit::Async<PreviewStores> OpenPreviewStoresAsync(File file) {
   auto database = co_await db::Database::OpenAsync(std::move(file), {.create_parent_directories = true});
   if (!database) co_return StoreError<PreviewStores>(database.Error());
   auto schema = co_await database->TransactionAsync(InstallPreviewSchema);

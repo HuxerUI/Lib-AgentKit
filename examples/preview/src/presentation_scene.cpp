@@ -11,6 +11,7 @@
 #include <sstream>
 
 namespace agentkit_preview {
+using namespace huxerui;
 namespace {
 
 const PresentationChart octoverse{
@@ -401,7 +402,7 @@ std::optional<PresentationChart> ReadSuppliedChart(std::string_view text) {
     const auto prefix = source.starts_with(english) ? english : source.starts_with(chinese) ? chinese : std::string_view{};
     if (prefix.empty()) continue;
     const auto url = Trim(source.substr(prefix.size()));
-    const auto uri = huxerui::Uri::Parse(url);
+    const auto uri = Uri::Parse(url);
     if (!uri || uri->Scheme() != "https" || !uri->Authority() || uri->Authority()->empty() ||
         uri->Authority()->find('@') != std::string_view::npos || url.size() > 400) return {};
     chart.source = std::string(*uri->Authority());

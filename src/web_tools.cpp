@@ -593,7 +593,7 @@ Async<WebHttpResponse> ExecuteWebHttp(std::shared_ptr<HttpClient> client, HttpMe
   if (!sent.Succeeded()) {
 #ifdef _WIN32
     if (sent.Error().code == HttpErrorCode::Unsupported) {
-      co_return co_await huxerui::RunWorker(WinHttpFallbackRequest, method, std::move(url),
+      co_return co_await RunWorker(WinHttpFallbackRequest, method, std::move(url),
           std::move(headers), std::move(request_body), timeout, max_bytes, redirect_policy, stop);
     }
 #endif

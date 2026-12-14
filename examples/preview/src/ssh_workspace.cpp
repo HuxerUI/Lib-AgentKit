@@ -17,11 +17,11 @@
 #include <sstream>
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 namespace {
 
-namespace kit = huxerui::agentkit;
 using Json = nlohmann::json;
-using huxerui::File;
 using Execution = kit::AgentResult<kit::ToolExecutionResult>;
 using Prepared = kit::AgentResult<kit::PreparedChange>;
 constexpr std::string_view resource_prefix = "ganwork-ssh/";
@@ -31,8 +31,8 @@ kit::AgentResult<T> Fail(kit::ErrorCode code, std::string message) {
   return kit::AgentResult<T>::Failure({.code = code, .message = std::move(message)});
 }
 
-std::string Label(huxerui::StringResource label) {
-  const auto resources = huxerui::UseService<huxerui::Resources>();
+std::string Label(StringResource label) {
+  const auto resources = UseService<Resources>();
   return resources->GetString(label);
 }
 
@@ -53,7 +53,7 @@ std::optional<kit::ResourceRef> Version(const kit::ResourceId& resource, const s
 struct Tool {
   kit::ToolId id;
   std::string_view operation;
-  huxerui::StringResource label;
+  StringResource label;
   std::string_view description;
   std::string_view schema;
   kit::ToolEffect effect = kit::ToolEffect::Read;
@@ -212,7 +212,7 @@ kit::Async<kit::ToolExecutionResult> Execute(const Tool& tool, const CodeWorkspa
     request["call"] = call.call.value;
     request["baseline"] = binding.baseline;
   }
-  co_return co_await huxerui::RunWorker(Dispatch, std::move(binding), std::move(request), access, revision, context.StopToken());
+  co_return co_await RunWorker(Dispatch, std::move(binding), std::move(request), access, revision, context.StopToken());
 }
 
 } // namespace
@@ -221,7 +221,7 @@ bool IsSshWorkspaceMutation(const kit::ToolId& id) {
   return id == EditSshFile || id == RunSshCommand;
 }
 
-std::optional<huxerui::StringResource> SshWorkspaceToolLabel(const kit::ToolId& id) {
+std::optional<StringResource> SshWorkspaceToolLabel(const kit::ToolId& id) {
   const auto found = std::ranges::find(tools, id, &Tool::id);
   return found == std::end(tools) ? std::nullopt : std::optional{found->label};
 }
@@ -251,7 +251,7 @@ std::vector<std::string> SshHostAliases() {
 }
 
 kit::Async<Json> ReadSshWorkspace(SshWorkspace workspace, Json request, std::stop_token stop) {
-  co_return co_await huxerui::RunWorker([](SshWorkspace remote, Json input, std::stop_token token) {
+  co_return co_await RunWorker([](SshWorkspace remote, Json input, std::stop_token token) {
     return RequestSshWorkspace(remote, std::move(input), token);
   }, std::move(workspace), std::move(request), stop);
 }

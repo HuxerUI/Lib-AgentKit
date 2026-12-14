@@ -12,9 +12,9 @@
 #include <array>
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 namespace {
-
-namespace kit = huxerui::agentkit;
 using kit::JsonValue;
 using Completion = kit::AgentResult<kit::RunCompletion>;
 
@@ -220,7 +220,7 @@ kit::Async<kit::RunCompletion> RunWorkspaceRelease(kit::RunContext run, kit::Goa
 
   const bool show_plan = !checkpoint || checkpoint->schema_version == 2;
   const auto version = show_plan ? 2U : 1U;
-  const auto resources = huxerui::UseService<huxerui::Resources>();
+  const auto resources = UseService<Resources>();
   std::vector<RunPlanStep> progress{
       {resources->GetString(::app::strings::ui_run_plan_release_design), "in_progress"},
       {resources->GetString(::app::strings::ui_run_plan_release_implementation), "pending"},
@@ -337,7 +337,7 @@ kit::Async<kit::VerificationResult> VerifyWorkspaceRelease(std::shared_ptr<kit::
       *implementation->structured != result->at("implementation")) {
     co_return reject("The test report does not match the implemented workspace version");
   }
-  auto current = co_await huxerui::RunWorker(VerifyWorkspaceVersions, huxerui::File(workspace->root.u8string()),
+  auto current = co_await RunWorker(VerifyWorkspaceVersions, File(workspace->root.u8string()),
       *implementation->structured);
   if (!current.Succeeded()) co_return Result::Failure(current.Error());
   auto conversation = co_await runtime->Sessions().OpenAsync(deck->second.session);
@@ -362,7 +362,7 @@ kit::Async<kit::VerificationResult> VerifyWorkspaceRelease(std::shared_ptr<kit::
   if (!image.Succeeded()) co_return Result::Failure(image.Error());
   auto staged = co_await ReadPresentationBytes(runtime, ref);
   if (!staged.Succeeded()) co_return Result::Failure(staged.Error());
-  auto exported = co_await huxerui::RunWorker(VerifyPresentationExport, files, std::move(staged).Value(), export_call->effects.front().resource,
+  auto exported = co_await RunWorker(VerifyPresentationExport, files, std::move(staged).Value(), export_call->effects.front().resource,
       image.Value(), ReleaseSlideCount(request.conditions));
   if (!exported.Succeeded()) co_return Result::Failure(exported.Error());
   co_return Result::Success({kit::VerificationStatus::Passed,

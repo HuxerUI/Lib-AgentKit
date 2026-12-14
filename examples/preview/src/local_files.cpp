@@ -23,12 +23,12 @@
 #endif
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 namespace {
 
-namespace kit = huxerui::agentkit;
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
-using huxerui::File;
 
 enum class Operation { List, Find, Read, MakeDirectory, Create, Edit, Copy, Move, Remove };
 
@@ -36,7 +36,7 @@ struct FileTool {
   Operation operation;
   const char* name;
   const char* description;
-  huxerui::StringResource label;
+  StringResource label;
 };
 
 const std::array tools{
@@ -320,7 +320,7 @@ kit::AgentResult<kit::PreparedChange> Prepare(FileTool tool, const kit::ToolPrep
   const bool new_path = tool.operation == Operation::Create || tool.operation == Operation::MakeDirectory;
   if ((new_path && source.current) || (UsesDestination(tool.operation) && context.readable.back().current))
     return Fail<kit::PreparedChange>(kit::ErrorCode::Conflict, "The destination already exists");
-  auto title = huxerui::UseService<huxerui::Resources>()->GetString(tool.label);
+  auto title = UseService<Resources>()->GetString(tool.label);
   auto change = kit::PreparedChange{.preview = {.title = std::move(title), .summary = source.resource.value},
       .execution_data = DecodeJson(Json{{"access_revision", permissions.revision}, {"source", source.resource.value},
           {"source_version", source.current ? Json(source.current->version) : Json(nullptr)}}), .undo_support = kit::UndoSupport::None};
@@ -508,7 +508,7 @@ bool CanVerifyLocalFileResult(const kit::ToolCallSnapshot& call) {
 
 kit::Async<kit::ToolExecutionResult> VerifyLocalFileResult(kit::ToolCallSnapshot call, std::string evidence) {
   using Result = kit::AgentResult<kit::ToolExecutionResult>;
-  co_return co_await huxerui::RunWorker([](kit::ToolCallSnapshot call, std::string evidence) -> Result {
+  co_return co_await RunWorker([](kit::ToolCallSnapshot call, std::string evidence) -> Result {
     if (!CanVerifyLocalFileResult(call)) return Fail<kit::ToolExecutionResult>(kit::ErrorCode::InvalidArgument, "No local targets to verify");
     std::vector<kit::ResourceEffect> effects;
     std::size_t applied = 0;
@@ -547,11 +547,11 @@ std::shared_ptr<const LocalFilePermissions> LocalFileAccess::Current() const {
   return current_.load();
 }
 
-void LocalFileAccess::SetDirectoryPicker(std::weak_ptr<huxerui::FilePicker> picker) {
+void LocalFileAccess::SetDirectoryPicker(std::weak_ptr<FilePicker> picker) {
   picker_ = std::move(picker);
 }
 
-std::shared_ptr<huxerui::FilePicker> LocalFileAccess::DirectoryPicker() const {
+std::shared_ptr<FilePicker> LocalFileAccess::DirectoryPicker() const {
   return picker_.lock();
 }
 
@@ -601,7 +601,7 @@ bool IsLocalFileTool(const kit::ToolId& id) {
   return id == choose_directory || id == task_directory || FindTool(id) != nullptr;
 }
 
-std::optional<huxerui::StringResource> LocalFileToolLabel(const kit::ToolId& id) {
+std::optional<StringResource> LocalFileToolLabel(const kit::ToolId& id) {
   if (id == choose_directory) return app::strings::ui_local_choose_directory;
   if (id == task_directory) return app::strings::ui_local_task_directory;
   const auto* tool = FindTool(id);
@@ -655,7 +655,7 @@ kit::ArtifactStore WithLocalPages(kit::ArtifactStore store, File pages) {
     if (file) {
       const auto stat = co_await file->StatAsync();
       const auto source = Json::parse(request.storage_handle, nullptr, false);
-      if (stat.Succeeded() && stat->type == huxerui::FileType::File && stat->size <= max_text &&
+      if (stat.Succeeded() && stat->type == FileType::File && stat->size <= max_text &&
           source.is_object() && source.contains("path") && source.at("path").is_string() &&
           source.contains("version") && source.at("version").is_string()) {
         co_return kit::AgentResult<kit::ArtifactPreview>::Success({
@@ -665,13 +665,13 @@ kit::ArtifactStore WithLocalPages(kit::ArtifactStore store, File pages) {
     co_return Fail<kit::ArtifactPreview>(kit::ErrorCode::NotFound, "The saved HTML page is unavailable");
   };
   store.open = [fallback = std::move(store.open), pages](kit::ArtifactResolveRequest request)
-      -> kit::Async<huxerui::AsyncInputStream> {
+      -> kit::Async<AsyncInputStream> {
     if (!IsLocalPageArtifact(request.artifact) && fallback) co_return co_await fallback(std::move(request));
     if (const auto file = PageSnapshot(pages, request.artifact)) {
       auto stream = co_await file->OpenReadAsync();
-      if (stream.Succeeded()) co_return kit::AgentResult<huxerui::AsyncInputStream>::Success(std::move(stream).Value());
+      if (stream.Succeeded()) co_return kit::AgentResult<AsyncInputStream>::Success(std::move(stream).Value());
     }
-    co_return Fail<huxerui::AsyncInputStream>(kit::ErrorCode::NotFound, "The saved HTML page is unavailable");
+    co_return Fail<AsyncInputStream>(kit::ErrorCode::NotFound, "The saved HTML page is unavailable");
   };
   return store;
 }
@@ -748,7 +748,7 @@ kit::AgentResult<void> RegisterLocalFileTools(const std::shared_ptr<kit::AgentRu
           co_return Prepare(tool, context, EncodeJson(request.arguments), *access->Current());
         },
         .execute = [tool, access, pages](kit::ToolContext context, kit::PreparedToolCall call) -> kit::Async<kit::ToolExecutionResult> {
-          co_return co_await huxerui::RunWorker(Execute, tool, std::move(call), context.Resources(), context.StopToken(), access, pages);
+          co_return co_await RunWorker(Execute, tool, std::move(call), context.Resources(), context.StopToken(), access, pages);
         }});
     if (!result.Succeeded()) return result;
   }
@@ -764,7 +764,7 @@ kit::AgentResult<void> RegisterLocalFileTools(const std::shared_ptr<kit::AgentRu
         if (reason.empty() || reason.size() > 1024)
           co_return Fail<kit::PreparedChange>(kit::ErrorCode::InvalidArgument, "Explain which directory is needed");
         co_return kit::AgentResult<kit::PreparedChange>::Success({
-            .preview = {.title = huxerui::UseService<huxerui::Resources>()->GetString(app::strings::ui_local_choose_directory),
+            .preview = {.title = UseService<Resources>()->GetString(app::strings::ui_local_choose_directory),
                         .summary = reason},
             .execution_data = kit::JsonValue{access->Current()->revision},
             .undo_support = kit::UndoSupport::None});
@@ -796,7 +796,7 @@ kit::AgentResult<void> RegisterLocalFileTools(const std::shared_ptr<kit::AgentRu
       .prepare = [](kit::ToolPrepareContext context, kit::ToolRequest) -> kit::Async<kit::PreparedChange> {
         if (!context.actor.run) co_return Fail<kit::PreparedChange>(kit::ErrorCode::InvalidState, "A run is required");
         co_return kit::AgentResult<kit::PreparedChange>::Success({
-            .preview = {.title = huxerui::UseService<huxerui::Resources>()->GetString(app::strings::ui_local_task_directory)},
+            .preview = {.title = UseService<Resources>()->GetString(app::strings::ui_local_task_directory)},
             .execution_data = kit::JsonValue{context.actor.run->value}, .undo_support = kit::UndoSupport::None});
       },
       .execute = [access](kit::ToolContext context, kit::PreparedToolCall call) -> kit::Async<kit::ToolExecutionResult> {

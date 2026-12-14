@@ -26,10 +26,9 @@
 #include <tuple>
 
 namespace agentkit_preview {
-namespace {
-
 using namespace huxerui;
-namespace kit = huxerui::agentkit;
+namespace kit = agentkit;
+namespace {
 using namespace std::chrono_literals;
 constexpr std::string_view full_access_prefix = "preview.full/";
 constexpr std::string_view model_slot_prefix = "preview.profile/";
@@ -906,7 +905,7 @@ View EditModelDialog(DialogContext dialog, ModelChoice current, EditModelProfile
 
 } // namespace
 
-void ShowAddModel(const huxerui::DialogHandle& dialog, AddModelProfile add_model,
+void ShowAddModel(const DialogHandle& dialog, AddModelProfile add_model,
     std::function<void(kit::ModelProviderRef)> added) {
   ShowPreviewDialog(dialog, DialogFactory{[add_model = std::move(add_model), added = std::move(added)](DialogContext context) {
     return AddModelDialog(std::move(context), add_model, added);

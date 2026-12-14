@@ -4,11 +4,9 @@
 #include <algorithm>
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 namespace {
-
-namespace kit = huxerui::agentkit;
-using huxerui::File;
-using huxerui::AsyncInputStream;
 constexpr std::string_view prefix = "workspace-evidence:";
 constexpr std::string_view screenshot_prefix = "workspace-screenshot:";
 constexpr std::size_t max_screenshot_bytes = 8 * 1024 * 1024;
@@ -56,12 +54,12 @@ bool HasCompletePngData(std::span<const std::byte> bytes) {
 
 } // namespace
 
-kit::AgentResult<huxerui::ImageAsset> DecodeVerificationScreenshot(huxerui::Bytes bytes) {
-  using Result = kit::AgentResult<huxerui::ImageAsset>;
+kit::AgentResult<ImageAsset> DecodeVerificationScreenshot(Bytes bytes) {
+  using Result = kit::AgentResult<ImageAsset>;
   if (bytes.size() <= max_screenshot_bytes && HasCompletePngData(bytes)) {
     try {
-      auto image = huxerui::ImageAsset::FromEncoded(std::move(bytes));
-      if (image.Format() == huxerui::ImageFormat::Png && image.PixelWidth() && image.PixelHeight() &&
+      auto image = ImageAsset::FromEncoded(std::move(bytes));
+      if (image.Format() == ImageFormat::Png && image.PixelWidth() && image.PixelHeight() &&
           image.PixelWidth() <= 4096 && image.PixelHeight() <= 4096) {
         return Result::Success(std::move(image));
       }
@@ -100,7 +98,7 @@ kit::AgentResult<kit::ArtifactDraft> StageVerificationScreenshot(const File& dir
   auto image = DecodeVerificationScreenshot(std::move(bytes).Value());
   if (!image.Succeeded()) return Result::Failure(image.Error());
   auto dest = directory.Child(call.value + ".png");
-  auto output = dest.OpenRandomAccess(huxerui::FileAccessMode::WriteOnly, huxerui::FileOpenMode::CreateNew);
+  auto output = dest.OpenRandomAccess(FileAccessMode::WriteOnly, FileOpenMode::CreateNew);
   if (!output.Succeeded()) return Missing<kit::ArtifactDraft>("The screenshot could not be staged for this test call");
   const auto payload = image->EncodedBytes();
   const auto written = output->WriteAt(0, payload);
@@ -114,17 +112,17 @@ kit::AgentResult<kit::ArtifactDraft> StageVerificationScreenshot(const File& dir
       .storage_handle = call.value, .size_bytes = payload.size()});
 }
 
-kit::Async<huxerui::ImageAsset> LoadVerificationScreenshot(
+kit::Async<ImageAsset> LoadVerificationScreenshot(
     std::shared_ptr<kit::AgentRuntime> runtime, kit::ArtifactRef ref) {
-  if (!runtime || !IsVerificationScreenshot(ref)) co_return Missing<huxerui::ImageAsset>();
+  if (!runtime || !IsVerificationScreenshot(ref)) co_return Missing<ImageAsset>();
   auto opened = co_await runtime->Artifacts().OpenAsync(std::move(ref));
-  if (!opened.Succeeded()) co_return kit::AgentResult<huxerui::ImageAsset>::Failure(opened.Error());
+  if (!opened.Succeeded()) co_return kit::AgentResult<ImageAsset>::Failure(opened.Error());
   auto stream = std::move(opened).Value();
-  huxerui::Bytes contents;
+  Bytes contents;
   while (true) {
     auto chunk = co_await stream.ReadAsync(64 * 1024);
     if (!chunk.Succeeded() || chunk->size() > max_screenshot_bytes - contents.size()) {
-      co_return Missing<huxerui::ImageAsset>("The implementation screenshot could not be read");
+      co_return Missing<ImageAsset>("The implementation screenshot could not be read");
     }
     if (chunk->empty()) break;
     contents.insert(contents.end(), chunk->begin(), chunk->end());

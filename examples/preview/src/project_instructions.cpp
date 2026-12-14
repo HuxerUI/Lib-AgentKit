@@ -9,9 +9,9 @@
 #include <set>
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 namespace {
-
-namespace kit = huxerui::agentkit;
 namespace fs = std::filesystem;
 using Sources = std::vector<kit::SourceSlice>;
 
@@ -146,7 +146,7 @@ kit::Async<Rules> ReadProjectRules(CodeWorkspace workspace, std::vector<std::str
   }
 #endif
   if (workspace.root.empty()) co_return RuleResult::Success({});
-  co_return co_await huxerui::RunWorker(ReadLocalRules, std::move(workspace), std::move(paths), discover, stop);
+  co_return co_await RunWorker(ReadLocalRules, std::move(workspace), std::move(paths), discover, stop);
 }
 
 std::optional<std::string> RulePath(const CodeWorkspace& workspace, const kit::ResourceRef& source) {

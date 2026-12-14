@@ -7,16 +7,17 @@
 #include <array>
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 namespace {
-namespace kit = huxerui::agentkit;
 
 constexpr std::size_t max_response = 12 * 1024 * 1024;
 constexpr std::size_t max_error_bytes = 4 * 1024;
 
-huxerui::Bytes DecodeImage(std::string_view encoded) {
+Bytes DecodeImage(std::string_view encoded) {
   constexpr std::string_view alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   if (encoded.empty() || encoded.size() % 4 != 0) throw std::invalid_argument("Invalid image encoding");
-  huxerui::Bytes bytes;
+  Bytes bytes;
   bytes.reserve(encoded.size() / 4 * 3);
   unsigned buffer = 0;
   int bits = 0;
@@ -60,9 +61,9 @@ std::string ExtractErrorDetail(std::string_view body) {
   return message;
 }
 
-huxerui::Task<std::optional<huxerui::Bytes>> ReadBoundedBody(
-    huxerui::HttpResponse& response, std::size_t limit, std::stop_token stop) {
-  huxerui::Bytes bytes;
+Task<std::optional<Bytes>> ReadBoundedBody(
+    HttpResponse& response, std::size_t limit, std::stop_token stop) {
+  Bytes bytes;
   while (!stop.stop_requested()) {
     auto chunk = co_await response.Body().ReadAsync(std::min<std::size_t>(64 * 1024, limit - bytes.size() + 1));
     if (!chunk.Succeeded()) co_return std::nullopt;
@@ -73,8 +74,8 @@ huxerui::Task<std::optional<huxerui::Bytes>> ReadBoundedBody(
   co_return std::nullopt;
 }
 
-huxerui::ImageAsset ValidateDecodedImage(huxerui::Bytes raw) {
-  auto image = huxerui::ImageAsset::FromEncoded(std::move(raw));
+ImageAsset ValidateDecodedImage(Bytes raw) {
+  auto image = ImageAsset::FromEncoded(std::move(raw));
   if (!image.PixelWidth() || !image.PixelHeight() || image.PixelWidth() > 4096 || image.PixelHeight() > 4096 ||
       (image.MimeType() != "image/png" && image.MimeType() != "image/jpeg"))
     throw std::invalid_argument("Invalid image dimensions or format");
@@ -83,15 +84,15 @@ huxerui::ImageAsset ValidateDecodedImage(huxerui::Bytes raw) {
 
 } // namespace
 
-kit::Async<huxerui::ImageAsset> GeneratePresentationImage(const PresentationImageModel& model,
+kit::Async<ImageAsset> GeneratePresentationImage(const PresentationImageModel& model,
     std::string prompt, bool portrait, std::stop_token stop) {
-  using Result = kit::AgentResult<huxerui::ImageAsset>;
+  using Result = kit::AgentResult<ImageAsset>;
   const auto failed = [](kit::ErrorCode code, std::string message) {
     return Result::Failure({.code = code, .message = std::move(message)});
   };
   if (stop.stop_requested())
     co_return failed(kit::ErrorCode::AlreadyClosed, "Presentation illustration cancelled");
-  huxerui::HttpClient http;
+  HttpClient http;
   auto url = model.base_url;
   while (url.ends_with('/')) url.pop_back();
 
@@ -113,11 +114,11 @@ kit::Async<huxerui::ImageAsset> GeneratePresentationImage(const PresentationImag
   for (std::size_t attempt = 0; attempt < attempts.size(); ++attempt) {
     if (stop.stop_requested())
       co_return failed(kit::ErrorCode::AlreadyClosed, "Presentation illustration cancelled");
-    huxerui::HttpRequest request{
+    HttpRequest request{
         .url = url + "/images/generations",
-        .method = huxerui::HttpMethod::Post,
+        .method = HttpMethod::Post,
         .headers = {{"Content-Type", "application/json"}},
-        .body = huxerui::HttpBody(attempts[attempt]->dump()),
+        .body = HttpBody(attempts[attempt]->dump()),
         .timeout = std::chrono::minutes(3),
         .max_response_bytes = max_response};
     if (!model.api_key.empty()) request.headers.push_back({"Authorization", "Bearer " + model.api_key});

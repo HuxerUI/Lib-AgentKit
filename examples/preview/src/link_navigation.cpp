@@ -13,12 +13,13 @@
 #endif
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 namespace {
-namespace kit = huxerui::agentkit;
 
 #if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__)) || defined(__EMSCRIPTEN__)
-std::optional<huxerui::Uri> WebLink(std::string_view destination) {
-  auto uri = huxerui::Uri::Parse(destination);
+std::optional<Uri> WebLink(std::string_view destination) {
+  auto uri = Uri::Parse(destination);
   if (!uri) return {};
   const auto authority = uri->Authority();
   if (!authority || authority->empty() || authority->starts_with(':') ||
@@ -80,7 +81,7 @@ bool CanOpenLocalPages() {
 #endif
 }
 
-bool OpenLocalPage(const huxerui::File& file) {
+bool OpenLocalPage(const File& file) {
 #if defined(_WIN32)
   namespace fs = std::filesystem;
   const auto path = fs::u8path(file.Path());

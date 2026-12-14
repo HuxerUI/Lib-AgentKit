@@ -26,9 +26,9 @@ extern char** environ;
 #endif
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 namespace {
-
-namespace kit = huxerui::agentkit;
 using namespace std::chrono_literals;
 
 kit::AgentResult<int> Failed(kit::ErrorCode code, std::string message) {
@@ -176,12 +176,12 @@ std::string Utf8(const std::filesystem::path& path) {
 
 } // namespace
 
-kit::AgentResult<GitResult> RunGit(huxerui::File scratch, std::filesystem::path directory,
+kit::AgentResult<GitResult> RunGit(File scratch, std::filesystem::path directory,
     std::vector<std::string> arguments) {
   using Result = kit::AgentResult<GitResult>;
   const auto output = scratch.Child(kit::NewCommandId().value + ".git-output");
   struct Capture {
-    huxerui::File file;
+    File file;
     ~Capture() { static_cast<void>(file.Delete()); }
   } capture{output};
   arguments.insert(arguments.begin(), {"-C", Utf8(directory), "-c", "core.fsmonitor=false",

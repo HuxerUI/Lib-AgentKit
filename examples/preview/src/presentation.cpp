@@ -12,10 +12,12 @@
 #include <stdexcept>
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
+namespace packages = archive;
 namespace {
-namespace kit = huxerui::agentkit;
 using kit::JsonValue;
-using archive = huxerui::archive::ArchiveWriter;
+using ArchiveWriter = packages::ArchiveWriter;
 
 constexpr std::string_view presentation_ns = "http://schemas.openxmlformats.org/presentationml/2006/main";
 constexpr std::string_view drawing_ns = "http://schemas.openxmlformats.org/drawingml/2006/main";
@@ -210,7 +212,7 @@ std::string Shape(int id, const char* name, int x, int y, int w, int h, std::str
           "<a:normAutofit/></a:bodyPr><a:lstStyle/>" + std::move(text) + "</p:txBody>") + "</p:sp>";
 }
 
-std::string Screenshot(const huxerui::ImageAsset& image) {
+std::string Screenshot(const ImageAsset& image) {
   constexpr int width = 6390000;
   constexpr int height = 3970000;
   const auto scale = std::min(static_cast<double>(width) / image.PixelWidth(),
@@ -275,7 +277,7 @@ std::string Diagram(const SlideOutline& slide, SlideLayout layout) {
   return shapes;
 }
 
-std::string Slide(const PresentationOutline& outline, std::size_t page, const huxerui::ImageAsset* screenshot) {
+std::string Slide(const PresentationOutline& outline, std::size_t page, const ImageAsset* screenshot) {
   const auto& slide = outline.slides[page];
   const auto layout = ResolveSlideLayout(outline, page, screenshot != nullptr);
   const bool cover = layout == SlideLayout::Cover;
@@ -343,7 +345,7 @@ std::string Theme(const PresentationPalette& p) {
       "<a:bgFillStyleLst>" + fill + fill + fill + "</a:bgFillStyleLst></a:fmtScheme></a:themeElements></a:theme>";
 }
 
-void AddPart(archive& writer, std::string_view path, std::string content) {
+void AddPart(ArchiveWriter& writer, std::string_view path, std::string content) {
   constexpr std::string_view declaration = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>";
   content.insert(0, declaration);
   auto result = writer.AddEntry(path, std::as_bytes(std::span(content)));
@@ -352,7 +354,7 @@ void AddPart(archive& writer, std::string_view path, std::string content) {
 
 constexpr int emu_per_unit = PresentationWidth / 1280;
 
-std::string Illustration(const SlideRect& rect, const huxerui::ImageAsset& image) {
+std::string Illustration(const SlideRect& rect, const ImageAsset& image) {
   const auto image_ratio = static_cast<double>(image.PixelWidth()) / image.PixelHeight();
   const auto frame_ratio = static_cast<double>(rect.width) / rect.height;
   const auto x_crop = std::to_string(static_cast<int>(50000 * std::max(0.0, 1 - frame_ratio / image_ratio)));
@@ -420,7 +422,7 @@ std::string TableFrame(const SlideRect& rect, const SlideTable& table, const Pre
 }
 
 std::string SceneSlide(const PresentationOutline& outline, std::size_t page,
-    const huxerui::ImageAsset* image, const huxerui::ImageAsset* screenshot) {
+    const ImageAsset* image, const ImageAsset* screenshot) {
   const auto& slide = outline.slides[page];
   const auto layout = ResolveSlideLayout(outline, page, screenshot != nullptr);
   const auto scene = ComposeSlide(outline, page, screenshot != nullptr);
@@ -474,14 +476,14 @@ std::string Number(double value) {
   return {buffer, end};
 }
 
-void AddChart(archive& writer, const huxerui::File& destination, std::string index,
+void AddChart(ArchiveWriter& writer, const File& destination, std::string index,
     const PresentationChart& chart, const PresentationPalette& palette) {
   const auto scratch = destination.Parent()->Child("chart-" + kit::NewCommandId().value + ".xlsx");
   struct RemoveFile {
-    const huxerui::File& file;
+    const File& file;
     ~RemoveFile() { static_cast<void>(file.Delete()); }
   } cleanup{scratch};
-  auto workbook = archive::Create(scratch, huxerui::archive::ArchiveFormat::Zip);
+  auto workbook = ArchiveWriter::Create(scratch, packages::ArchiveFormat::Zip);
   if (!workbook.Succeeded()) throw std::runtime_error(workbook.Error().message);
   auto& book = workbook.Value();
   const std::string sheet_type = "application/vnd.openxmlformats-officedocument.spreadsheetml.";
@@ -581,9 +583,9 @@ void AddChart(archive& writer, const huxerui::File& destination, std::string ind
       "<c:externalData r:id=\"rId1\"><c:autoUpdate val=\"0\"/></c:externalData></c:chartSpace>");
 }
 
-void AddPresentation(archive& writer, const PresentationOutline& outline,
-    const std::optional<huxerui::ImageAsset>& screenshot, const huxerui::File& destination,
-    const std::map<std::size_t, huxerui::ImageAsset>& illustrations) {
+void AddPresentation(ArchiveWriter& writer, const PresentationOutline& outline,
+    const std::optional<ImageAsset>& screenshot, const File& destination,
+    const std::map<std::size_t, ImageAsset>& illustrations) {
   std::string types = "<Types" + Namespace("", content_type_ns) + ">"
       "<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>"
       "<Default Extension=\"xml\" ContentType=\"application/xml\"/>";
@@ -958,9 +960,9 @@ kit::AgentResult<PresentationOutline> ReadPackedPresentationPlan(std::span<const
   }
 }
 
-kit::AgentResult<void> CreatePptx(const PresentationOutline& outline, const huxerui::File& destination,
-    const std::optional<huxerui::ImageAsset>& screenshot,
-    const std::map<std::size_t, huxerui::ImageAsset>& illustrations) {
+kit::AgentResult<void> CreatePptx(const PresentationOutline& outline, const File& destination,
+    const std::optional<ImageAsset>& screenshot,
+    const std::map<std::size_t, ImageAsset>& illustrations) {
   try {
     Validate(outline);
     for (std::size_t i = 0; i < outline.slides.size(); ++i) {
@@ -983,10 +985,10 @@ kit::AgentResult<void> CreatePptx(const PresentationOutline& outline, const huxe
   } catch (const InvalidOutline& error) {
     return Fail<void>(kit::ErrorCode::InvalidArgument, error.what());
   }
-  auto opened = archive::Create(destination, huxerui::archive::ArchiveFormat::Zip);
+  auto opened = ArchiveWriter::Create(destination, packages::ArchiveFormat::Zip);
   if (!opened.Succeeded()) {
     const auto& error = opened.Error();
-    const auto code = error.io_error && error.io_error->code == huxerui::IoErrorCode::AlreadyExists
+    const auto code = error.io_error && error.io_error->code == IoErrorCode::AlreadyExists
         ? kit::ErrorCode::Conflict : kit::ErrorCode::ProviderFailure;
     return Fail<void>(code, error.message);
   }
@@ -1002,9 +1004,9 @@ kit::AgentResult<void> CreatePptx(const PresentationOutline& outline, const huxe
   }
 }
 
-kit::AgentResult<void> ReworkPptxText(const huxerui::File& source, const std::optional<huxerui::File>& destination,
+kit::AgentResult<void> ReworkPptxText(const File& source, const std::optional<File>& destination,
                                     const std::vector<PptxTextChange>& changes, std::stop_token stop) {
-  namespace packages = huxerui::archive;
+  namespace packages = archive;
   auto reader = packages::ArchiveReader::Open(source, {.max_entries = 256, .max_output_bytes = 32 << 20});
   if (!reader.Succeeded()) return Fail<void>(kit::ErrorCode::NotFound, "The staged PowerPoint package is unavailable");
   std::map<std::string, std::map<std::string, std::string>> by_entry;
@@ -1098,7 +1100,7 @@ kit::AgentResult<void> ReworkPptxText(const huxerui::File& source, const std::op
   }
   auto entries = reader->ListEntries();
   if (!entries.Succeeded()) return Fail<void>(kit::ErrorCode::InvalidState, "The presentation package could not be listed");
-  auto opened = archive::Create(*destination, packages::ArchiveFormat::Zip);
+  auto opened = ArchiveWriter::Create(*destination, packages::ArchiveFormat::Zip);
   if (!opened.Succeeded()) return Fail<void>(kit::ErrorCode::Conflict, "Could not create a new staged presentation version");
   const auto copy = [&]() -> kit::AgentResult<void> {
     auto writer = std::move(opened).Value();

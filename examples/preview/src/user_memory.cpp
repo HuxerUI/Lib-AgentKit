@@ -11,9 +11,9 @@
 #include <sstream>
 
 namespace agentkit_preview {
+using namespace huxerui;
+namespace kit = agentkit;
 namespace {
-
-namespace kit = huxerui::agentkit;
 using Json = nlohmann::json;
 using kit::JsonValue;
 
@@ -163,7 +163,7 @@ MemoryCategory ParseMemoryCategory(std::string_view text) noexcept {
   return MemoryCategory::Preference;
 }
 
-UserMemoryStore::UserMemoryStore(huxerui::File file) : file_(std::move(file)) {}
+UserMemoryStore::UserMemoryStore(File file) : file_(std::move(file)) {}
 
 void UserMemoryStore::SetOnChanged(std::function<void()> callback) {
   std::scoped_lock lock(mutex_);
@@ -182,7 +182,7 @@ void UserMemoryStore::NotifyChanged() const {
 kit::AgentResult<void> UserMemoryStore::LoadSync() {
   auto stat = file_.Stat();
   if (!stat.Succeeded()) {
-    if (stat.Error().code == huxerui::IoErrorCode::NotFound) return kit::AgentResult<void>::Success();
+    if (stat.Error().code == IoErrorCode::NotFound) return kit::AgentResult<void>::Success();
     return Fail<void>(kit::ErrorCode::PersistenceFailure, "Could not inspect memory store.");
   }
   auto text = file_.ReadString();
@@ -205,7 +205,7 @@ kit::AgentResult<void> UserMemoryStore::LoadSync() {
 kit::Async<void> UserMemoryStore::LoadAsync() {
   auto stat = co_await file_.StatAsync();
   if (!stat.Succeeded()) {
-    if (stat.Error().code == huxerui::IoErrorCode::NotFound) co_return kit::AgentResult<void>::Success();
+    if (stat.Error().code == IoErrorCode::NotFound) co_return kit::AgentResult<void>::Success();
     co_return Fail<void>(kit::ErrorCode::PersistenceFailure, "Could not inspect memory store.");
   }
   auto text = co_await file_.ReadStringAsync();
