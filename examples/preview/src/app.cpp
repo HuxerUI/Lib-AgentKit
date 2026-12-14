@@ -532,9 +532,10 @@ View ToolReconciliationDialog(DialogContext dialog, std::shared_ptr<kit::AgentRu
 [[huxerui::composable]]
 View VerifyToolOutcome(std::shared_ptr<kit::AgentRuntime> runtime, kit::SessionId session,
     kit::ToolCallSnapshot call, std::string details) {
-  const auto dialogs = UseDialog();
+  const auto dialogs = agentkit_preview::UseOptionalPreviewDialogs();
   return Button(::app::strings::ui_verify_tool_outcome).OnClick([dialogs, runtime, session, call, details] {
-    agentkit_preview::ShowPreviewDialog(dialogs, DialogFactory{[runtime, session, call, details](DialogContext dialog) {
+    if (!dialogs) return;
+    agentkit_preview::ShowPreviewDialog(*dialogs, DialogFactory{[runtime, session, call, details](DialogContext dialog) {
       return ToolReconciliationDialog(dialog, runtime, session, call, details);
     }});
   }).Key("verify-tool-outcome");
@@ -2796,8 +2797,10 @@ View DetachedArtifactReview(std::shared_ptr<kit::Conversation> conversation, std
                             std::optional<State<kit::AgentChatDraftSources>> draft_sources) {
   const auto pages = UseState(std::move(initial_pages));
   const auto picker = agentkit_preview::UseOptionalPreviewFilePicker();
+  const auto dialogs = agentkit_preview::UseOptionalPreviewDialogs();
   const auto window_services = UseState(agentkit_preview::PreviewWindowServices{
       .file_picker = picker,
+      .dialogs = dialogs,
   });
   kit::AgentChatOptions options{
       .composer = {.sources = draft_sources},
@@ -3252,6 +3255,8 @@ View PreviewShell() {
   const auto window_services = UseState(agentkit_preview::PreviewWindowServices{
       .file_picker = picker,
       .temporary_directory = service->temp_dir,
+      .dialogs = std::make_shared<const DialogHandle>(dialogs),
+      .toast = std::make_shared<const ToastHandle>(toast),
   });
   const auto viewport_class = UseViewportClass();
   const bool compact = viewport_class == ViewportClass::Compact;
@@ -5283,6 +5288,25 @@ std::shared_ptr<FilePicker> UseOptionalPreviewFilePicker() {
     return UseService<FilePicker>();
   } catch (const std::logic_error&) {
     return {};
+  }
+}
+
+std::shared_ptr<const DialogHandle> UseOptionalPreviewDialogs() {
+  if (auto dialogs = UseEnvironment<PreviewWindowServices>().dialogs) return dialogs;
+  try {
+    return std::make_shared<const DialogHandle>(UseDialog());
+  } catch (const std::logic_error&) {
+    return {};
+  }
+}
+
+TextMeasurer* UseOptionalPreviewTextMeasurer(State<std::shared_ptr<std::shared_ptr<TextMeasurer>>> fallback) {
+  try {
+    return &UseTextMeasurer();
+  } catch (const std::logic_error&) {
+    auto& cached = *fallback.Get();
+    if (!cached) cached = std::shared_ptr<TextMeasurer>(TextMeasurer::Create());
+    return cached.get();
   }
 }
 

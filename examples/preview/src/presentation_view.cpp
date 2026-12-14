@@ -649,7 +649,10 @@ void PaintSlideScene(PaintContext& context, Size size, const SlideScene& scene,
 View ExportSlideSurface(PresentationOutline outline, std::size_t page_index,
     std::optional<ImageAsset> illustration, std::optional<ImageAsset> screenshot) {
   const bool has_screenshot = screenshot.has_value();
-  const auto scene = FitSlideText(ComposeSlide(outline, page_index, has_screenshot), UseTextMeasurer());
+  const auto fallback_measurer = UseState(std::make_shared<std::shared_ptr<TextMeasurer>>());
+  const auto composed = ComposeSlide(outline, page_index, has_screenshot);
+  auto* measurer = UseOptionalPreviewTextMeasurer(fallback_measurer);
+  const auto scene = measurer ? FitSlideText(composed, *measurer) : composed;
   const auto* chart = ChartFor(outline, outline.slides[page_index]);
   const auto palette = ResolveDeckPalette(outline, false);
   auto asset = illustration ? std::make_shared<const ImageAsset>(std::move(*illustration)) : std::shared_ptr<const ImageAsset>{};
@@ -666,7 +669,9 @@ View VisualPresentationSlide(SlideScene scene, std::optional<PresentationChart> 
     std::string surface_key = "presentation-slide",
     PresentationPalette palette = ResolvePresentationPalette(std::nullopt, false)) {
   const auto tasks = UseTaskScope();
-  const auto fitted_scene = FitSlideText(scene, UseTextMeasurer());
+  const auto fallback_measurer = UseState(std::make_shared<std::shared_ptr<TextMeasurer>>());
+  auto* measurer = UseOptionalPreviewTextMeasurer(fallback_measurer);
+  const auto fitted_scene = measurer ? FitSlideText(scene, *measurer) : scene;
   const auto temporary = PictureReviewDirectory(UseApplication());
   const auto image = UseState(std::shared_ptr<const ImageAsset>{});
   const auto failed = UseState(false);
@@ -1450,7 +1455,7 @@ View StagedPresentationReview(PresentationOutline outline, std::optional<std::si
                               State<PresentationReviewPages> pages, std::shared_ptr<CodeWorkspaces> workspaces) {
   const auto tasks = UseTaskScope();
   const auto application = UseApplication();
-  const auto picker = UseService<FilePicker>();
+  const auto picker = UseOptionalPreviewFilePicker();
   const auto theme = UseTheme();
   const auto selection = UseState(std::optional<kit::SourceSlice>{});
   const auto revising = UseState(false);
@@ -1459,7 +1464,7 @@ View StagedPresentationReview(PresentationOutline outline, std::optional<std::si
   const auto export_busy = UseState(false);
   const auto export_status = UseState(std::string{});
   const auto export_error = UseState(std::string{});
-  const auto dialogs = UseDialog();
+  const auto dialogs = UseOptionalPreviewDialogs();
   const auto version = std::pair{artifact.id, artifact.version};
   const auto& saved = pages.Get();
   const auto page = saved.find(version);
@@ -1571,7 +1576,8 @@ View StagedPresentationReview(PresentationOutline outline, std::optional<std::si
   if (owns_deck) {
     actions.push_back(ProvideEnvironment(navigation,
         Button(::app::strings::ui_replace_report_on_slide).OnClick([dialogs, runtime, conversation, artifact, part, index, workspaces] {
-      ShowPreviewDialog(dialogs, DialogFactory{[runtime, conversation, artifact, part, index, workspaces](DialogContext dialog) {
+      if (!dialogs) return;
+      ShowPreviewDialog(*dialogs, DialogFactory{[runtime, conversation, artifact, part, index, workspaces](DialogContext dialog) {
         return ReportReworkDialog(dialog, runtime, conversation, artifact, part, index + 1, workspaces);
       }});
     })));
@@ -1592,7 +1598,8 @@ View StagedPresentationReview(PresentationOutline outline, std::optional<std::si
         }).With(Enabled(!mutating.Get() && !run_active)).Key("presentation-review-revise")));
     actions.push_back(ProvideEnvironment(PreviewSecondaryButton(UseEnvironment<ButtonStyle>(), colors),
         Button(::app::strings::ui_export_powerpoint).OnClick([dialogs, conversation, artifact, deck_title = outline.title] {
-      ShowPreviewDialog(dialogs, DialogFactory{[conversation, artifact, deck_title](DialogContext dialog) {
+      if (!dialogs) return;
+      ShowPreviewDialog(*dialogs, DialogFactory{[conversation, artifact, deck_title](DialogContext dialog) {
         return StagedExportDialog(dialog, conversation, artifact, deck_title);
       }});
     })));
@@ -2115,7 +2122,7 @@ Task<void> PickPresentationReport(std::shared_ptr<FilePicker> picker, std::share
 [[huxerui::composable]]
 View ImportReportControl(std::shared_ptr<kit::AgentRuntime> runtime, kit::ProjectId project,
     std::function<void(ImportedPresentationReport)> imported) {
-  const auto picker = UseService<FilePicker>();
+  const auto picker = UseOptionalPreviewFilePicker();
   const auto tasks = UseTaskScope();
   const auto busy = UseState(false);
   const auto error = UseState(std::string{});
@@ -2203,13 +2210,13 @@ static View BrowserReportDialog(DialogContext dialog, std::shared_ptr<kit::Agent
 [[huxerui::composable]]
 View BrowserWorkspaceReportControl(std::shared_ptr<kit::AgentRuntime> runtime, kit::ProjectId project, File store,
     kit::WorkspaceId workspace, std::string folder, std::function<void(ImportedPresentationReport)> imported) {
-  const auto dialogs = UseDialog();
+  const auto dialogs = UseOptionalPreviewDialogs();
   const auto tasks = UseTaskScope();
   const auto busy = UseState(false);
   const auto error = UseState(std::string{});
   std::vector<View> body{Button(::app::strings::ui_choose_report_from_folder).OnClick(
       [dialogs, tasks, runtime, project, store, workspace, folder, imported, busy, error] {
-        if (busy.Get()) return;
+        if (busy.Get() || !dialogs) return;
         busy = true;
         error = "";
         tasks.Launch([dialogs, runtime, project, store, workspace, folder, imported, busy, error]() -> Task<void> {
@@ -2225,7 +2232,7 @@ View BrowserWorkspaceReportControl(std::shared_ptr<kit::AgentRuntime> runtime, k
             error = listed.Error().message;
             co_return;
           }
-          ShowPreviewDialog(dialogs, DialogFactory{[runtime, project, store, workspace, folder, imported,
+          ShowPreviewDialog(*dialogs, DialogFactory{[runtime, project, store, workspace, folder, imported,
                                       initial = std::move(listed).Value()](DialogContext dialog) {
             return BrowserReportDialog(dialog, runtime, project, store, workspace, folder, initial, imported);
           }});
@@ -2256,7 +2263,7 @@ View InlinePresentation(kit::SessionId session_id, kit::ArtifactRef artifact, st
     std::shared_ptr<kit::AgentRuntime> runtime, kit::Revision access, State<PresentationReviewPages> pages,
     OpenPresentationLocation open) {
   const auto tasks = UseTaskScope();
-  const auto dialogs = UseDialog();
+  const auto dialogs = UseOptionalPreviewDialogs();
   const auto theme = UseTheme();
   const auto preview = UseState(std::shared_ptr<const kit::ArtifactPreview>{});
   const auto error = UseState(std::string{});
@@ -2358,7 +2365,8 @@ View InlinePresentation(kit::SessionId session_id, kit::ArtifactRef artifact, st
             .OnClick([revising] { revising = !revising.Get(); }).Key("presentation-inline-revise")),
         ProvideEnvironment(PreviewSecondaryButton(buttons, colors), Button(::app::strings::ui_ppt_export_pptx)
             .OnClick([dialogs, conversation, artifact, deck_title = outline->title] {
-              ShowPreviewDialog(dialogs, DialogFactory{[conversation, artifact, deck_title](DialogContext dialog) {
+              if (!dialogs) return;
+              ShowPreviewDialog(*dialogs, DialogFactory{[conversation, artifact, deck_title](DialogContext dialog) {
                 return StagedExportDialog(dialog, conversation, artifact, deck_title);
               }});
             }).Key("presentation-inline-export")),

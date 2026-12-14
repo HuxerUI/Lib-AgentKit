@@ -7,6 +7,7 @@
 #include <cmath>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 
 namespace agentkit_preview {
 
@@ -388,11 +389,16 @@ inline huxerui::View PreviewControlsTheme(huxerui::View content) {
 struct PreviewWindowServices {
   std::shared_ptr<huxerui::FilePicker> file_picker;
   std::optional<huxerui::File> temporary_directory;
+  std::shared_ptr<const huxerui::DialogHandle> dialogs;
+  std::shared_ptr<const huxerui::ToastHandle> toast;
 
   static PreviewWindowServices Default() { return {}; }
   bool operator==(const PreviewWindowServices&) const = default;
 };
 
 std::shared_ptr<huxerui::FilePicker> UseOptionalPreviewFilePicker();
+std::shared_ptr<const huxerui::DialogHandle> UseOptionalPreviewDialogs();
+huxerui::TextMeasurer* UseOptionalPreviewTextMeasurer(
+    huxerui::State<std::shared_ptr<std::shared_ptr<huxerui::TextMeasurer>>> fallback);
 
 } // namespace agentkit_preview

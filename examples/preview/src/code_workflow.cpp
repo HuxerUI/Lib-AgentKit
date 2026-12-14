@@ -19,10 +19,9 @@
 #include <sstream>
 
 namespace agentkit_preview {
-namespace {
-
 using namespace huxerui;
-namespace kit = huxerui::agentkit;
+namespace kit = agentkit;
+namespace {
 using kit::JsonValue;
 using Completion = kit::AgentResult<kit::RunCompletion>;
 constexpr std::string_view scope_form = "preview.code.scope";
@@ -66,7 +65,7 @@ struct ScopeDraft {
 
 [[huxerui::composable]]
 View CodeEditorDialog(DialogContext dialog, CodeWorkspace workspace, std::string initial_path, std::string source_version) {
-  namespace ce = huxerui::codeeditor;
+  namespace ce = codeeditor;
   const auto controller = ce::UseCodeEditor();
   const auto path = UseState(TextEditingValue::FromText(initial_path));
   const auto file = UseState(std::shared_ptr<CodeEditorFile>{});
@@ -140,7 +139,7 @@ View ScopeView(const kit::InteractionSnapshot& request, std::shared_ptr<kit::Con
                State<ScopeDraft> state, TaskScope tasks, std::optional<CodeWorkspace> workspace) {
   auto current = state->interaction == request.id ? state.Get() :
       ScopeDraft{.interaction = request.id, .text = TextEditingValue::FromText({})};
-  const auto picker = UseService<FilePicker>();
+  const auto picker = UseOptionalPreviewFilePicker();
   const auto colors = UseTheme().colors;
   const auto outside = UseString(::app::strings::ui_choose_files_inside_the_workspace);
   auto submit = [state, tasks, session, current, version = request.version]() mutable {
@@ -719,7 +718,7 @@ struct CodeDiffText {
     }
   }
 
-  std::optional<std::size_t> ByteOffset(huxerui::codeeditor::TextPosition position) const {
+  std::optional<std::size_t> ByteOffset(codeeditor::TextPosition position) const {
     if (position.line >= lines.size()) return {};
     const auto& row = lines[position.line];
     auto offset = row.start;
@@ -746,7 +745,7 @@ struct CodeDiffText {
 static View SelectableCodeDiff(std::shared_ptr<kit::Conversation> conversation, kit::ArtifactRef artifact,
     kit::PartId part, std::shared_ptr<const CodeDiffText> diff, std::optional<State<kit::AgentChatDraftSources>> draft,
     std::optional<float> viewport_height) {
-  namespace ce = huxerui::codeeditor;
+  namespace ce = codeeditor;
   constexpr float font_size = 13.0F;
   const auto theme = UseTheme();
   const auto& colors = theme.colors;
@@ -757,10 +756,18 @@ static View SelectableCodeDiff(std::shared_ptr<kit::Conversation> conversation, 
   const auto editor = ce::UseCodeEditor();
   const auto selection = UseState(std::optional<kit::SourceSlice>{});
   const auto offset = UseState(0.0F);
+  const auto fallback_measurer = UseState(std::make_shared<std::shared_ptr<TextMeasurer>>());
   const auto number_style = TextStyle{Font::Monospace(font_size), colors.on_surface_variant};
-  auto& measurer = UseTextMeasurer();
-  const auto digit_width = measurer.MeasureText("0", number_style, 64.0F).size.width;
-  const auto metrics = measurer.Metrics(number_style.font);
+  TextMeasurer* measurer = nullptr;
+  try {
+    measurer = &UseTextMeasurer();
+  } catch (const std::logic_error&) {
+    auto& cached = *fallback_measurer.Get();
+    if (!cached) cached = std::shared_ptr<TextMeasurer>(TextMeasurer::Create());
+    measurer = cached.get();
+  }
+  const auto digit_width = measurer ? measurer->MeasureText("0", number_style, 64.0F).size.width : 8.0F;
+  const auto metrics = measurer ? measurer->Metrics(number_style.font) : FontMetrics{};
   const float lane_width = digit_width * static_cast<float>(std::to_string(diff->max_line).size()) + 14.0F;
   auto palette = dark ? ce::EditorTheme::Dark() : ce::EditorTheme::Light();
   palette.background_color = Color::Transparent();

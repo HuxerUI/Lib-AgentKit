@@ -18,10 +18,9 @@
 #include <map>
 
 namespace agentkit_preview {
-namespace {
-
 using namespace huxerui;
-namespace kit = huxerui::agentkit;
+namespace kit = agentkit;
+namespace {
 
 struct ReviewedDesign {
   std::shared_ptr<const DesignBoard> board;
@@ -149,7 +148,7 @@ View ImplementDesignDialog(DialogContext dialog, std::shared_ptr<const DesignBoa
     std::optional<kit::ArtifactRef> artifact, std::shared_ptr<const DesignCodeHandoff> handoff) {
   using namespace ::app::strings;
   const auto tasks = UseTaskScope();
-  const auto clipboard = UseService<Clipboard>();
+  const auto clipboard = UseApplication().Clipboard();
   const auto theme = UseTheme();
   const auto& colors = theme.colors;
   const auto buttons = UseEnvironment<ButtonStyle>();
@@ -305,7 +304,7 @@ View InlineDesign(kit::ArtifactRef ref, std::shared_ptr<kit::Conversation> conve
     bool latest, std::function<void(ViewHandle)> open, std::shared_ptr<const DesignCodeHandoff> code_handoff) {
   using namespace ::app::strings;
   const auto tasks = UseTaskScope();
-  const auto dialogs = UseDialog();
+  const auto dialogs = UseOptionalPreviewDialogs();
   const auto origin = UseViewHandle();
   const auto theme = UseTheme();
   const auto& colors = theme.colors;
@@ -369,7 +368,8 @@ View InlineDesign(kit::ArtifactRef ref, std::shared_ptr<kit::Conversation> conve
         .With(Semantics{.identifier = details_key}).Key(details_key));
     if (code_handoff && code_handoff->Available()) {
       actions.push_back(Button(ui_design_implement_in_workspace).OnClick([dialogs, board, ref, code_handoff] {
-        ShowPreviewDialog(dialogs, DialogFactory{[board, ref, code_handoff](DialogContext dialog) {
+        if (!dialogs) return;
+        ShowPreviewDialog(*dialogs, DialogFactory{[board, ref, code_handoff](DialogContext dialog) {
           return ImplementDesignDialog(dialog, board, ref, code_handoff);
         }});
       }).Key("design-inline-implement"));
@@ -915,7 +915,7 @@ View DesignChat(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr
   }, visible ? 1U : 0U).With(Grow());
 }
 
-huxerui::WindowHandle OpenPreviewDesignReview(const huxerui::ApplicationHandle& app,
+WindowHandle OpenPreviewDesignReview(const ApplicationHandle& app,
     std::shared_ptr<kit::Conversation> conversation, std::shared_ptr<kit::AgentRuntime> runtime,
     DesignReviewLocation location, std::string title, std::optional<State<kit::AgentChatDraftSources>> draft_sources,
     std::optional<File> evidence, std::shared_ptr<const DesignCodeHandoff> code_handoff) {

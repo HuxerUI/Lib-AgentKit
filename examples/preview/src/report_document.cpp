@@ -574,12 +574,22 @@ markdown::MarkdownStyle ReportMarkdownStyle(const ThemeSpec& theme) {
   return style;
 }
 
+std::optional<File> TryReportCacheDirectory(const ApplicationHandle& app,
+                                            const std::optional<File>& fallback_temp) {
+  try {
+    return app.Directories().cache_directory;
+  } catch (const std::logic_error&) {
+    return fallback_temp;
+  }
+}
+
 [[huxerui::composable]]
 View ReportDocumentInlineView(kit::ArtifactRef artifact, std::shared_ptr<kit::AgentRuntime> runtime,
                               kit::Revision access_revision, std::function<void()> open_review) {
   const auto tasks = UseTaskScope();
-  const auto picker = UseService<FilePicker>();
+  const auto picker = UseOptionalPreviewFilePicker();
   const auto app = UseApplication();
+  const auto cache = TryReportCacheDirectory(app, UseEnvironment<PreviewWindowServices>().temporary_directory);
   const auto loaded = UseState(std::shared_ptr<const ReportDocument>{});
   const auto status = UseState(std::string{});
   const auto busy = UseState(false);
@@ -659,11 +669,11 @@ View ReportDocumentInlineView(kit::ArtifactRef artifact, std::shared_ptr<kit::Ag
   const auto copy_md = [doc, clipboard = app.Clipboard(), status, copied_label] {
     if (clipboard && clipboard->WriteText(doc->markdown)) status = copied_label;
   };
-  const auto export_md = [doc, picker, cache = app.Directories().cache_directory, tasks, busy, status, exported_label] {
-    if (busy.Get()) return;
+  const auto export_md = [doc, picker, cache, tasks, busy, status, exported_label] {
+    if (busy.Get() || !cache) return;
     busy = true;
     status = "";
-    tasks.Launch([doc, picker, cache, busy, status, exported_label]() -> Task<void> {
+    tasks.Launch([doc, picker, cache = *cache, busy, status, exported_label]() -> Task<void> {
       const auto res = co_await ExportReportFileAsync(picker, cache,
           SafeFilenameStem(doc->title) + ".md", doc->markdown,
           "Markdown Document", "md", "text/markdown");
@@ -672,11 +682,11 @@ View ReportDocumentInlineView(kit::ArtifactRef artifact, std::shared_ptr<kit::Ag
       else if (!res.empty()) status = res;
     });
   };
-  const auto export_html = [doc, picker, cache = app.Directories().cache_directory, tasks, busy, status, exported_label] {
-    if (busy.Get()) return;
+  const auto export_html = [doc, picker, cache, tasks, busy, status, exported_label] {
+    if (busy.Get() || !cache) return;
     busy = true;
     status = "";
-    tasks.Launch([doc, picker, cache, busy, status, exported_label]() -> Task<void> {
+    tasks.Launch([doc, picker, cache = *cache, busy, status, exported_label]() -> Task<void> {
       const auto html = BuildReportHtml(*doc);
       const auto res = co_await ExportReportFileAsync(picker, cache,
           SafeFilenameStem(doc->title) + ".html", html,
@@ -714,8 +724,9 @@ View ReportDocumentInlineView(kit::ArtifactRef artifact, std::shared_ptr<kit::Ag
 [[huxerui::composable]]
 View ReportDocumentReviewView(kit::ArtifactRef artifact, ReportDocument doc) {
   const auto tasks = UseTaskScope();
-  const auto picker = UseService<FilePicker>();
+  const auto picker = UseOptionalPreviewFilePicker();
   const auto app = UseApplication();
+  const auto cache = TryReportCacheDirectory(app, UseEnvironment<PreviewWindowServices>().temporary_directory);
   const auto selected_section = UseState(std::optional<std::size_t>{});
   const auto busy = UseState(false);
   const auto status = UseState(std::string{});
@@ -735,12 +746,12 @@ View ReportDocumentReviewView(kit::ArtifactRef artifact, ReportDocument doc) {
   const auto copy_md = [markdown = doc.markdown, clipboard = app.Clipboard(), status, copied_label] {
     if (clipboard && clipboard->WriteText(markdown)) status = copied_label;
   };
-  const auto export_md = [title = doc.title, markdown = doc.markdown, picker, cache = app.Directories().cache_directory,
+  const auto export_md = [title = doc.title, markdown = doc.markdown, picker, cache,
                           tasks, busy, status, exported_label] {
-    if (busy.Get()) return;
+    if (busy.Get() || !cache) return;
     busy = true;
     status = "";
-    tasks.Launch([title, markdown, picker, cache, busy, status, exported_label]() -> Task<void> {
+    tasks.Launch([title, markdown, picker, cache = *cache, busy, status, exported_label]() -> Task<void> {
       const auto res = co_await ExportReportFileAsync(picker, cache,
           SafeFilenameStem(title) + ".md", markdown,
           "Markdown Document", "md", "text/markdown");
@@ -749,12 +760,12 @@ View ReportDocumentReviewView(kit::ArtifactRef artifact, ReportDocument doc) {
       else if (!res.empty()) status = res;
     });
   };
-  const auto export_html = [doc, picker, cache = app.Directories().cache_directory,
+  const auto export_html = [doc, picker, cache,
                             tasks, busy, status, exported_label] {
-    if (busy.Get()) return;
+    if (busy.Get() || !cache) return;
     busy = true;
     status = "";
-    tasks.Launch([doc, picker, cache, busy, status, exported_label]() -> Task<void> {
+    tasks.Launch([doc, picker, cache = *cache, busy, status, exported_label]() -> Task<void> {
       const auto html = BuildReportHtml(doc);
       const auto res = co_await ExportReportFileAsync(picker, cache,
           SafeFilenameStem(doc.title) + ".html", html,

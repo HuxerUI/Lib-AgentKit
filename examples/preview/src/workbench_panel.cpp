@@ -31,9 +31,9 @@
 
 namespace agentkit_preview {
 using namespace huxerui;
-namespace kit = huxerui::agentkit;
-namespace ce = huxerui::codeeditor;
-namespace term = huxerui::terminal;
+namespace kit = agentkit;
+namespace ce = codeeditor;
+namespace term = terminal;
 
 namespace {
 
@@ -211,7 +211,7 @@ View FilesTabView(std::optional<std::filesystem::path> workspace_root, State<Wor
   const auto theme = UseTheme();
   const auto& colors = theme.colors;
   const bool dark = theme.brightness == ThemeBrightness::Dark;
-  const auto picker = UseService<FilePicker>();
+  const auto picker = UseOptionalPreviewFilePicker();
   const auto tasks = UseTaskScope();
   const auto on_open_file = [wb_state](std::string path) {
     auto next = wb_state.Get();
@@ -554,6 +554,19 @@ struct GitChangesSnapshot {
   bool operator==(const GitChangesSnapshot&) const = default;
 };
 
+bool HasGitRepository(const std::filesystem::path& start) {
+  std::error_code ec;
+  auto current = std::filesystem::weakly_canonical(start, ec);
+  if (ec || current.empty()) current = start;
+  for (int depth = 0; depth < 32 && !current.empty(); ++depth) {
+    if (std::filesystem::exists(current / ".git", ec)) return true;
+    const auto parent = current.parent_path();
+    if (parent == current) break;
+    current = parent;
+  }
+  return false;
+}
+
 [[huxerui::composable]]
 View ChangesTabView(std::optional<std::filesystem::path> workspace_root, File scratch_dir) {
   const auto theme = UseTheme();
@@ -581,6 +594,12 @@ View ChangesTabView(std::optional<std::filesystem::path> workspace_root, File sc
     loading = true;
     const auto root = *workspace_root;
     auto task = tasks.Launch([root, scratch_dir, status, loading, selected_path, diff_text]() -> Task<void> {
+      const bool is_git = co_await RunWorker(HasGitRepository, root);
+      if (!is_git) {
+        loading = false;
+        status = GitChangesSnapshot{.is_repo = false, .files = {}, .error = {}};
+        co_return;
+      }
       auto res = co_await RunWorker(RunGit, scratch_dir, root, std::vector<std::string>{"status", "--porcelain=v1"});
       loading = false;
       if (!res.Succeeded()) {
@@ -1005,38 +1024,38 @@ View MediaPreviewView(std::string path, bool is_audio) {
   const auto chip = CompactChipButton(UseEnvironment<ButtonStyle>(), colors);
 
 #if defined(AGENTKIT_PREVIEW_HAS_MEDIA)
-  const auto player = huxerui::media::UseMediaPlayer();
-  const auto progress = UseState(huxerui::media::MediaProgress{});
+  const auto player = media::UseMediaPlayer();
+  const auto progress = UseState(media::MediaProgress{});
   const auto error_msg = UseState(std::string{});
   const auto scrubbing = UseState(std::optional<float>{});
 
-  player.OnProgress([progress](const huxerui::media::MediaProgress& value) {
+  player.OnProgress([progress](const media::MediaProgress& value) {
     const auto prev = progress.Get();
     if (prev.duration != value.duration ||
         std::abs(value.position.count() - prev.position.count()) >= 0.2) {
       progress = value;
     }
   });
-  player.OnError([error_msg](const huxerui::media::MediaError& err) {
+  player.OnError([error_msg](const media::MediaError& err) {
     error_msg = err.message;
   });
 
   Lifecycle([player, path, error_msg] {
     error_msg = std::string{};
-    static_cast<void>(player.Load(huxerui::media::MediaSource(File(path))));
+    static_cast<void>(player.Load(media::MediaSource(File(path))));
     return [player] {
       static_cast<void>(player.Clear());
     };
   }, path);
 
   const auto state = player.Snapshot();
-  const bool playing = state.status == huxerui::media::MediaPlayerStatus::Playing || state.play_when_ready;
+  const bool playing = state.status == media::MediaPlayerStatus::Playing || state.play_when_ready;
   const double pos_sec = progress->position.count();
   const double dur_sec = progress->duration ? progress->duration->count() : 0.0;
   const float slider_max = dur_sec > 0.1 ? static_cast<float>(dur_sec) : 1.0F;
   const float slider_val = scrubbing.Get().value_or(
       static_cast<float>(std::clamp(pos_sec, 0.0, static_cast<double>(slider_max))));
-  const bool can_seek = state.seekability == huxerui::media::MediaSeekability::Seekable && dur_sec > 0.1;
+  const bool can_seek = state.seekability == media::MediaSeekability::Seekable && dur_sec > 0.1;
 
   View surface = is_audio
       ? View(Column{
@@ -1047,7 +1066,7 @@ View MediaPreviewView(std::string path, bool is_audio) {
                 .Style({Font::Monospace(13.0F), colors.on_surface_variant}),
         }.With(Grow(), Spacing(8.0F), Padding(24.0F), Background(colors.surface_container_low),
             Align(HorizontalAlignment::Center, VerticalAlignment::Center)))
-      : View(huxerui::media::VideoSurface(player, {.fit = ImageFit::Contain})
+      : View(media::VideoSurface(player, {.fit = ImageFit::Contain})
             .With(Grow(), Frame{.min_height = 220.0F}, Background(Color::Rgb(12, 13, 16))));
 
   std::vector<View> controls{
@@ -1070,7 +1089,7 @@ View MediaPreviewView(std::string path, bool is_audio) {
           .OnChanged([scrubbing](float v) { scrubbing = v; })
           .OnCommitted([player, scrubbing](float v) {
             scrubbing = std::nullopt;
-            static_cast<void>(player.SeekTo(huxerui::media::MediaTime{static_cast<double>(v)}));
+            static_cast<void>(player.SeekTo(media::MediaTime{static_cast<double>(v)}));
           })
           .OnCanceled([scrubbing] { scrubbing = std::nullopt; })
           .With(Enabled(can_seek)),
@@ -1231,7 +1250,7 @@ View FilePreviewTabView(std::string path) {
 View WorkbenchPanel(State<WorkbenchState> state, std::optional<std::filesystem::path> workspace_root, File scratch_dir) {
   const auto theme = UseTheme();
   const auto& colors = theme.colors;
-  const auto picker = UseService<FilePicker>();
+  const auto picker = UseOptionalPreviewFilePicker();
   const auto tasks = UseTaskScope();
   const auto add_anchor = UseViewHandle();
   const auto add_menu = UseMenu();
@@ -1768,7 +1787,7 @@ View WorkbenchRightSplit(View content, State<WorkbenchState> state,
 View StudioEdgeDock(State<WorkbenchState> state, std::optional<std::filesystem::path> workspace_root) {
   const auto theme = UseTheme();
   const auto& colors = theme.colors;
-  const auto picker = UseService<FilePicker>();
+  const auto picker = UseOptionalPreviewFilePicker();
   const auto tasks = UseTaskScope();
   const auto current = state.Get();
   const auto* active = FindActiveWorkbenchTab(current);
