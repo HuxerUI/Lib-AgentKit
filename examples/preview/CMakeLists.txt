@@ -92,28 +92,3 @@ include(../../cmake/HostTerminal.cmake)
 agentkit_host_link_terminal(ganwork)
 include(cmake/CodeEditor.cmake)
 agentkit_preview_link_code_editor(ganwork)
-
-# Guard against any transitive library explicitly linking shared HuxerUI::huxerui into a static-framework app.
-if (TARGET HuxerUI::huxerui_static AND NOT HUXERUI_LIBRARY_GRAPH_ONLY)
-    foreach (_hux_lib IN ITEMS
-            HuxerUI::AgentKit HuxerUI::AgentKitRuntime HuxerUI::Markdown HuxerUI::RichEditor
-            HuxerUI::A2UI HuxerUI::PDF HuxerUI::Charts HuxerUI::Office HuxerUI::Media
-            HuxerUI::Archive HuxerUI::Print HuxerUI::Terminal HuxerUI::CodeEditor HuxerUI::SQLite)
-        if (TARGET ${_hux_lib})
-            get_target_property(_hux_real ${_hux_lib} ALIASED_TARGET)
-            if (NOT _hux_real)
-                set(_hux_real ${_hux_lib})
-            endif ()
-            get_target_property(_hux_imported ${_hux_real} IMPORTED)
-            if (NOT _hux_imported)
-                foreach (_hux_prop IN ITEMS LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
-                    get_property(_hux_links TARGET ${_hux_real} PROPERTY ${_hux_prop})
-                    if (_hux_links)
-                        list(REMOVE_ITEM _hux_links HuxerUI::huxerui)
-                        set_property(TARGET ${_hux_real} PROPERTY ${_hux_prop} ${_hux_links})
-                    endif ()
-                endforeach ()
-            endif ()
-        endif ()
-    endforeach ()
-endif ()

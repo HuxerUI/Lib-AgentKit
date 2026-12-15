@@ -89,20 +89,10 @@ if (HUXERUI_AGENTKIT_BUILD_VIEWS)
         # Use a fresh checkout when upgrading from the locally patched dependency.
         FetchContent_Declare(huxerui_markdown
                 GIT_REPOSITORY https://github.com/HuxerUI/Lib-Markdown.git
-                GIT_TAG 3a004b8fb01adf81e46848d091b09909afd2e81b
+                GIT_TAG 6c5fa668868bccb5c314870e24d18f8088aaa11a
         )
         FetchContent_MakeAvailable(huxerui_markdown)
         cmake_policy(POP)
-        # huxerui_add_library already selects and links the SDK's static framework.
-        # The pinned Markdown CMake also links the shared target explicitly.
-        if (TARGET HuxerUI::huxerui_static AND NOT HUXERUI_LIBRARY_GRAPH_ONLY)
-            get_target_property(agentkit_markdown_target HuxerUI::Markdown ALIASED_TARGET)
-            foreach (link_property IN ITEMS LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
-                get_property(markdown_links TARGET ${agentkit_markdown_target} PROPERTY ${link_property})
-                list(REMOVE_ITEM markdown_links HuxerUI::huxerui)
-                set_property(TARGET ${agentkit_markdown_target} PROPERTY ${link_property} ${markdown_links})
-            endforeach ()
-        endif ()
     endif ()
     huxerui_use_library(huxerui_agentkit TARGET HuxerUI::Markdown)
     if (NOT TARGET HuxerUI::RichEditor)
