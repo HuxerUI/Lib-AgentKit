@@ -333,3 +333,134 @@ TEST_CASE("UI: Command palette opens via Ctrl+K, filters commands, and dismisses
   ui.PressKey(Key::Escape);
   PumpWait(ui, [&] { return !palette.Exists(); }, "Escape did not dismiss command palette");
 }
+
+TEST_CASE("UI: New standalone General chat in zh-CN sends Chinese 5-page Word prompt via Send click and renders ProgressCircle + OfficeView",
+          "[ui][chat][general][office][zh][regression]") {
+  TempDir dir("ui-zh-general-word");
+  const auto workspace = dir.Child("workspace");
+  REQUIRE(workspace.CreateDirectories());
+  const auto db = dir.Child("sessions.sqlite3");
+
+  // UTF-8 hex escapes keep source ASCII-only for MSVC CP936 compatibility.
+  // Chinese 5-page shared power bank business plan Word prompt
+  const std::string zh_prompt =
+      "\xe7\xbb\x99\xe6\x88\x91\xe5\x81\x9a" "5" "\xe9\xa1\xb5\xe7\x9a\x84\xe5\x85\xb1\xe4\xba\xab"
+      "\xe5\x85\x85\xe7\x94\xb5\xe5\xae\x9d\xe5\x95\x86\xe4\xb8\x9a\xe8\xae\xa1\xe5\x88\x92\xe4\xb9\xa6word";
+  // ui_general and ui_no_workspace in zh
+  const std::string zh_general = "\xe9\x80\x9a\xe7\x94\xa8";
+  const std::string zh_no_workspace = "\xe6\x97\xa0\xe5\xb7\xa5\xe4\xbd\x9c\xe5\x8c\xba";
+
+  auto stream_gate = std::make_shared<std::atomic<bool>>(true);
+  auto provider = std::make_shared<ScriptedModelProvider>([stream_gate, zh_prompt](const kit::ModelTurnRequest& req, std::size_t) -> ScriptedTurn {
+    if (HasToolResult(req)) {
+      return {.events = {
+          kit::ModelTextDelta{"Completed 5-page shared power bank business plan Word document."},
+          kit::ModelFinished{kit::ModelFinishReason::Completed},
+      }};
+    }
+    if (UserPromptsContain(req, zh_prompt)) {
+      nlohmann::json sections = nlohmann::json::array({
+          {{"heading", "1. Executive Summary"}, {"paragraphs", nlohmann::json::array({"High-density urban power bank rental network."})}},
+          {{"heading", "2. Market Opportunity"}, {"paragraphs", nlohmann::json::array({"Growing mobile usage across transit hubs and malls."})}},
+          {{"heading", "3. Product & Hardware"}, {"paragraphs", nlohmann::json::array({"Fast-charging modular cabinets with IoT telemetry."})}},
+          {{"heading", "4. Business Model"}, {"paragraphs", nlohmann::json::array({"Hourly rental fees plus venue revenue sharing."})}},
+          {{"heading", "5. Financial Plan"}, {"paragraphs", nlohmann::json::array({"18-month payback target with positive unit economics."})}},
+      });
+      nlohmann::json args{
+          {"title", "Shared Power Bank Business Plan"},
+          {"filename", "powerbank_business_plan.docx"},
+          {"sections", std::move(sections)},
+      };
+      return {
+          .events = {
+              kit::ModelTextDelta{"Drafting 5-page business plan..."},
+              kit::ModelToolStarted{"call-zh-word-1", "create_word_document"},
+              kit::ModelToolArguments{"call-zh-word-1", args.dump()},
+              kit::ModelToolFinished{"call-zh-word-1"},
+              kit::ModelFinished{kit::ModelFinishReason::ToolCalls},
+          },
+          .hold_gate = stream_gate,
+      };
+    }
+    return {.events = {
+        kit::ModelTextDelta{"Existing session ready."},
+        kit::ModelFinished{kit::ModelFinishReason::Completed},
+    }};
+  });
+
+  kit::ModelRegistration model{{{"ui-zh-word"}, 1}, {"compatible", "Test/ZhWord-Pro", "script", {}}, provider};
+  Application app{App, {.application_hooks = {
+      MakeRunSettingsTestInstaller(db, workspace, {std::move(model)},
+          [](auto, auto, auto) -> Task<void> { co_return; })}}};
+
+  UiTest ui(app, {.viewport = {1280.0F, 800.0F},
+                  .resources = {.locale = Locale::FromLanguageTag("zh")},
+                  .resource_provider = std::make_shared<agentkit_test::PackagedResources>()});
+  ui.Pump();
+
+  auto first_composer = ui.Find(UiSelector::Key("new-conversation-composer"));
+  auto active_composer = ui.Find(UiSelector::Key("composer"));
+  auto new_chat_btn = ui.Find(UiSelector::Key("new-conversation"));
+  auto send_btn = ui.Find(UiSelector::Key("chat-send/Send"));
+
+  // Seed one workspace conversation first so the sidebar has existing sessions
+  PumpWait(ui, [&] { return first_composer.Exists(); }, "Initial draft composer did not mount");
+  FocusEditor(ui, first_composer);
+  first_composer.ReplaceText("Seed workspace chat");
+  WaitSendEnabled(ui);
+  ClickMouse(ui, send_btn.One().visible_bounds);
+  PumpWait(ui, [&] { return active_composer.Exists() && ShowsText(ui, "Existing session ready."); },
+           "Seed conversation did not finish");
+
+  // Click New Chat button
+  PumpWait(ui, [&] { return new_chat_btn.Exists() && new_chat_btn.One().in_viewport; }, "New chat button missing");
+  ClickMouse(ui, new_chat_btn.One().visible_bounds);
+  PumpWait(ui, [&] { return first_composer.Exists(); }, "Clicking New Chat did not open draft composer");
+
+  // Explicitly select standalone workspace and General assistant
+  auto workspace_choice = ui.Find(UiSelector::Key("draft-workspace"));
+  PumpWait(ui, [&] { return workspace_choice.Exists() && workspace_choice.One().in_viewport; }, "Workspace selector missing");
+  ClickMouse(ui, workspace_choice.One().visible_bounds);
+  auto no_ws_item = ui.Find(UiSelector::Text(zh_no_workspace));
+  PumpWait(ui, [&] { return no_ws_item.Exists() && no_ws_item.All().back().in_viewport; }, "No-workspace menu item missing");
+  ClickMouse(ui, no_ws_item.All().back().visible_bounds);
+  ui.Pump();
+
+  auto assistant_choice = ui.Find(UiSelector::Key("draft-assistant"));
+  PumpWait(ui, [&] { return assistant_choice.Exists() && assistant_choice.One().in_viewport; }, "Assistant selector missing");
+  ClickMouse(ui, assistant_choice.One().visible_bounds);
+  auto general_item = ui.Find(UiSelector::Text(zh_general));
+  PumpWait(ui, [&] { return general_item.Exists() && general_item.All().back().in_viewport; }, "General assistant menu item missing");
+  ClickMouse(ui, general_item.All().back().visible_bounds);
+  ui.Pump();
+
+  // Type the exact Chinese 5-page Word prompt and click the Send button with the mouse
+  FocusEditor(ui, first_composer, "Standalone General draft composer did not focus");
+  first_composer.ReplaceText(zh_prompt);
+  WaitSendEnabled(ui, "Send button did not enable for Chinese Word prompt");
+  ClickMouse(ui, send_btn.One().visible_bounds);
+
+  // While streaming, verify VirtualList item 0 mounts ProgressCircle ("chat-run-progress") cleanly
+  auto run_progress = ui.Find(UiSelector::Key("chat-run-progress"));
+  auto assistant_status = ui.Find(UiSelector::Key("chat-assistant-status"));
+  PumpWait(ui, [&] { return active_composer.Exists() && run_progress.Exists() && assistant_status.Exists(); },
+           "VirtualList item 0 did not mount ProgressCircle and assistant status on Send");
+  for (int i = 0; i < 4; ++i) ui.Pump(30ms);
+  CHECK(run_progress.Exists());
+
+  // Release stream gate and verify Word tool produces inline card + final reply
+  stream_gate->store(false);
+  PumpWait(ui, [&] {
+    return ShowsText(ui, "Shared Power Bank Business Plan") && ShowsText(ui, "DOCX") &&
+           ShowsText(ui, "Completed 5-page shared power bank business plan Word document.");
+  }, "Word inline card or final reply did not appear after GeneralAgent tool call");
+
+  // Also verify switching back to the seeded sidebar session and back again works smoothly
+  const auto rows = ui.Find(UiSelector::Key("session-title")).All();
+  REQUIRE(rows.size() >= 2);
+  ClickMouse(ui, rows.back().visible_bounds);
+  ui.Pump(60ms);
+  ClickMouse(ui, rows.front().visible_bounds);
+  ui.Pump(60ms);
+  CHECK(active_composer.Exists());
+}
