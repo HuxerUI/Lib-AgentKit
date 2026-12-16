@@ -11,9 +11,6 @@ endif ()
 project(agent_kit VERSION 0.1.0 LANGUAGES NONE)
 
 include("${CMAKE_CURRENT_SOURCE_DIR}/HuxerUIProject.cmake")
-if (HUXERUI_PROJECT_PLAN_ONLY)
-    return()
-endif ()
 
 file(GLOB_RECURSE LIBRARY_SOURCE_FILES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
@@ -52,6 +49,14 @@ if (APPLE AND NOT IOS)
             "${CMAKE_CURRENT_SOURCE_DIR}/platform/macos/src/*.mm"
     )
     list(APPEND LIBRARY_SOURCE_FILES ${LIBRARY_MACOS_SOURCE_FILES})
+elseif (IOS)
+    file(GLOB_RECURSE LIBRARY_IOS_SOURCE_FILES CONFIGURE_DEPENDS
+            "${CMAKE_CURRENT_SOURCE_DIR}/platform/ios/src/*.cpp"
+            "${CMAKE_CURRENT_SOURCE_DIR}/platform/ios/src/*.cc"
+            "${CMAKE_CURRENT_SOURCE_DIR}/platform/ios/src/*.cxx"
+            "${CMAKE_CURRENT_SOURCE_DIR}/platform/ios/src/*.mm"
+    )
+    list(APPEND LIBRARY_SOURCE_FILES ${LIBRARY_IOS_SOURCE_FILES})
 endif ()
 if (EMSCRIPTEN)
     file(GLOB_RECURSE LIBRARY_WEB_SOURCE_FILES CONFIGURE_DEPENDS
@@ -67,17 +72,25 @@ set(AGENTKIT_VIEW_SOURCES
         "${CMAKE_CURRENT_SOURCE_DIR}/src/markdown_selection.cpp"
 )
 list(REMOVE_ITEM LIBRARY_SOURCE_FILES ${AGENTKIT_VIEW_SOURCES})
-huxerui_add_library(huxerui_agentkit_runtime SOURCES ${LIBRARY_SOURCE_FILES})
+huxerui_add_library(huxerui_agentkit_runtime SOURCES ${LIBRARY_SOURCE_FILES}
+        PUBLIC_INCLUDES
+            "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+            "$<INSTALL_INTERFACE:include>"
+)
 add_library(HuxerUI::AgentKitRuntime ALIAS huxerui_agentkit_runtime)
 
 option(HUXERUI_AGENTKIT_BUILD_VIEWS "Build the AgentKit conversation views" ON)
 if (HUXERUI_AGENTKIT_BUILD_VIEWS)
     huxerui_add_library(huxerui_agentkit
             SOURCES ${AGENTKIT_VIEW_SOURCES}
-            RESOURCES resources
-            RESOURCE_NAMESPACE huxerui_agentkit
     )
+
     add_library(HuxerUI::AgentKit ALIAS huxerui_agentkit)
+
+    huxerui_add_resources(huxerui_agentkit
+            ROOT resources
+            NAMESPACE huxerui_agentkit
+    )
     huxerui_use_library(huxerui_agentkit TARGET HuxerUI::AgentKitRuntime PUBLIC)
 
     if (NOT TARGET HuxerUI::Markdown)
@@ -118,10 +131,6 @@ if (HUXERUI_LIBRARY_GRAPH_ONLY)
     return()
 endif ()
 
-target_include_directories(huxerui_agentkit_runtime PUBLIC
-        "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
-        "$<INSTALL_INTERFACE:include>"
-)
 target_compile_features(huxerui_agentkit_runtime PUBLIC cxx_std_20)
 if (MSVC)
     target_compile_options(huxerui_agentkit_runtime PRIVATE /bigobj)
@@ -289,10 +298,10 @@ if (HUXERUI_AGENTKIT_BUILD_TESTS AND HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS AND HU
                 examples/preview/src/presentation_view.cpp
                 examples/preview/src/presentation_workflow.cpp
                 examples/preview/src/sqlite_store.cpp
-            RESOURCES
-                examples/preview/resources
-            RESOURCE_NAMESPACE
-                app
+    )
+    huxerui_add_resources(huxerui_agentkit_preview_core
+            ROOT examples/preview/resources
+            NAMESPACE app
     )
     if (MSVC)
         target_compile_options(huxerui_agentkit_preview_core PRIVATE /bigobj)
