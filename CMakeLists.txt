@@ -122,7 +122,7 @@ if (HUXERUI_AGENTKIT_BUILD_VIEWS)
         include(FetchContent)
         FetchContent_Declare(agentkit_richeditor
                 GIT_REPOSITORY https://github.com/HuxerUI/Lib-RichEditor.git
-                GIT_TAG 955eeb159fd65ad895dbcf7a6d664bf52398b239
+                GIT_TAG 05d7d8e7080b25f1262105e075649a4f33b3e95b
         )
         FetchContent_MakeAvailable(agentkit_richeditor)
         cmake_policy(POP)

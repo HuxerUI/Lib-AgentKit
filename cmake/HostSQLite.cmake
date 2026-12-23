@@ -4,13 +4,8 @@ function(agentkit_host_use_sqlite_session_store target)
         target_sources(${target} PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../support/sqlite_session_store.cpp")
     endif ()
 
-    get_filename_component(sqlite_sibling
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../Lib-SQLite" ABSOLUTE)
-    set(HUXERUI_AGENTKIT_SQLITE_SOURCE_DIR "" CACHE PATH "Local Lib-SQLite source for AgentKit host builds")
-    if (HUXERUI_AGENTKIT_SQLITE_SOURCE_DIR)
-        huxerui_use_library(${target} TARGET HuxerUI::SQLite PATH "${HUXERUI_AGENTKIT_SQLITE_SOURCE_DIR}")
-    elseif (EXISTS "${sqlite_sibling}/CMakeLists.txt")
-        huxerui_use_library(${target} TARGET HuxerUI::SQLite PATH "${sqlite_sibling}")
+    if (TARGET HuxerUI::SQLite)
+        huxerui_use_library(${target} TARGET HuxerUI::SQLite)
     else ()
         huxerui_use_library(${target}
                 TARGET HuxerUI::SQLite

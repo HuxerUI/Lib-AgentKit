@@ -5,18 +5,13 @@ function(agentkit_preview_link_pdf target)
     if (POLICY CMP0168)
         set(CMAKE_POLICY_DEFAULT_CMP0168 NEW)
     endif ()
-    get_filename_component(pdf_sibling
-            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/../../../../Lib-PDF" ABSOLUTE)
-    set(HUXERUI_AGENTKIT_PDF_SOURCE_DIR "" CACHE PATH "Local Lib-PDF source for GanWork")
-    if (HUXERUI_AGENTKIT_PDF_SOURCE_DIR)
-        huxerui_use_library(${target} TARGET HuxerUI::PDF PATH "${HUXERUI_AGENTKIT_PDF_SOURCE_DIR}")
-    elseif (EXISTS "${pdf_sibling}/CMakeLists.txt")
-        huxerui_use_library(${target} TARGET HuxerUI::PDF PATH "${pdf_sibling}")
+    if (TARGET HuxerUI::PDF)
+        huxerui_use_library(${target} TARGET HuxerUI::PDF)
     else ()
         huxerui_use_library(${target}
                 TARGET HuxerUI::PDF
                 URL "https://github.com/HuxerUI/Lib-PDF.git"
-                COMMIT "10aab3d2c60555ee13136ba6fe10cad66a9e0452"
+                COMMIT "782777db3437de03228516ab3e15ce75fcdee0e0"
         )
     endif ()
     if (NOT HUXERUI_LIBRARY_GRAPH_ONLY)
