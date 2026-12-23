@@ -98,7 +98,7 @@ View CTestDiagnostics(std::string text) {
   const auto expanded = UseState(false);
   const auto colors = UseTheme().colors;
   auto style = UseEnvironment<ButtonStyle>();
-  style.background = Color::Transparent();
+  style.normal.background = Color::Transparent();
   style.label_style = {Font::System(12.0F).WithWeight(FontWeight::Medium), colors.on_surface_variant};
   style.padding = EdgeInsets::Symmetric(8.0F, 4.0F);
   style.minimum_height = 32.0F;

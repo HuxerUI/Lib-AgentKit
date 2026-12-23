@@ -303,10 +303,10 @@ kit::Async<PresentationMediaExportResult> ExportPresentationPdfAsync(
     co_return Fail<PresentationMediaExportResult>(kit::ErrorCode::PersistenceFailure,
         "Could not stage PDF file for export.");
   }
-  const bool saved = co_await picker->SaveFileAsync(temp_pdf, {
+  const bool saved = (co_await picker->SaveFileAsync(temp_pdf, {
       .suggested_name = base + ".pdf",
       .filter = {.name = "PDF", .extensions = {"pdf"}, .content_types = {"application/pdf"}},
-  });
+  })).saved;
   static_cast<void>(co_await temp_pdf.DeleteAsync());
   co_return kit::AgentResult<PresentationMediaExportResult>::Success({
       .cancelled = !saved,

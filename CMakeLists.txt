@@ -10,6 +10,12 @@ endif ()
 
 project(agent_kit VERSION 0.1.0 LANGUAGES NONE)
 
+option(HUXERUI_AGENTKIT_BUILD_TESTS "Build AgentKit tests" OFF)
+option(HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS "Include the Preview integration tests" ON)
+if (HUXERUI_AGENTKIT_BUILD_TESTS AND NOT DEFINED HUXERUI_BUILD_TESTING_LIBRARY)
+    set(HUXERUI_BUILD_TESTING_LIBRARY ON)
+endif ()
+
 include("${CMAKE_CURRENT_SOURCE_DIR}/HuxerUIProject.cmake")
 
 file(GLOB_RECURSE LIBRARY_SOURCE_FILES CONFIGURE_DEPENDS
@@ -102,7 +108,7 @@ if (HUXERUI_AGENTKIT_BUILD_VIEWS)
         # Use a fresh checkout when upgrading from the locally patched dependency.
         FetchContent_Declare(huxerui_markdown
                 GIT_REPOSITORY https://github.com/HuxerUI/Lib-Markdown.git
-                GIT_TAG 6c5fa668868bccb5c314870e24d18f8088aaa11a
+                GIT_TAG f1984ad166b187d7c4911860d3dfb51413afd703
         )
         FetchContent_MakeAvailable(huxerui_markdown)
         cmake_policy(POP)
@@ -116,7 +122,7 @@ if (HUXERUI_AGENTKIT_BUILD_VIEWS)
         include(FetchContent)
         FetchContent_Declare(agentkit_richeditor
                 GIT_REPOSITORY https://github.com/HuxerUI/Lib-RichEditor.git
-                GIT_TAG 28905110529d896d9d9c31bb6e6de56bd61c55bf
+                GIT_TAG 955eeb159fd65ad895dbcf7a6d664bf52398b239
         )
         FetchContent_MakeAvailable(agentkit_richeditor)
         cmake_policy(POP)
@@ -161,8 +167,6 @@ if (HUXERUI_AGENTKIT_BUILD_VIEWS)
     target_link_libraries(huxerui_agentkit PRIVATE nlohmann_json::nlohmann_json)
 endif()
 
-option(HUXERUI_AGENTKIT_BUILD_TESTS "Build AgentKit tests" OFF)
-option(HUXERUI_AGENTKIT_BUILD_PREVIEW_TESTS "Include the Preview integration tests" ON)
 if (HUXERUI_AGENTKIT_BUILD_TESTS)
     if (NOT TARGET HuxerUI::testing)
         find_package(HuxerUI CONFIG REQUIRED COMPONENTS testing PATHS "${HUXERUI_HOME}")

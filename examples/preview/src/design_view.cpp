@@ -436,7 +436,7 @@ View DesignDetails(const ReviewedDesign& design, const std::vector<kit::Artifact
   const auto theme = UseTheme();
   const auto& colors = theme.colors;
   auto quiet = UseEnvironment<ButtonStyle>();
-  quiet.background = Color::Transparent();
+  quiet.normal.background = Color::Transparent();
   quiet.label_style = {Font::System(12.0F).WithWeight(FontWeight::Medium), colors.on_surface_variant};
   quiet.padding = EdgeInsets::Symmetric(6.0F, 4.0F);
   quiet.minimum_height = 30.0F;

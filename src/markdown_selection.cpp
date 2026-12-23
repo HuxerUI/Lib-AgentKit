@@ -1,7 +1,7 @@
 #include "markdown_selection.h"
 
 #include <huxerui/huxerui.h>
-#include <huxerui/clipboard.h>
+#include <huxerui/transfer.h>
 #include <huxerui/modifier.h>
 #include <huxerui/paint.h>
 #include <huxerui/richeditor/extension.h>
@@ -82,8 +82,8 @@ View ReadOnlyCodePanel(StringVariant language, std::string code, View body, mark
     const auto copied = UseState(std::optional<bool>{});
     auto button_style = UseEnvironment<ButtonStyle>();
     const auto label_font = style.body.font.WithSize(12.0F).WithWeight(FontWeight::Medium);
-    button_style.background = Color::Transparent();
-    button_style.disabled_background = Color::Transparent();
+    button_style.normal.background = Color::Transparent();
+    button_style.disabled.background = Color::Transparent();
     button_style.label_style = {label_font, style.muted};
     button_style.padding = EdgeInsets::Symmetric(6.0F, 2.0F);
     button_style.minimum_height = 24.0F;

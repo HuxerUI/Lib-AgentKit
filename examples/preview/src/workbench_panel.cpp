@@ -7,7 +7,7 @@
 
 #include <app_resources.h>
 #include <huxerui/agentkit.h>
-#include <huxerui/clipboard.h>
+#include <huxerui/transfer.h>
 #include <huxerui/codeeditor.h>
 #include <huxerui/huxerui.h>
 #include <huxerui/markdown.h>
@@ -157,13 +157,13 @@ DirectoryListing ReadDirectoryEntriesSync(const std::filesystem::path& dir) {
 }
 
 ButtonStyle CompactChipButton(ButtonStyle style, const ColorScheme& colors, bool active = false) {
-  style.background = active ? colors.primary_container : colors.surface_container_high;
-  style.disabled_background = colors.surface_container;
+  style.normal.background = active ? colors.primary_container : colors.surface_container_high;
+  style.disabled.background = colors.surface_container;
   style.label_style = {Font::System(12.0F).WithWeight(active ? FontWeight::SemiBold : FontWeight::Medium),
                        active ? colors.on_primary_container : colors.on_surface};
   style.padding = EdgeInsets::Symmetric(10.0F, 5.0F);
   style.minimum_height = 28.0F;
-  style.corner_radii = CornerRadii{7.0F};
+  style.normal.corner_radii = CornerRadii{7.0F};
   return style;
 }
 
@@ -303,11 +303,11 @@ View FilesTabView(std::optional<std::filesystem::path> workspace_root, State<Wor
   }
 
   auto quiet_btn = UseEnvironment<ButtonStyle>();
-  quiet_btn.background = Color::Transparent();
+  quiet_btn.normal.background = Color::Transparent();
   quiet_btn.label_style = {Font::System(11.5F), colors.on_surface_variant};
   quiet_btn.padding = EdgeInsets::Symmetric(6.0F, 3.0F);
   quiet_btn.minimum_height = 24.0F;
-  quiet_btn.corner_radii = CornerRadii{6.0F};
+  quiet_btn.normal.corner_radii = CornerRadii{6.0F};
   quiet_btn.indication = PreviewRowIndication(theme, 6.0F);
 
   auto toolbar = Row{
@@ -322,7 +322,7 @@ View FilesTabView(std::optional<std::filesystem::path> workspace_root, State<Wor
       CrossAlign(CrossAxisAlignment::Center));
 
   auto field_style = PreviewFormFieldStyle(UseEnvironment<TextFieldStyle>(), colors);
-  field_style.show_label = false;
+  field_style.label_placement = TextFieldLabelPlacement::Hidden;
   field_style.outlined.minimum_height = 30.0F;
   field_style.padding = EdgeInsets::Symmetric(9.0F, 5.0F);
   field_style.text_style = {Font::System(12.5F), colors.on_surface};
@@ -680,11 +680,11 @@ View ChangesTabView(std::optional<std::filesystem::path> workspace_root, File sc
   }
 
   auto quiet_btn = UseEnvironment<ButtonStyle>();
-  quiet_btn.background = Color::Transparent();
+  quiet_btn.normal.background = Color::Transparent();
   quiet_btn.label_style = {Font::System(11.5F), colors.on_surface_variant};
   quiet_btn.padding = EdgeInsets::Symmetric(6.0F, 3.0F);
   quiet_btn.minimum_height = 24.0F;
-  quiet_btn.corner_radii = CornerRadii{6.0F};
+  quiet_btn.normal.corner_radii = CornerRadii{6.0F};
   quiet_btn.indication = PreviewRowIndication(theme, 6.0F);
   const auto snap = status.Get();
   std::vector<View> header{
@@ -947,11 +947,11 @@ View ImagePreviewView(std::string path) {
 
   const auto chip = CompactChipButton(UseEnvironment<ButtonStyle>(), colors);
   auto quiet_zoom = UseEnvironment<ButtonStyle>();
-  quiet_zoom.background = Color::Transparent();
+  quiet_zoom.normal.background = Color::Transparent();
   quiet_zoom.label_style = {Font::Monospace(11.5F), colors.on_surface_variant};
   quiet_zoom.padding = EdgeInsets::Symmetric(7.0F, 3.0F);
   quiet_zoom.minimum_height = 24.0F;
-  quiet_zoom.corner_radii = CornerRadii{6.0F};
+  quiet_zoom.normal.corner_radii = CornerRadii{6.0F};
   quiet_zoom.indication = PreviewRowIndication(theme, 6.0F);
 
   std::string meta;
@@ -1025,11 +1025,11 @@ View MediaPreviewView(std::string path, bool is_audio) {
 
 #if defined(AGENTKIT_PREVIEW_HAS_MEDIA)
   const auto player = media::UseMediaPlayer();
-  const auto progress = UseState(media::MediaProgress{});
+  const auto progress = UseState(media::MediaPlaybackProgress{});
   const auto error_msg = UseState(std::string{});
   const auto scrubbing = UseState(std::optional<float>{});
 
-  player.OnProgress([progress](const media::MediaProgress& value) {
+  player.OnProgress([progress](const media::MediaPlaybackProgress& value) {
     const auto prev = progress.Get();
     if (prev.duration != value.duration ||
         std::abs(value.position.count() - prev.position.count()) >= 0.2) {
@@ -1042,14 +1042,14 @@ View MediaPreviewView(std::string path, bool is_audio) {
 
   Lifecycle([player, path, error_msg] {
     error_msg = std::string{};
-    static_cast<void>(player.Load(media::MediaSource(File(path))));
+    static_cast<void>(player.Prepare(media::MediaSource(File(path))));
     return [player] {
       static_cast<void>(player.Clear());
     };
   }, path);
 
-  const auto state = player.Snapshot();
-  const bool playing = state.status == media::MediaPlayerStatus::Playing || state.play_when_ready;
+  const auto state = player.Status();
+  const bool playing = state.phase == media::MediaPlaybackPhase::Playing || state.play_when_ready;
   const double pos_sec = progress->position.count();
   const double dur_sec = progress->duration ? progress->duration->count() : 0.0;
   const float slider_max = dur_sec > 0.1 ? static_cast<float>(dur_sec) : 1.0F;
@@ -1315,8 +1315,8 @@ View WorkbenchPanel(State<WorkbenchState> state, std::optional<std::filesystem::
     IconButtonStyle close_btn = UseEnvironment<IconButtonStyle>();
     close_btn.icon_size = 11.0F;
     close_btn.minimum_interactive_size = close_btn.state_layer_size = 18.0F;
-    close_btn.corner_radius = 4.0F;
-    close_btn.foreground = active ? colors.on_surface_variant : PreviewTint(colors.surface_container_low, colors.on_surface_variant, 0.72F);
+    close_btn.normal.corner_radii = CornerRadii{4.0F};
+    close_btn.normal.foreground = active ? colors.on_surface_variant : PreviewTint(colors.surface_container_low, colors.on_surface_variant, 0.72F);
 
     const bool is_active_side_chat = active && tab.kind == WorkbenchTabKind::SideChat;
     auto close_icon = ProvideEnvironment(close_btn,
@@ -1372,7 +1372,7 @@ View WorkbenchPanel(State<WorkbenchState> state, std::optional<std::filesystem::
   auto strip_icon_style = PreviewChromeIconStyle(theme);
   strip_icon_style.icon_size = 14.0F;
   strip_icon_style.minimum_interactive_size = strip_icon_style.state_layer_size = 28.0F;
-  strip_icon_style.corner_radius = 6.0F;
+  strip_icon_style.normal.corner_radii = CornerRadii{6.0F};
 
   auto add_menu_btn = ProvideEnvironment(
       strip_icon_style,
@@ -1410,7 +1410,7 @@ View WorkbenchPanel(State<WorkbenchState> state, std::optional<std::filesystem::
           .Key("workbench-add-tab"));
 
   auto expand_style = strip_icon_style;
-  if (current.expanded) expand_style.foreground = colors.primary;
+  if (current.expanded) expand_style.normal.foreground = colors.primary;
   auto expand_btn = ProvideEnvironment(expand_style,
       IconButton(::app::images::expand, ::app::strings::ui_workbench_expand)
           .OnClick([state] {
@@ -1798,8 +1798,8 @@ View StudioEdgeDock(State<WorkbenchState> state, std::optional<std::filesystem::
     auto style = PreviewChromeIconStyle(theme);
     style.icon_size = 16.0F;
     style.minimum_interactive_size = style.state_layer_size = 32.0F;
-    style.corner_radius = 10.0F;
-    style.foreground = is_active ? colors.primary : has_open ? colors.on_surface : colors.on_surface_variant;
+    style.normal.corner_radii = CornerRadii{10.0F};
+    style.normal.foreground = is_active ? colors.primary : has_open ? colors.on_surface : colors.on_surface_variant;
     return ProvideEnvironment(style,
         IconButton(icon, tip).OnClick(std::move(on_click))
             .With(Tooltip(tip),
@@ -1990,7 +1990,7 @@ View CommandPaletteDialog(DialogContext dialog, std::vector<CommandPaletteAction
   };
 
   auto field_style = PreviewFormFieldStyle(UseEnvironment<TextFieldStyle>(), colors);
-  field_style.show_label = false;
+  field_style.label_placement = TextFieldLabelPlacement::Hidden;
   field_style.standard.border = field_style.standard.hovered_border = field_style.standard.focused_border = Color::Transparent();
   field_style.standard.minimum_height = 38.0F;
   field_style.padding = EdgeInsets::Symmetric(4.0F, 6.0F);

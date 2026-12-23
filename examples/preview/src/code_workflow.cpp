@@ -77,7 +77,7 @@ View CodeEditorDialog(DialogContext dialog, CodeWorkspace workspace, std::string
   const auto colors = UseTheme().colors;
   const auto field_style = PreviewFormFieldStyle(UseEnvironment<TextFieldStyle>(), colors);
   auto secondary = UseEnvironment<ButtonStyle>();
-  secondary.background = Color::Transparent();
+  secondary.normal.background = Color::Transparent();
   secondary.label_style.foreground = colors.on_surface;
   const auto load = [workspace, file, document, error, busy, dirty, tasks, source_version](std::string selected) {
     if (busy.Get() || selected.empty()) return;

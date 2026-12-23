@@ -2493,7 +2493,7 @@ View NavigationNameDialog(DialogContext dialog, StringVariant title, std::string
   const auto colors = UseTheme().colors;
   const auto buttons = UseEnvironment<ButtonStyle>();
   auto fields = UseEnvironment<TextFieldStyle>();
-  fields.show_label = false;
+  fields.label_placement = TextFieldLabelPlacement::Hidden;
   const auto save = [dialog, name, apply] {
     const auto first = name->text.find_first_not_of(" \t\r\n");
     if (first == std::string::npos) return;
@@ -2860,7 +2860,7 @@ View OpenSshWorkspaceDialog(DialogContext dialog, std::shared_ptr<agentkit_previ
   const auto colors = UseTheme().colors;
   const auto buttons = UseEnvironment<ButtonStyle>();
   auto fields = UseEnvironment<TextFieldStyle>();
-  fields.show_label = false;
+  fields.label_placement = TextFieldLabelPlacement::Hidden;
   const auto connect = [dialog, workspaces, opened, host, path, directory, busy, error, tasks](std::string location, bool save) {
     if (busy.Get() || host->text.empty() || location.empty()) return;
     busy = true;
@@ -3267,7 +3267,7 @@ View PreviewShell() {
   conversation_action_style.icon_size = 18.0F;
   conversation_action_style.minimum_interactive_size = 34.0F;
   conversation_action_style.state_layer_size = 32.0F;
-  conversation_action_style.foreground = theme.colors.on_surface_variant;
+  conversation_action_style.normal.foreground = theme.colors.on_surface_variant;
   const auto showing_pending = UseState(false);
   const auto selected = UseState(Selection{});
   const auto goal_session = UseState(kit::SessionId{});
@@ -3831,7 +3831,7 @@ View PreviewShell() {
     auto st = agentkit_preview::PreviewChromeIconStyle(theme);
     st.icon_size = 14.0F;
     st.minimum_interactive_size = st.state_layer_size = 26.0F;
-    st.corner_radius = 6.0F;
+    st.normal.corner_radii = CornerRadii{6.0F};
     return ProvideEnvironment(st, IconButton(icon, tip).OnClick(std::move(on_click))
         .With(Enabled(enabled), Tooltip(tip)).Key(std::move(key)));
   };
@@ -4342,7 +4342,7 @@ View PreviewShell() {
         const auto project = ProjectFor(workspace_id);
         if (const auto report = new_report.Get(); report && report->ref.project == project) {
           auto report_style = UseEnvironment<ButtonStyle>();
-          report_style.background = Color::Transparent();
+          report_style.normal.background = Color::Transparent();
           report_style.label_style = {Font::System(12.0F), colors.on_surface_variant};
           report_style.padding = EdgeInsets::Symmetric(7.0F, 4.0F);
           report_style.minimum_height = 32.0F;
@@ -4531,7 +4531,7 @@ View PreviewShell() {
   content.push_back(Column{std::move(main).With(Grow())}
       .With(Grow(), CrossAlign(CrossAxisAlignment::Stretch)).Key("preview-content"));
   auto drawer_style = UseEnvironment<DrawerStyle>();
-  drawer_style.background = colors.surface_container_low;
+  drawer_style.surface.background = colors.surface_container_low;
   drawer_style.preferred_width = sidebar_width;
   drawer_style.minimum_width = sidebar_width;
   drawer_style.minimum_content_width = 370.0F;
@@ -4622,14 +4622,14 @@ View PreviewShell() {
       auto prepared = co_await ExportGanWorkSettingsBundle(service, {});
       if (!prepared.Succeeded()) { toast.Show(prepared.Error().message); co_return; }
       auto source = std::move(prepared).Value();
-      const bool saved = co_await picker->SaveFileAsync(source, {
+      const bool saved = (co_await picker->SaveFileAsync(source, {
           .suggested_name = "ganwork-settings.ganwork",
           .filter = {
               .name = "GanWork Configuration",
               .extensions = {std::string(agentkit_preview::GanWorkConfigExtension)},
               .content_types = {std::string(agentkit_preview::GanWorkConfigMimeType)},
           },
-      });
+      })).saved;
       static_cast<void>(co_await source.DeleteAsync());
       if (saved) toast.Show(exported_config_msg);
     });
@@ -4829,7 +4829,7 @@ View PreviewShell() {
     chrome.push_back(navigation_button());
   } else {
     auto sidebar_toggle_style = agentkit_preview::PreviewChromeIconStyle(theme);
-    if (!sidebar_visible.Get()) sidebar_toggle_style.foreground = colors.primary;
+    if (!sidebar_visible.Get()) sidebar_toggle_style.normal.foreground = colors.primary;
     chrome.push_back(ProvideEnvironment(sidebar_toggle_style,
         IconButton(::app::images::sidebar, ::app::strings::ui_menu_toggle_sidebar)
             .OnClick([sidebar_visible] { sidebar_visible = !sidebar_visible.Get(); })

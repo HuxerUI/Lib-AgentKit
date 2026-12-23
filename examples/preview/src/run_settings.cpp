@@ -665,7 +665,7 @@ View AddModelDialog(DialogContext dialog, AddModelProfile add_model, std::functi
         .With(Foreground(latest.error ? color.error : color.on_surface_variant)).Key("model-connection-status");
   };
   auto fields = UseEnvironment<TextFieldStyle>();
-  fields.show_label = false;
+  fields.label_placement = TextFieldLabelPlacement::Hidden;
   const auto api = model_api_formats.at(format.Get());
   const auto placeholder = std::string_view(api.provider) == "gemini" ? "https://generativelanguage.googleapis.com/v1beta" :
       std::string_view(api.provider) == "anthropic" ? "https://api.anthropic.com/v1" : "https://provider.example/v1";
@@ -767,8 +767,8 @@ View AddModelDialog(DialogContext dialog, AddModelProfile add_model, std::functi
         .With(Spacing(8.0F), CrossAlign(CrossAxisAlignment::End)));
     if (auto status = test_status(id)) content.push_back(std::move(*status));
     auto disclosure = UseEnvironment<ChipStyle>();
-    disclosure.background = color.surface_container_low;
-    disclosure.border = Border{Color::Transparent()};
+    disclosure.normal.background = color.surface_container_low;
+    disclosure.normal.border = Border{Color::Transparent()};
     disclosure.label_style = {Font::System(12.0F).WithWeight(FontWeight::Medium), color.on_surface_variant};
     disclosure.minimum_height = 28.0F;
     disclosure.icon_size = 13.0F;
@@ -824,7 +824,7 @@ View EditModelDialog(DialogContext dialog, ModelChoice current, EditModelProfile
   const auto color = UseTheme().colors;
   const auto buttons = UseEnvironment<ButtonStyle>();
   auto fields = UseEnvironment<TextFieldStyle>();
-  fields.show_label = false;
+  fields.label_placement = TextFieldLabelPlacement::Hidden;
   const auto invalid_limits = UseString(::app::strings::ui_model_token_limit_invalid);
   const auto save = [dialog, current, edit_model, endpoint, key, clear_key, limits, image_input, strengths, saving, error, tasks, invalid_limits] {
     if (saving.Get() || TrimModelField(endpoint->text).empty()) return;
@@ -928,14 +928,14 @@ View RunOptionTrigger(std::string value, StringResource label, std::string key, 
   const auto& colors = theme.colors;
   const auto compact = UseViewportClass() == ViewportClass::Compact;
   auto style = UseEnvironment<ChipStyle>();
-  style.background = colors.surface_container_low;
-  style.border = Border{Color::Transparent()};
+  style.normal.background = colors.surface_container_low;
+  style.normal.border = Border{Color::Transparent()};
   style.label_style = {Font::FromFamily(theme.typography.family, theme.typography.body_small).WithWeight(FontWeight::Medium), ink};
   style.padding = EdgeInsets::Symmetric(8.0F, 3.0F);
   style.minimum_height = 32.0F;
   style.icon_size = 14.0F;
   style.icon_spacing = 5.0F;
-  style.corner_radii = CornerRadii{7.0F};
+  style.normal.corner_radii = CornerRadii{7.0F};
   const float max_width = permission ? 170.0F : compact ? 156.0F : 240.0F;
   const auto semantics = Semantics{.role = SemanticRole::Button, .label = label, .value = value};
   if (brand) {
@@ -950,7 +950,8 @@ View RunOptionTrigger(std::string value, StringResource label, std::string key, 
       return true;
     }).With(anchor, Focusable{}, Enabled(enabled), Frame{.max_width = max_width, .min_height = style.minimum_height},
         Padding(style.padding), Spacing(style.icon_spacing), CrossAlign(CrossAxisAlignment::Center),
-        CornerRadius(style.corner_radii), Background(style.background), semantics).Key(std::move(key));
+        CornerRadius(style.normal.corner_radii.value_or(CornerRadii{})),
+        Background(style.normal.background.value_or(Color::Transparent())), semantics).Key(std::move(key));
   }
   const auto& icon = permission ? ::app::images::shield : ::app::images::chevron_down;
   return ProvideEnvironment(style, Chip(icon, std::move(value)).OnClick(std::move(open))
@@ -1025,7 +1026,7 @@ View RunSettingsControls(std::shared_ptr<RunSettings> settings, State<kit::UserR
   }
   if (extra_action) {
     auto style = UseEnvironment<ButtonStyle>();
-    style.background = Color::Transparent();
+    style.normal.background = Color::Transparent();
     style.label_style = {Font::System(12.0F).WithWeight(FontWeight::Medium), colors.on_surface_variant};
     style.padding = EdgeInsets::Symmetric(7.0F, 5.0F);
     style.minimum_height = 32.0F;

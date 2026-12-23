@@ -1,7 +1,7 @@
 #include "reply_actions.h"
 #include "preview_theme.h"
 
-#include <huxerui/clipboard.h>
+#include <huxerui/transfer.h>
 #include <huxerui/markdown.h>
 #include <nlohmann/json.hpp>
 
@@ -123,7 +123,7 @@ View ReplyToolbar(std::shared_ptr<ReplyActionState> state, std::shared_ptr<const
     style.icon_size = 16.0F;
     style.minimum_interactive_size = 28.0F;
     style.state_layer_size = 28.0F;
-    if (selected.value_or(false)) style.foreground = theme.colors.primary;
+    if (selected.value_or(false)) style.normal.foreground = theme.colors.primary;
     auto button = IconButton(image, label).OnClick(std::move(action)).With(Tooltip(label), Enabled(enabled),
         PointerCursor(PointerCursorKind::Hand), Semantics{.role = SemanticRole::Button, .label = label, .selected = selected});
     return ProvideEnvironment(style, std::move(button)).Key(std::move(key));

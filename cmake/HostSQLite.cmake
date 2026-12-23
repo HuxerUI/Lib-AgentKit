@@ -15,7 +15,7 @@ function(agentkit_host_use_sqlite_session_store target)
         huxerui_use_library(${target}
                 TARGET HuxerUI::SQLite
                 URL "https://github.com/HuxerUI/Lib-SQLite.git"
-                COMMIT "882665a9772cc973b1cbfb7f491913703da1d636"
+                COMMIT "71110ba92181cc20f25e273ed8ef0487c28f706a"
         )
     endif ()
 endfunction()

@@ -16,7 +16,7 @@ function(agentkit_preview_link_pdf target)
         huxerui_use_library(${target}
                 TARGET HuxerUI::PDF
                 URL "https://github.com/HuxerUI/Lib-PDF.git"
-                COMMIT "bf83c9a5a826078de1f17bc05e7dc9fe9ef46118"
+                COMMIT "10aab3d2c60555ee13136ba6fe10cad66a9e0452"
         )
     endif ()
     if (NOT HUXERUI_LIBRARY_GRAPH_ONLY)

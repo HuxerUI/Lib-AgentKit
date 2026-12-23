@@ -186,7 +186,7 @@ View GoalPanel(std::shared_ptr<kit::Conversation> conversation, std::shared_ptr<
   const auto primary = PreviewPrimaryButton(button_style, colors);
   const auto secondary = PreviewSecondaryButton(button_style, colors);
   auto fields = UseEnvironment<TextFieldStyle>();
-  fields.show_label = false;
+  fields.label_placement = TextFieldLabelPlacement::Hidden;
   auto destructive = secondary;
   destructive.label_style.foreground = colors.error;
   Lifecycle([scope, conversation, snapshot, error] {

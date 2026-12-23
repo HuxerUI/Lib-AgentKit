@@ -4,7 +4,7 @@
 #include "preview_theme.h"
 
 #include <app_resources.h>
-#include <huxerui/clipboard.h>
+#include <huxerui/transfer.h>
 #include <huxerui/huxerui.h>
 #include <huxerui/markdown.h>
 #include <huxerui/task.h>
@@ -546,14 +546,14 @@ Task<std::string> ExportReportFileAsync(std::shared_ptr<FilePicker> picker, File
   if (!co_await staged.WriteStringAsync(content)) {
     co_return std::string("Could not prepare export file.");
   }
-  const bool saved = co_await picker->SaveFileAsync(staged, {
+  const bool saved = (co_await picker->SaveFileAsync(staged, {
       .suggested_name = std::move(suggested_name),
       .filter = {
           .name = std::move(filter_name),
           .extensions = {std::move(extension)},
           .content_types = {std::move(mime)},
       },
-  });
+  })).saved;
   static_cast<void>(co_await staged.DeleteAsync());
   co_return saved ? std::string("OK") : std::string{};
 }

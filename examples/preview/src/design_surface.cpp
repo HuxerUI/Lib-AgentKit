@@ -553,7 +553,7 @@ View SurfaceField(const a2ui::ComponentContext& context, std::string label, std:
   const auto text = current ? *current : std::string{};
   const auto editing = UseState(TextEditingValue::FromText(text));
   auto style = PreviewFormFieldStyle(UseEnvironment<TextFieldStyle>(), colors);
-  style.show_label = false;
+  style.label_placement = TextFieldLabelPlacement::Hidden;
   style.outlined.background = tone.in_hero ? WithAlpha(Color::White(), 0.10F) :
       tone.theme.dark ? WithAlpha(colors.surface_container_high, 0.72F) : colors.surface;
   style.outlined.border = tone.in_hero ? WithAlpha(Color::White(), 0.28F) : colors.outline;
@@ -759,19 +759,19 @@ View SurfaceElement(const a2ui::ComponentContext& context) {
     body = SurfaceField(context, label, variant, placeholder, icon);
   } else if (kind == "Button") {
     auto bstyle = UseEnvironment<ButtonStyle>();
-    bstyle.corner_radii = CornerRadii{9.0F};
+    bstyle.normal.corner_radii = CornerRadii{9.0F};
     bstyle.minimum_height = (variant == "link" || variant == "ghost") ? 30.0F : 40.0F;
     if (variant == "primary") {
       bstyle.minimum_height = 42.0F;
       bstyle.label_style = {Font::System(14.0F).WithWeight(FontWeight::SemiBold), colors.on_primary};
-      bstyle.disabled_background = PreviewTint(colors.surface_container, colors.primary, tone.theme.dark ? 0.36F : 0.42F);
-      bstyle.disabled_label = WithAlpha(colors.on_primary, 0.85F);
+      bstyle.disabled.background = PreviewTint(colors.surface_container, colors.primary, tone.theme.dark ? 0.36F : 0.42F);
+      bstyle.disabled.foreground = WithAlpha(colors.on_primary, 0.85F);
     } else if (variant == "outline") {
-      bstyle.background = tone.in_hero ? WithAlpha(Color::White(), 0.08F) : Color::Transparent();
+      bstyle.normal.background = tone.in_hero ? WithAlpha(Color::White(), 0.08F) : Color::Transparent();
       bstyle.label_style = {Font::System(13.0F).WithWeight(FontWeight::Medium),
           tone.in_hero ? Color::White() : colors.on_surface};
     } else if (variant == "secondary") {
-      bstyle.background = tone.in_hero ? WithAlpha(Color::White(), 0.16F) : colors.surface_container_high;
+      bstyle.normal.background = tone.in_hero ? WithAlpha(Color::White(), 0.16F) : colors.surface_container_high;
       bstyle.label_style = {Font::System(13.0F).WithWeight(FontWeight::Medium),
           tone.in_hero ? Color::White() : colors.on_surface};
     } else {
@@ -864,7 +864,7 @@ ThemeDefinition BuildSurfaceControls(const ResolvedDesignTheme& resolved) {
   const auto& colors = theme.colors;
   ThemeDefinition overrides = MaterialThemeDefinition(theme);
   auto button = PreviewSecondaryButton(ButtonStyle::Default(), colors);
-  button.corner_radii = CornerRadii{9.0F};
+  button.normal.corner_radii = CornerRadii{9.0F};
   button.minimum_height = 38.0F;
   button.indication = PreviewRowIndication(theme, 9.0F);
   overrides.Set(std::move(button));
@@ -887,13 +887,13 @@ ThemeDefinition BuildSurfaceControls(const ResolvedDesignTheme& resolved) {
   overrides.Set(std::move(tabs));
 
   auto chip = ChipStyle::Default();
-  chip.background = colors.surface_container_high;
-  chip.selected_background = colors.primary;
+  chip.normal.background = colors.surface_container_high;
+  chip.selected.background = colors.primary;
   chip.label_style = {Font::System(12.5F).WithWeight(FontWeight::Medium), colors.on_surface};
-  chip.selected_label = colors.on_primary;
-  chip.border = Border{colors.outline, 1.0F};
-  chip.selected_border = Border{colors.primary, 1.0F};
-  chip.corner_radii = CornerRadii{999.0F};
+  chip.selected.foreground = colors.on_primary;
+  chip.normal.border = Border{colors.outline, 1.0F};
+  chip.selected.border = Border{colors.primary, 1.0F};
+  chip.normal.corner_radii = CornerRadii{999.0F};
   chip.minimum_height = 30.0F;
   overrides.Set(std::move(chip));
 

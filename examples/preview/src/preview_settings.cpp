@@ -300,7 +300,7 @@ View McpServerDialog(DialogContext dialog, McpServer initial, State<PreviewSetti
   const auto& colors = UseTheme().colors;
   const auto style = UseEnvironment<ButtonStyle>();
   auto fields = UseEnvironment<TextFieldStyle>();
-  fields.show_label = false;
+  fields.label_placement = TextFieldLabelPlacement::Hidden;
   const auto save = [initial, name, endpoint, token, oauth, legacy, local, executable, directory, arguments, draft, dialog, error] {
     auto server = initial;
     server.name = TrimModelField(name->text);
@@ -732,7 +732,7 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
   const bool compact = viewport == ViewportClass::Compact;
   const bool stack_fields = viewport != ViewportClass::Expanded;
   auto fields = UseEnvironment<TextFieldStyle>();
-  fields.show_label = false;
+  fields.label_placement = TextFieldLabelPlacement::Hidden;
   const auto secondary = PreviewSecondaryButton(UseEnvironment<ButtonStyle>(), colors);
   const auto danger = PreviewDangerButton(UseEnvironment<ButtonStyle>(), colors);
   const auto save = [current, draft, file, tasks, error, busy, apply_file_access, apply_web_search, mcp, models] {
@@ -783,10 +783,10 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
         .Style({Font::System(22.0F).WithWeight(FontWeight::SemiBold), colors.on_surface}).Key("settings-section-title");
     if (category.section == SettingsSection::Models && add_model) {
       auto action_style = UseEnvironment<ChipStyle>();
-      action_style.background = Color::Transparent();
-      action_style.border = Border{Color::Transparent()};
+      action_style.normal.background = Color::Transparent();
+      action_style.normal.border = Border{Color::Transparent()};
       action_style.label_style = {Font::System(13.0F).WithWeight(FontWeight::Medium), colors.primary};
-      action_style.corner_radii = CornerRadii{7.0F};
+      action_style.normal.corner_radii = CornerRadii{7.0F};
       action_style.minimum_height = 34.0F;
       action_style.icon_size = 16.0F;
       action_style.icon_spacing = 5.0F;
@@ -1226,10 +1226,10 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
       }
     }
     auto tpl_chip_style = UseEnvironment<ChipStyle>();
-    tpl_chip_style.background = colors.surface_container_high;
-    tpl_chip_style.border = Border{PreviewHairline(colors), 1.0F};
+    tpl_chip_style.normal.background = colors.surface_container_high;
+    tpl_chip_style.normal.border = Border{PreviewHairline(colors), 1.0F};
     tpl_chip_style.label_style = {Font::System(12.5F).WithWeight(FontWeight::Medium), colors.on_surface};
-    tpl_chip_style.corner_radii = CornerRadii{8.0F};
+    tpl_chip_style.normal.corner_radii = CornerRadii{8.0F};
     tpl_chip_style.minimum_height = 30.0F;
     tpl_chip_style.padding = EdgeInsets::Symmetric(10.0F, 4.0F);
     tpl_chip_style.icon_size = 13.0F;
@@ -1393,14 +1393,14 @@ View PreviewSettingsPage(State<PreviewSettings> current, State<PreviewSettings> 
             co_return;
           }
           auto source = std::move(prepared).Value();
-          const bool saved = co_await picker->SaveFileAsync(source, {
+          const bool saved = (co_await picker->SaveFileAsync(source, {
               .suggested_name = "ganwork-settings.ganwork",
               .filter = {
                   .name = "GanWork Configuration",
                   .extensions = {std::string(GanWorkConfigExtension)},
                   .content_types = {std::string(GanWorkConfigMimeType)},
               },
-          });
+          })).saved;
           static_cast<void>(co_await source.DeleteAsync());
           if (saved) transfer_notice = exported_text;
           transfer_busy = false;

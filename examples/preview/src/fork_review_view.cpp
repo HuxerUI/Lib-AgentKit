@@ -31,13 +31,13 @@ using OpenSession = std::function<void(kit::SessionId)>;
 using ReviewList = std::vector<kit::ForkReviewSummary>;
 
 ButtonStyle ComparisonLinkStyle(ButtonStyle style, const ColorScheme& colors) {
-  style.background = Color::Transparent();
-  style.disabled_background = Color::Transparent();
+  style.normal.background = Color::Transparent();
+  style.disabled.background = Color::Transparent();
   style.label_style = {Font::System(13.0F).WithWeight(FontWeight::Medium), colors.on_primary_container};
-  style.disabled_label = colors.on_surface_variant;
+  style.disabled.foreground = colors.on_surface_variant;
   style.padding = EdgeInsets::Symmetric(8.0F, 4.0F);
   style.minimum_height = 34.0F;
-  style.corner_radii = CornerRadii{6.0F};
+  style.normal.corner_radii = CornerRadii{6.0F};
   return style;
 }
 

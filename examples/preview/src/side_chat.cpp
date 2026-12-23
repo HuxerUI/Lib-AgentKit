@@ -7,8 +7,8 @@
 #include "workspace_evidence.h"
 
 #include <app_resources.h>
-#include <huxerui/clipboard.h>
-#include <huxerui/file_drop.h>
+#include <huxerui/transfer.h>
+#include <huxerui/external_drop.h>
 #include <huxerui/huxerui.h>
 
 #include <algorithm>
@@ -124,8 +124,8 @@ struct SideChatHost {
 };
 
 ButtonStyle SelectionActionStyle(ButtonStyle style, const ColorScheme& colors) {
-  style.background = Color::Transparent();
-  style.disabled_background = Color::Transparent();
+  style.normal.background = Color::Transparent();
+  style.disabled.background = Color::Transparent();
   style.label_style = {Font::System(12.0F).WithWeight(FontWeight::Medium), colors.on_surface_variant};
   style.padding = EdgeInsets::Symmetric(7.0F, 4.0F);
   style.minimum_height = 32.0F;
@@ -514,7 +514,7 @@ View PreviewDraftComposer(PreviewDraftComposerOptions options) {
   }
   const bool can_send = options.editing && options.send_available();
   auto field = UseEnvironment<TextFieldStyle>();
-  field.show_label = false;
+  field.label_placement = TextFieldLabelPlacement::Hidden;
   field.standard.border = field.standard.hovered_border = field.standard.focused_border = Color::Transparent();
   field.standard.minimum_height = 0.0F;
   const auto font = Font::FromFamily(theme.typography.family, theme.typography.body_large);
@@ -549,9 +549,9 @@ View PreviewDraftComposer(PreviewDraftComposerOptions options) {
   auto send = UseEnvironment<IconButtonStyle>();
   send.icon_size = 20.0F;
   send.minimum_interactive_size = send.state_layer_size = 38.0F;
-  send.corner_radius = 11.0F;
-  send.foreground = colors.on_primary;
-  send.disabled_foreground = colors.on_surface_variant;
+  send.normal.corner_radii = CornerRadii{11.0F};
+  send.normal.foreground = colors.on_primary;
+  send.disabled.foreground = colors.on_surface_variant;
   content.push_back(Row {
     options.controls ? View(Column {*options.controls}.With(Grow(), CrossAlign(CrossAxisAlignment::Stretch))) : View(Spacer()),
     ProvideEnvironment(send, IconButton(::app::images::send, ::app::strings::ui_send).OnClick(options.submit)
@@ -569,15 +569,15 @@ View PreviewDraftComposer(PreviewDraftComposerOptions options) {
     auto import_files = options.attachment_import->import_files;
     panel = std::move(panel)
         .With(FileDropTarget::Accepts({.allows_multiple = true}))
-        .On<FileDropEvents::Entered>([drop_hover](const FileDropOffer&, const FileDropEvent&) { drop_hover = true; })
-        .On<FileDropEvents::Exited>([drop_hover](const FileDropOffer&, const FileDropEvent&) { drop_hover = false; })
-        .On<FileDropEvents::Failed>([drop_hover, on_import_error = options.on_import_error](const IoError& err, const FileDropEvent&) {
+        .On<FileDropEvents::Entered>([drop_hover](const ExternalDropOffer&, const ExternalDropEvent&) { drop_hover = true; })
+        .On<FileDropEvents::Exited>([drop_hover](const ExternalDropOffer&, const ExternalDropEvent&) { drop_hover = false; })
+        .On<FileDropEvents::Failed>([drop_hover, on_import_error = options.on_import_error](const IoError& err, const ExternalDropEvent&) {
           drop_hover = false;
           if (!err.message.empty() && on_import_error) on_import_error(err.message);
         })
         .On<FileDropEvents::Dropped>([drop_hover, tasks, import_files = std::move(import_files),
                                       sources = *options.sources, on_import_error = options.on_import_error](
-            const std::vector<FileReference>& files, const FileDropEvent&) {
+            const std::vector<FileReference>& files, const ExternalDropEvent&) {
           drop_hover = false;
           if (files.empty()) return;
           tasks.Launch([import_files, files, sources, on_import_error]() -> Task<void> {

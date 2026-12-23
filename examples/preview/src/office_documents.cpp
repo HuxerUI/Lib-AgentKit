@@ -309,14 +309,14 @@ kit::JsonSchema CreateExcelSchema() {
 #if defined(AGENTKIT_PREVIEW_HAS_OFFICE)
 ButtonStyle QuietOfficeBarButton(ButtonStyle style, const ThemeSpec& theme, bool active = false) {
   const auto& colors = theme.colors;
-  style.background = active ? colors.primary_container : Color::Transparent();
-  style.disabled_background = Color::Transparent();
+  style.normal.background = active ? colors.primary_container : Color::Transparent();
+  style.disabled.background = Color::Transparent();
   style.label_style = {Font::System(12.0F).WithWeight(active ? FontWeight::SemiBold : FontWeight::Medium),
                        active ? colors.on_primary_container : colors.on_surface_variant};
-  style.disabled_label = PreviewTint(colors.surface, colors.on_surface_variant, 0.45F);
+  style.disabled.foreground = PreviewTint(colors.surface, colors.on_surface_variant, 0.45F);
   style.padding = EdgeInsets::Symmetric(8.0F, 3.0F);
   style.minimum_height = 26.0F;
-  style.corner_radii = CornerRadii{6.0F};
+  style.normal.corner_radii = CornerRadii{6.0F};
   style.indication = PreviewRowIndication(theme, 6.0F);
   return style;
 }
@@ -416,7 +416,7 @@ View OfficeWorkbenchPanelView(std::string path, bool allow_edit, std::string dis
           .filter = {.name = filter_label, .extensions = {filter_ext}},
       };
       if (!document) {
-        const bool ok = co_await picker->SaveFileAsync(src, options);
+        const bool ok = (co_await picker->SaveFileAsync(src, options)).saved;
         saving = false;
         if (ok) save_notice = saved_label;
         co_return;
@@ -434,7 +434,7 @@ View OfficeWorkbenchPanelView(std::string path, bool allow_edit, std::string dis
         error = export_failed;
         co_return;
       }
-      const bool ok = co_await picker->SaveFileAsync(temp, options);
+      const bool ok = (co_await picker->SaveFileAsync(temp, options)).saved;
       static_cast<void>(co_await temp.DeleteAsync());
       saving = false;
       if (ok) save_notice = saved_label;

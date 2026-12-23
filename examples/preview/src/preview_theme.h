@@ -52,13 +52,13 @@ inline huxerui::View PreviewFloatingSheet(huxerui::View child, const huxerui::Th
 }
 
 inline huxerui::ButtonStyle PreviewSecondaryButton(huxerui::ButtonStyle style, const huxerui::ColorScheme& colors) {
-  style.background = colors.surface_container_high;
+  style.normal.background = colors.surface_container_high;
   style.label_style = {huxerui::Font::System(13.0F).WithWeight(huxerui::FontWeight::Medium), colors.on_surface};
-  style.disabled_background = colors.surface_container_low;
-  style.disabled_label = colors.on_surface_variant;
+  style.disabled.background = colors.surface_container_low;
+  style.disabled.foreground = colors.on_surface_variant;
   style.minimum_height = 32.0F;
   style.padding = huxerui::EdgeInsets::Symmetric(12.0F, 5.0F);
-  style.corner_radii = huxerui::CornerRadii{8.0F};
+  style.normal.corner_radii = huxerui::CornerRadii{8.0F};
   return style;
 }
 
@@ -66,31 +66,31 @@ inline huxerui::ButtonStyle PreviewDangerButton(huxerui::ButtonStyle style, cons
   style = PreviewSecondaryButton(std::move(style), colors);
   auto tint = colors.error;
   tint.alpha = 0.10F;
-  style.background = tint;
+  style.normal.background = tint;
   style.label_style.foreground = colors.error;
-  style.disabled_background = colors.surface_container_low;
-  style.disabled_label = colors.on_surface_variant;
+  style.disabled.background = colors.surface_container_low;
+  style.disabled.foreground = colors.on_surface_variant;
   return style;
 }
 
 inline huxerui::ButtonStyle PreviewPrimaryButton(huxerui::ButtonStyle style, const huxerui::ColorScheme& colors) {
   style = PreviewSecondaryButton(std::move(style), colors);
-  style.background = colors.primary;
+  style.normal.background = colors.primary;
   style.label_style.font = style.label_style.font.WithWeight(huxerui::FontWeight::SemiBold);
   style.label_style.foreground = colors.on_primary;
-  style.disabled_background = colors.surface_container_high;
-  style.disabled_label = colors.on_surface_variant;
+  style.disabled.background = colors.surface_container_high;
+  style.disabled.foreground = colors.on_surface_variant;
   return style;
 }
 
 inline huxerui::IconButtonStyle PreviewChromeIconStyle(const huxerui::ThemeSpec& theme) {
   using namespace huxerui;
   auto style = IconButtonStyle::Default();
-  style.foreground = theme.colors.on_surface_variant;
+  style.normal.foreground = theme.colors.on_surface_variant;
   style.icon_size = 18.0F;
   style.minimum_interactive_size = 34.0F;
   style.state_layer_size = 32.0F;
-  style.corner_radius = 8.0F;
+  style.normal.corner_radii = CornerRadii{8.0F};
   auto indication = theme.interactions.indication;
   auto hover = theme.colors.on_surface;
   hover.alpha = 0.08F;
@@ -302,16 +302,16 @@ inline huxerui::View PreviewControlsTheme(huxerui::View content) {
     overrides.Set(PreviewFormFieldStyle(UseEnvironment<TextFieldStyle>(), colors));
     overrides.Set(DividerStyle{PreviewHairline(colors)});
     auto menu = UseEnvironment<MenuStyle>();
-    menu.background = colors.surface_container;
+    menu.surface.background = colors.surface_container;
     menu.foreground = colors.on_surface;
     menu.icon_tint = colors.on_surface_variant;
     menu.separator_color = PreviewHairline(colors);
-    menu.corner_radii = CornerRadii{10.0F};
+    menu.surface.corner_radii = CornerRadii{10.0F};
     menu.minimum_item_height = 34.0F;
     menu.item_indication = PreviewRowIndication(theme, 7.0F);
     overrides.Set(std::move(menu));
     auto tooltip = UseEnvironment<TooltipStyle>();
-    tooltip.background = colors.inverse_surface;
+    tooltip.surface.background = colors.inverse_surface;
     tooltip.text_style.foreground = colors.inverse_on_surface;
     overrides.Set(std::move(tooltip));
     auto scroll = UseEnvironment<ScrollBarStyle>();
@@ -326,8 +326,8 @@ inline huxerui::View PreviewControlsTheme(huxerui::View content) {
     select.minimum_height = 36.0F;
     select.minimum_width = 72.0F;
     select.corner_radii = CornerRadii{8.0F};
-    select.popup_background = colors.surface_container;
-    select.popup_corner_radii = CornerRadii{10.0F};
+    select.popup_surface.background = colors.surface_container;
+    select.popup_surface.corner_radii = CornerRadii{10.0F};
     select.active_item_background = colors.surface_container_high;
     select.selected_item_background = colors.primary_container;
     select.indication = PreviewRowIndication(theme, 8.0F);
@@ -371,7 +371,7 @@ inline huxerui::View PreviewControlsTheme(huxerui::View content) {
     overrides.Set(std::move(sw));
     auto dialog = UseEnvironment<DialogStyle>();
     dialog.scrim = colors.scrim;
-    dialog.background = colors.surface_container;
+    dialog.surface.background = colors.surface_container;
     dialog.title_style = {Font::System(20.0F).WithWeight(FontWeight::SemiBold), colors.on_surface};
     dialog.message_style = {Font::System(14.0F), colors.on_surface_variant};
     dialog.positive_action_style.foreground = colors.on_primary;

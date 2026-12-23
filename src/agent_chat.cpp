@@ -1,6 +1,6 @@
 #include <huxerui/agentkit/chat.h>
-#include <huxerui/clipboard.h>
-#include <huxerui/file_drop.h>
+#include <huxerui/transfer.h>
+#include <huxerui/external_drop.h>
 #include <huxerui/huxerui.h>
 #include <huxerui/markdown.h>
 
@@ -267,7 +267,7 @@ StringVariant AuthorLabel(MessageAuthor author, std::string_view agent) {
 }
 
 TextFieldStyle ChatFieldStyle(TextFieldStyle style, const TextStyle& text, Color placeholder) {
-  style.show_label = false;
+  style.label_placement = TextFieldLabelPlacement::Hidden;
   style.standard.border = Color::Transparent();
   style.standard.hovered_border = Color::Transparent();
   style.standard.focused_border = Color::Transparent();
@@ -279,8 +279,8 @@ TextFieldStyle ChatFieldStyle(TextFieldStyle style, const TextStyle& text, Color
 }
 
 ButtonStyle ChatActionStyle(ButtonStyle style, const ThemeSpec& theme) {
-  style.background = Color::Transparent();
-  style.disabled_background = Color::Transparent();
+  style.normal.background = Color::Transparent();
+  style.disabled.background = Color::Transparent();
   style.label_style = {Font::System(12.0F).WithWeight(FontWeight::Medium), theme.colors.on_surface_variant};
   style.padding = EdgeInsets::Symmetric(7.0F, 4.0F);
   style.minimum_height = 32.0F;
@@ -289,11 +289,11 @@ ButtonStyle ChatActionStyle(ButtonStyle style, const ThemeSpec& theme) {
 
 View ChatBackAction(const ThemeSpec& theme, std::function<void()> back) {
   auto style = IconButtonStyle::Default();
-  style.foreground = theme.colors.on_surface_variant;
+  style.normal.foreground = theme.colors.on_surface_variant;
   style.icon_size = 18.0F;
   style.minimum_interactive_size = 34.0F;
   style.state_layer_size = 32.0F;
-  style.corner_radius = 7.0F;
+  style.normal.corner_radii = CornerRadii{7.0F};
   style.indication = theme.interactions.indication;
   style.indication->hover.reset();
   style.indication->press.reset();
@@ -477,13 +477,13 @@ View ComposerSendControl(StringVariant label, const char* key, std::function<voi
   const bool enabled = send_available();
   if (bubbles) return detail::ChatSendAction(label, key, std::move(send), enabled, colors, UseEnvironment<IconButtonStyle>());
   auto style = UseEnvironment<ButtonStyle>();
-  style.background = colors.primary;
+  style.normal.background = colors.primary;
   style.label_style = {Font::System(13.0F).WithWeight(FontWeight::SemiBold), colors.on_primary};
-  style.disabled_background = colors.surface_container_high;
-  style.disabled_label = colors.on_surface_variant;
+  style.disabled.background = colors.surface_container_high;
+  style.disabled.foreground = colors.on_surface_variant;
   style.minimum_height = 34.0F;
   style.padding = EdgeInsets::Symmetric(11.0F, 5.0F);
-  style.corner_radii = CornerRadii{6.0F};
+  style.normal.corner_radii = CornerRadii{6.0F};
   return detail::ChatControlWithIcons(Button(label).OnClick(std::move(send)).With(Enabled(enabled)).Key(key),
       style, enabled ? colors.on_primary : colors.on_surface_variant, detail::ChatControlIcon::Send);
 }
@@ -1300,9 +1300,9 @@ View ApprovalActions(std::shared_ptr<Conversation> conversation, TaskScope tasks
   };
   auto secondary = secondary_style;
   secondary.padding = EdgeInsets::Symmetric(12.0F, 5.0F);
-  secondary.corner_radii = CornerRadii{7.0F};
+  secondary.normal.corner_radii = CornerRadii{7.0F};
   auto primary = secondary;
-  primary.background = colors.primary_container;
+  primary.normal.background = colors.primary_container;
   primary.label_style.foreground = colors.on_primary_container;
   return Row{Spacer(), Flow{
       ProvideEnvironment(secondary, Button(std::move(deny)).OnClick([submit] { submit(ApprovalDecision::Deny); })
@@ -1725,7 +1725,7 @@ View SideChatContent(std::shared_ptr<const SideChatRequest> request, ViewHandle 
     });
   };
   auto close_style = UseEnvironment<ButtonStyle>();
-  close_style.background = Color::Transparent();
+  close_style.normal.background = Color::Transparent();
   close_style.label_style = {Font::System(12.0F), colors.on_surface_variant};
   close_style.padding = EdgeInsets::Symmetric(7.0F, 3.0F);
   close_style.minimum_height = 30.0F;
@@ -1779,7 +1779,7 @@ View SideChatContent(std::shared_ptr<const SideChatRequest> request, ViewHandle 
         CrossAlign(CrossAxisAlignment::Stretch), ClipChildren{}));
   } else {
     auto style = UseEnvironment<TextFieldStyle>();
-    style.show_label = false;
+    style.label_placement = TextFieldLabelPlacement::Hidden;
     style.text_style.foreground = colors.on_surface;
     style.placeholder_style.foreground = colors.on_surface_variant;
     style.caret = colors.on_primary_container;
@@ -2131,8 +2131,8 @@ public:
 
   void OnScrollActivity(ViewNode&, const ScrollActivity& activity) override {
     const bool direct = activity.source == ScrollSource::Drag || activity.source == ScrollSource::Wheel ||
-        activity.source == ScrollSource::Scrollbar || activity.source == ScrollSource::Momentum ||
-        activity.source == ScrollSource::Accessibility;
+        activity.source == ScrollSource::Gesture || activity.source == ScrollSource::Scrollbar ||
+        activity.source == ScrollSource::Momentum || activity.source == ScrollSource::Accessibility;
     if (!direct) return;
     config_.disclosure->reset();
     pending_->reset();
@@ -2276,7 +2276,7 @@ static View ChatHistoryViewport(View history, ScrollController controller, std::
   const auto viewport = controller.Metrics();
   std::vector<View> layers{std::move(history)};
   if (count && viewport.maximum_offset - viewport.offset > 24.0F) {
-    style.foreground = theme.colors.on_surface_variant;
+    style.normal.foreground = theme.colors.on_surface_variant;
     style.icon_size = 16.0F;
     style.minimum_interactive_size = 34.0F;
     style.state_layer_size = 32.0F;
@@ -3185,11 +3185,11 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
         alert_row.push_back(Text(blocked->message, TextRole::Label).Key("agent-chat-retry-blocked"));
       } else {
         auto retry_style = action_style;
-        retry_style.background = theme.colors.surface_container;
+        retry_style.normal.background = theme.colors.surface_container;
         retry_style.label_style = {Font::System(12.0F).WithWeight(FontWeight::Medium), theme.colors.on_surface};
         retry_style.padding = EdgeInsets::Symmetric(12.0F, 5.0F);
         retry_style.minimum_height = 28.0F;
-        retry_style.corner_radii = CornerRadii{8.0F};
+        retry_style.normal.corner_radii = CornerRadii{8.0F};
         alert_row.push_back(ProvideEnvironment(retry_style,
             Button(huxerui_agentkit::strings::ui_retry).OnClick([conversation, tasks, error, sending, history_owner, source = last_root->id] {
               if (sending.Get()) return;
@@ -3298,7 +3298,7 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
   }
   std::vector<View> actions;
   auto compact_action = UseEnvironment<IconButtonStyle>();
-  compact_action.foreground = theme.colors.on_surface_variant;
+  compact_action.normal.foreground = theme.colors.on_surface_variant;
   compact_action.icon_size = 16.0F;
   compact_action.minimum_interactive_size = 34.0F;
   compact_action.state_layer_size = 32.0F;
@@ -3415,14 +3415,14 @@ static View ConversationChatView(std::shared_ptr<Conversation> conversation, Age
     auto import_files = options.composer.attachment_import->import_files;
     return std::move(target)
         .With(FileDropTarget::Accepts({.allows_multiple = true}))
-        .On<FileDropEvents::Entered>([drop_hover](const FileDropOffer&, const FileDropEvent&) { drop_hover = true; })
-        .On<FileDropEvents::Exited>([drop_hover](const FileDropOffer&, const FileDropEvent&) { drop_hover = false; })
-        .On<FileDropEvents::Failed>([drop_hover, error](const IoError& err, const FileDropEvent&) {
+        .On<FileDropEvents::Entered>([drop_hover](const ExternalDropOffer&, const ExternalDropEvent&) { drop_hover = true; })
+        .On<FileDropEvents::Exited>([drop_hover](const ExternalDropOffer&, const ExternalDropEvent&) { drop_hover = false; })
+        .On<FileDropEvents::Failed>([drop_hover, error](const IoError& err, const ExternalDropEvent&) {
           drop_hover = false;
           if (!err.message.empty()) error = err.message;
         })
         .On<FileDropEvents::Dropped>([drop_hover, tasks, import_files = std::move(import_files), draft_sources, error](
-            const std::vector<FileReference>& files, const FileDropEvent&) {
+            const std::vector<FileReference>& files, const ExternalDropEvent&) {
           drop_hover = false;
           if (files.empty()) return;
           tasks.Launch([import_files, files, draft_sources, error]() -> Task<void> {

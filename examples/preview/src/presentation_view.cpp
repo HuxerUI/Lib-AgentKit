@@ -211,8 +211,8 @@ PresentationOutline EditedOutline(const FormDraft& draft) {
 }
 
 ButtonStyle PresentationNavigationStyle(ButtonStyle action, Color ink) {
-  action.background = Color::Transparent();
-  action.disabled_background = Color::Transparent();
+  action.normal.background = Color::Transparent();
+  action.disabled.background = Color::Transparent();
   action.label_style = {Font::System(12.0F).WithWeight(FontWeight::Medium), ink};
   action.padding = EdgeInsets::Symmetric(6.0F, 4.0F);
   action.minimum_height = 28.0F;

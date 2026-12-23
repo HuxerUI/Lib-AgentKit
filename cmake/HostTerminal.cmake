@@ -10,6 +10,6 @@ function(agentkit_host_link_terminal target)
         huxerui_use_library(${target}
                 TARGET HuxerUI::Terminal
                 URL "https://github.com/HuxerUI/Lib-Terminal.git"
-                COMMIT "cfb3d0f23730724b90e666583e1cb0236bfba654")
+                COMMIT "62d7b944f7f912f775e0737e901b65f50a33131a")
     endif ()
 endfunction()

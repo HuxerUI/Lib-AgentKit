@@ -34,9 +34,9 @@ inline View ChatSendAction(StringVariant label, std::string key, std::function<v
   style.icon_size = 20.0F;
   style.minimum_interactive_size = 38.0F;
   style.state_layer_size = 38.0F;
-  style.corner_radius = 11.0F;
-  style.foreground = colors.on_primary;
-  style.disabled_foreground = colors.on_surface_variant;
+  style.normal.corner_radii = CornerRadii{11.0F};
+  style.normal.foreground = colors.on_primary;
+  style.disabled.foreground = colors.on_surface_variant;
   return ProvideEnvironment(style, IconButton(glyph, label).OnClick(std::move(send))
       .With(Enabled(enabled), Background(enabled ? colors.primary : colors.surface_container_high),
           CornerRadius(11.0F), Tooltip(label)).Key(std::move(key)));
