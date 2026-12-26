@@ -15,7 +15,7 @@ resources          = "resources"
 resource_namespace = "huxerui_agentkit"
 
 [dependencies]
-huxerui.huxerui    = "0.9.6"
+huxerui.huxerui    = "0.9.7"
 huxerui.markdown   = "0.3.2"
 huxerui.richeditor = "0.1.1"
 nlohmann.json      = "3.12.0"
