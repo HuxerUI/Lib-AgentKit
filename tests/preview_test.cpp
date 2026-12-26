@@ -195,6 +195,12 @@ void Wait(UiTest& preview, const std::function<bool()>& established, const char*
   if (!established()) throw std::runtime_error(message);
 }
 
+void SettlePresentationExit(UiTest& preview) {
+  preview.Pump();
+  preview.Pump(300ms);
+  preview.Pump();
+}
+
 std::optional<UiNodeQuery> MessageText(UiTest& preview, const std::string& text) {
   auto message = preview.Find(UiSelector::AllOf(
       UiSelector::Type<Text>(), UiSelector::Key("chat-selectable-text"), UiSelector::Text(text)));
@@ -336,7 +342,7 @@ void ClickPreviewMouse(UiTest& preview, Rect bounds) {
 void TapControl(UiTest& preview, UiSelector selector, const char* label, const char* scroll_key = "ppt-form-scroll",
                 float scroll_step = 95.0F) {
   auto control = preview.Find(selector);
-  Wait(preview, [&] { return control.Exists() && control.One().enabled; }, label);
+  Wait(preview, [&] { return control.Count() == 1 && control.One().enabled; }, label);
   if (!control.One().in_viewport) {
     const auto scroll = preview.Find(UiSelector::Key(scroll_key));
     if (!scroll.Exists()) throw std::runtime_error(std::string(label) + " is outside the viewport");
@@ -374,7 +380,7 @@ void TapComposerItem(UiTest& preview, const char* label) {
   }
   ClickPreviewMouse(preview, item.One().bounds);
   Wait(preview, [&] { return !item.Exists(); }, "The add menu did not close");
-  preview.Pump(250ms);
+  SettlePresentationExit(preview);
 }
 
 void TapFormButton(UiTest& preview, const char* label) {
@@ -403,6 +409,7 @@ void TapWorkspaceAction(UiTest& preview, const char* label) {
   Wait(preview, [&] { return item.Count() == 1 && item.One().enabled && !item.One().offscreen; }, label);
   item.PerformSemanticAction({SemanticActionKind::Activate, {}});
   Wait(preview, [&] { return !item.Exists(); }, "The workspace actions menu did not close");
+  SettlePresentationExit(preview);
 }
 
 UiNodeQuery ConversationRow(UiTest& preview, const std::string& title) {
@@ -524,7 +531,7 @@ void ChooseDraftAssistant(UiTest& preview, const char* label) {
       "The draft assistant option did not open");
   ClickPreviewMouse(preview, item.One().bounds);
   Wait(preview, [&] { return chosen.Exists() && !item.Exists(); }, "The draft assistant did not change");
-  preview.Pump(250ms);
+  SettlePresentationExit(preview);
 }
 
 std::string ReviewedDiff(UiTest& preview) {
@@ -669,6 +676,7 @@ void PreparePresentation(const Application& application, const File& output) {
   const auto second_preview = preview.Find(UiSelector::Text("2. Validated operations"));
   Wait(preview, [&] { return second_preview.Exists() && second_preview.One().in_viewport; }, "The preview did not offer the slide by title");
   second_preview.Tap();
+  SettlePresentationExit(preview);
   Wait(preview, [&] { return preview.Find(UiSelector::Text("Validated operations")).Exists() &&
       preview.Find(UiSelector::Key("presentation-diagram")).Exists(); },
       "Staged presentation did not preserve the edited slide and its diagram");
@@ -4382,6 +4390,7 @@ void SelectExecutionMode(UiTest& ui, const char* mode) {
   if (ui.Find(trigger).Find(UiSelector::Text(mode)).Exists()) return;
   TapControl(ui, trigger, "Open execution mode");
   TapControl(ui, UiSelector::Text(mode), mode);
+  SettlePresentationExit(ui);
   if (std::string_view(mode) == "Full Access") {
     TapFormButton(ui, "Allow");
     Wait(ui, [&] { return !ui.Find(ButtonText("Allow")).Exists(); }, "Execution mode confirmation did not close");
@@ -4432,7 +4441,7 @@ void VerifyPreviewRunSettings(const File& root) {
     item.PerformSemanticAction({SemanticActionKind::Activate, {}});
     Wait(preview, [&] { return !item.Exists(); },
         "Selecting an option did not close the setting menu");
-    preview.Pump(250ms);
+    SettlePresentationExit(preview);
   };
   const auto enter = [&](const char* text, const char* button) {
     auto input = preview.Find(UiSelector::Key("composer"));
@@ -4835,9 +4844,10 @@ void VerifyWorktreeCopy(const File& root, bool discard = false) {
   git(code, {"init", "-b", "main"});
   git(code, {"config", "--local", "core.autocrlf", "false"});
   WriteFixture(code.Child("config.txt"), "mode=disabled\n");
+  WriteFixture(code.Child("notes.txt"), "initial notes\n");
   WriteFixture(code.Child("settings.html"), SettingsPage(false));
   WriteFixture(code.Child(".gitignore"), "ignored-notes.txt\n");
-  git(code, {"add", "--", "config.txt", "settings.html", ".gitignore"});
+  git(code, {"add", "--", "config.txt", "notes.txt", "settings.html", ".gitignore"});
   commit("Initial workspace");
   const auto pinned = git(code, {"rev-parse", "HEAD"});
   git(code, {"branch", "review/occupied", pinned});
@@ -4902,7 +4912,7 @@ void VerifyWorktreeCopy(const File& root, bool discard = false) {
     commit("Advance source after preview");
     WriteFixture(code.Child("staged.txt"), "staged after preview");
     git(code, {"add", "--", "staged.txt"});
-    WriteFixture(code.Child("config.txt"), "user edit in source\n");
+    WriteFixture(code.Child("notes.txt"), "user edit in source\n");
     dirty = git(code, {"status", "--porcelain", "-z"});
     TapFormButton(preview, "Create worktree and copy");
     Wait(preview, [&] { return preview.Find(uncertain).Exists(); },
@@ -4994,7 +5004,8 @@ void VerifyWorktreeCopy(const File& root, bool discard = false) {
         git(code, {"worktree", "list", "--porcelain"}).find("locked AgentKit:") != std::string::npos)
       throw std::runtime_error("The destination did not use a clean checkout of the approved commit");
     CheckText(copy.Child("config.txt"), "mode=disabled\n");
-    CheckText(code.Child("config.txt"), "user edit in source\n");
+    CheckText(copy.Child("notes.txt"), "initial notes\n");
+    CheckText(code.Child("notes.txt"), "user edit in source\n");
   }
   {
     UiTest preview(application, {.viewport = {1120.0F, 920.0F}});
@@ -5014,7 +5025,8 @@ void VerifyWorktreeCopy(const File& root, bool discard = false) {
     Wait(preview, [&] { return preview.Find(UiSelector::Text("Run workspace tests")).Exists(); },
         "The approved edit in the worktree did not finish");
     CheckText(copy.Child("config.txt"), "mode=enabled\n");
-    CheckText(code.Child("config.txt"), "user edit in source\n");
+    CheckText(code.Child("config.txt"), "mode=disabled\n");
+    CheckText(code.Child("notes.txt"), "user edit in source\n");
   }
   std::cout << "Preview Git worktree fork, fixed commit, and restart passed\n";
 }
@@ -11328,6 +11340,7 @@ void VerifyExtensions(const File& root, const std::string& endpoint, std::option
       tap("mcp-server-transport");
       ui.PressKey(Key::End);
       ui.PressKey(Key::Enter);
+      SettlePresentationExit(ui);
       if (endpoint == "current") tap("mcp-server-legacy");
       const auto set = [&](const char* key, const std::string& value) {
         tap(key);
@@ -11473,6 +11486,7 @@ void VerifyModelEditing(const File& root, const std::string& server) {
     TapControl(ui, UiSelector::Key(key), key, scroll_key);
     ui.PressKey(Key::End);
     ui.PressKey(Key::Enter);
+    SettlePresentationExit(ui);
   };
   const auto read_profiles = [&] {
     const auto profiles = root.Child("models").ListChildren();
@@ -11764,8 +11778,10 @@ void VerifyThemeSettings(const File& root) {
       Wait(ui, [&] { return ui.Find(UiSelector::Text(label)).Exists(); }, "An appearance palette was missing");
     }
     ui.Find(UiSelector::Text("Forest")).Tap();
+    SettlePresentationExit(ui);
     ui.Find(brightness).Tap();
     ui.Find(UiSelector::Text("Follow system")).Tap();
+    SettlePresentationExit(ui);
     TapFormButton(ui, "Save settings");
     const auto save = ui.Find(ButtonText("Save settings"));
     Wait(ui, [&] { return save.Exists() && !save.One().enabled; }, "The palette choice did not save");

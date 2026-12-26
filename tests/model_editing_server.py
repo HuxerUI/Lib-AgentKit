@@ -98,6 +98,9 @@ def verify(executable, fixture):
             model = request.get("model")
             messages = request.get("messages", [])
             text = json.dumps(messages)
+            if "Decide whether to delegate" in text:
+                self.send_stream('{"dispatches":[],"own_task":""}')
+                return
             if "Classify this request" in text:
                 phase, content = "route", '{"route":"expert-team"}'
             elif "Plan independent" in text:

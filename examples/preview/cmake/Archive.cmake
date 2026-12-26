@@ -8,7 +8,7 @@ function(agentkit_preview_link_archive target)
         huxerui_use_library(${target}
                 TARGET HuxerUI::Archive
                 URL "https://github.com/HuxerUI/Lib-Archive.git"
-                COMMIT "4029f14a25294cc371d315767297dea4e65cd416"
+                COMMIT "bd861363f8a7f9f3509d2e1889802edbe204e05d"
         )
     endif ()
 endfunction()

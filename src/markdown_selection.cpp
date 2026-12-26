@@ -164,57 +164,6 @@ void AppendSourceRange(MarkdownSourceExcerpt& excerpt, std::size_t begin, std::s
 }
 
 #ifdef HUXERUI_MARKDOWN_SOURCE_MAPPING
-struct InlineCodeBackground {
-  class Extension;
-  AttributedText text;
-  TextStyle style;
-  TextAlign alignment;
-  std::vector<TextRange> spans;
-  Color fill;
-
-  bool operator==(const InlineCodeBackground&) const = default;
-};
-
-class InlineCodeBackground::Extension final : public NodeExtension {
-public:
-  Extension(ViewNode&, const InlineCodeBackground& spec) : spec_(spec) {}
-
-  void Update(ViewNode&, const InlineCodeBackground& spec) {
-    if (spec_ == spec) return;
-    spec_ = spec;
-    bounds_.reset();
-  }
-
-  PaintInvalidation PrepareGeometry(ViewNode& node, TextMeasurer& measurer) override {
-    const auto bounds = node.ContentBounds();
-    if (bounds_ == bounds) return PaintInvalidation::None;
-    bounds_ = bounds;
-    rects_.clear();
-    if (bounds.IsEmpty()) return PaintInvalidation::Content;
-    const auto layout = measurer.CreateTextLayout(spec_.text, spec_.style, bounds.width, {.align = spec_.alignment});
-    constexpr float horizontal_inset = 3.0F;
-    for (const auto& span : spec_.spans) {
-      for (auto rect : layout.RangeRects(span)) {
-        if (rect.IsEmpty()) continue;
-        rect.x += bounds.x - horizontal_inset;
-        rect.width += 2.0F * horizontal_inset;
-        rect.y += bounds.y;
-        rects_.push_back(rect);
-      }
-    }
-    return PaintInvalidation::Content;
-  }
-
-  void PaintBehindContent(const ViewNode&, PaintContext& painter) const override {
-    for (const auto& rect : rects_) painter.DrawRect(rect, spec_.fill, CornerRadii{4.0F});
-  }
-
-private:
-  InlineCodeBackground spec_;
-  std::optional<Rect> bounds_;
-  std::vector<Rect> rects_;
-};
-
 void CollectSourceExcerpt(const markdown::MarkdownNode& node, std::size_t begin, std::size_t end,
                           MarkdownSourceExcerpt& excerpt) {
   using markdown::NodeKind;
@@ -636,21 +585,21 @@ View SelectableMarkdown(markdown::MarkdownDocument document, markdown::MarkdownO
   }
 #ifdef HUXERUI_MARKDOWN_SOURCE_MAPPING
   if (changed) options.selectable = false;
-  const auto code_style = options.style;
-  if (options.style) options.style->code_background = Color::Transparent();
-  options.decorate_text = [selectable = static_cast<bool>(changed), code_style,
+  if (options.style) {
+    if (options.style->code_background.alpha > 0.0F) {
+      options.style->inline_code_background = TextSpanBackground{
+          .color = options.style->code_background,
+          .corner_radius = 4.0F,
+          .outset = EdgeInsets::Symmetric(3.0F, 0.0F),
+      };
+    } else {
+      options.style->inline_code_background = TextSpanBackground{};
+    }
+  }
+  options.decorate_text = [selectable = static_cast<bool>(changed),
                            load = std::move(load), reading_owner = std::move(reading_owner)](
       View view, const markdown::MarkdownNode& node, const AttributedText& text, const TextStyle& style, TextAlign alignment,
       std::span<const markdown::MarkdownSourceSegment> source) {
-    if (code_style && code_style->code_background.alpha > 0.0F) {
-      std::vector<TextRange> spans;
-      for (const auto& run : text.StyleRanges()) {
-        if (run.style.font == code_style->code.font && run.style.background == Color::Transparent())
-          spans.push_back(run.range);
-      }
-      if (!spans.empty()) view = std::move(view).With(InlineCodeBackground{
-          text, style, alignment, std::move(spans), code_style->code_background});
-    }
     auto paragraph = DecorateParagraph(std::move(view), node, text, style, alignment, source, selectable, load);
     if (source.empty()) return paragraph;
     return std::move(paragraph).LayoutValue<ChatReadingPositionKey>({reading_owner, source.front().source_begin});

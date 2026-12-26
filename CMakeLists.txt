@@ -108,7 +108,7 @@ if (HUXERUI_AGENTKIT_BUILD_VIEWS)
         # Use a fresh checkout when upgrading from the locally patched dependency.
         FetchContent_Declare(huxerui_markdown
                 GIT_REPOSITORY https://github.com/HuxerUI/Lib-Markdown.git
-                GIT_TAG f1984ad166b187d7c4911860d3dfb51413afd703
+                GIT_TAG 94ccf35f1877a2a952f3f978bfde6d1e0f080227
         )
         FetchContent_MakeAvailable(huxerui_markdown)
         cmake_policy(POP)
@@ -122,7 +122,7 @@ if (HUXERUI_AGENTKIT_BUILD_VIEWS)
         include(FetchContent)
         FetchContent_Declare(agentkit_richeditor
                 GIT_REPOSITORY https://github.com/HuxerUI/Lib-RichEditor.git
-                GIT_TAG 05d7d8e7080b25f1262105e075649a4f33b3e95b
+                GIT_TAG 872089c7f24e3addc923a0cffd39af4b48f6ed5b
         )
         FetchContent_MakeAvailable(agentkit_richeditor)
         cmake_policy(POP)

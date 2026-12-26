@@ -11,7 +11,7 @@ function(agentkit_preview_link_office target)
         huxerui_use_library(${target}
                 TARGET HuxerUI::Office
                 URL "https://github.com/HuxerUI/Lib-Office.git"
-                COMMIT "fd50370026a034d1eb8a29680f136d47ab4085f2")
+                COMMIT "12ccfba7a43666dc64f9513ac727f3b7dc874784")
     endif ()
     if (NOT HUXERUI_LIBRARY_GRAPH_ONLY)
         target_compile_definitions(${target} PRIVATE AGENTKIT_PREVIEW_HAS_OFFICE=1)

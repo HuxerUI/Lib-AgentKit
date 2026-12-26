@@ -2259,9 +2259,9 @@ View RenderBrowserPresentationExport(const kit::CustomBlock& block, const File& 
 namespace {
 
 [[huxerui::composable]]
-View InlinePresentation(kit::SessionId session_id, kit::ArtifactRef artifact, std::shared_ptr<kit::Conversation> conversation,
-    std::shared_ptr<kit::AgentRuntime> runtime, kit::Revision access, State<PresentationReviewPages> pages,
-    OpenPresentationLocation open) {
+View InlinePresentation(kit::SessionId session_id, kit::ArtifactRef artifact, std::string block_id,
+    std::shared_ptr<kit::Conversation> conversation, std::shared_ptr<kit::AgentRuntime> runtime,
+    kit::Revision access, State<PresentationReviewPages> pages, OpenPresentationLocation open) {
   const auto tasks = UseTaskScope();
   const auto dialogs = UseOptionalPreviewDialogs();
   const auto theme = UseTheme();
@@ -2317,10 +2317,14 @@ View InlinePresentation(kit::SessionId session_id, kit::ArtifactRef artifact, st
   if (outline->custom_palette || outline->theme)
     heading.push_back(PresentationThemeBadge(outline.Value(), colors));
   heading.push_back(Text(StringVariant::Format(::app::strings::ui_version_0, artifact.version), TextRole::Label));
-  heading.push_back(PreviewChromeAction(::app::images::open_external,
-      StringVariant::Format(::app::strings::ui_open_presentation, title, artifact.version),
-      [open, session = session_id, artifact, index] { open({session, artifact, SlidePart(index)}); }, theme)
-      .Key("artifact-review-action/Review artifact v" + std::to_string(artifact.version)));
+  const auto open_label = StringVariant::Format(::app::strings::ui_open_presentation, title, artifact.version);
+  const auto review_id = "artifact-review/" + block_id;
+  heading.push_back(Column{
+      ProvideEnvironment(PreviewChromeIconStyle(theme), IconButton(::app::images::open_external, open_label)
+          .OnClick([open, session = session_id, artifact, index] { open({session, artifact, SlidePart(index)}); })
+          .With(PointerCursor(PointerCursorKind::Hand), Tooltip(open_label), Semantics{.identifier = review_id})
+          .Key(review_id)),
+  }.Key("artifact-review-action/Review artifact v" + std::to_string(artifact.version)));
 
   std::vector<View> pager{
       Button(::app::strings::ui_presentation_inline_previous).OnClick([choose, index] { choose(index - 1); })
@@ -2412,7 +2416,8 @@ void ConfigurePreviewArtifactReview(kit::AgentChatOptions& options, std::shared_
       }
       if (!artifact->artifact.id.value.starts_with("presentation:") || HasLaterVersion(*snapshot, artifact->artifact))
         return fallback ? fallback(message, block, std::move(session)) : std::nullopt;
-      return InlinePresentation(snapshot->summary.id, artifact->artifact, std::move(session), runtime, snapshot->access_revision, pages, open);
+      return InlinePresentation(snapshot->summary.id, artifact->artifact, block.id.value, std::move(session),
+          runtime, snapshot->access_revision, pages, open);
     };
   }
   options.renderers.artifact = [pages, runtime, workspaces = std::move(workspaces)](
