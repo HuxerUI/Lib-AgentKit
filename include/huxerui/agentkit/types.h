@@ -434,7 +434,9 @@ struct CommandProgress {
   std::optional<AgentError> failure;
 };
 
-namespace detail { class RuntimeState; }
+namespace detail {
+class RuntimeState;
+}
 
 template<class T>
 /// @brief Receives a shared immutable snapshot or an error from a service subscription.

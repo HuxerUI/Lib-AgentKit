@@ -90,7 +90,9 @@ struct AgentChatCitation {
   bool operator==(const AgentChatCitation&) const = default;
 };
 
-namespace detail { struct ChatTextSelectionAccess; }
+namespace detail {
+struct ChatTextSelectionAccess;
+}
 
 /// @brief A completed text selection in a mounted message view.
 /// Hosts can anchor their own controls to the selection and resolve it before quoting or starting a side chat.

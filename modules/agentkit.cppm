@@ -9,7 +9,9 @@ module;
 #include <typeinfo>
 #include <huxerui/agentkit.h>
 #include <huxerui/agentkit/artifact.h>
+#include <huxerui/agentkit/chat.h>
 #include <huxerui/agentkit/collaboration.h>
+#include <huxerui/agentkit/core.h>
 #include <huxerui/agentkit/fork_review.h>
 #include <huxerui/agentkit/goals.h>
 #include <huxerui/agentkit/mcp.h>
@@ -22,6 +24,7 @@ module;
 #include <huxerui/agentkit/store.h>
 #include <huxerui/agentkit/tool.h>
 #include <huxerui/agentkit/types.h>
+#include <huxerui/agentkit/web.h>
 
 export module huxerui.agentkit;
 
@@ -37,24 +40,32 @@ export namespace huxerui::agentkit {
     using huxerui::agentkit::AgentChatArtifactText;
     using huxerui::agentkit::AgentChatAttachment;
     using huxerui::agentkit::AgentChatAttachmentChips;
+    using huxerui::agentkit::AgentChatAttachmentImport;
     using huxerui::agentkit::AgentChatCitation;
     using huxerui::agentkit::AgentChatComposer;
     using huxerui::agentkit::AgentChatComposerAnchor;
+    using huxerui::agentkit::AgentChatComposerOptions;
     using huxerui::agentkit::AgentChatDraftSources;
     using huxerui::agentkit::AgentChatImage;
     using huxerui::agentkit::AgentChatImageLoader;
     using huxerui::agentkit::AgentChatInteractionRequest;
+    using huxerui::agentkit::AgentChatLabels;
     using huxerui::agentkit::AgentChatLayoutStyle;
     using huxerui::agentkit::AgentChatLink;
     using huxerui::agentkit::AgentChatLinkHandler;
     using huxerui::agentkit::AgentChatMessages;
     using huxerui::agentkit::AgentChatModelAvatar;
+    using huxerui::agentkit::AgentChatNavigation;
     using huxerui::agentkit::AgentChatOptions;
     using huxerui::agentkit::AgentChatPage;
+    using huxerui::agentkit::AgentChatRenderers;
+    using huxerui::agentkit::AgentChatReplyActions;
     using huxerui::agentkit::AgentChatReviewHeader;
     using huxerui::agentkit::AgentChatReviewRequest;
     using huxerui::agentkit::AgentChatRunControls;
+    using huxerui::agentkit::AgentChatSelection;
     using huxerui::agentkit::AgentChatSourceActions;
+    using huxerui::agentkit::AgentChatTextSelection;
     using huxerui::agentkit::AgentDefinition;
     using huxerui::agentkit::AgentError;
     using huxerui::agentkit::AgentId;
@@ -91,6 +102,7 @@ export namespace huxerui::agentkit {
     using huxerui::agentkit::Async;
     using huxerui::agentkit::AttemptId;
     using huxerui::agentkit::BlockId;
+    using huxerui::agentkit::BraveWebSearchOptions;
     using huxerui::agentkit::Budget;
     using huxerui::agentkit::CancelGoal;
     using huxerui::agentkit::CancelTask;
@@ -130,11 +142,13 @@ export namespace huxerui::agentkit {
     using huxerui::agentkit::ContentComponentRegistration;
     using huxerui::agentkit::ContentTypeRef;
     using huxerui::agentkit::ContextChange;
+    using huxerui::agentkit::ContextDiscoveryRequest;
     using huxerui::agentkit::ContextFragment;
     using huxerui::agentkit::ContextProvider;
     using huxerui::agentkit::ContextProviderId;
     using huxerui::agentkit::ContextRequest;
     using huxerui::agentkit::ContextSnapshot;
+    using huxerui::agentkit::ContextSourceDiscovery;
     using huxerui::agentkit::Conversation;
     using huxerui::agentkit::CreateSessionRequest;
     using huxerui::agentkit::CreateTask;
@@ -186,6 +200,7 @@ export namespace huxerui::agentkit {
     using huxerui::agentkit::HistoryBoundary;
     using huxerui::agentkit::HistoryPage;
     using huxerui::agentkit::HistoryQuery;
+    using huxerui::agentkit::HttpWebFetchOptions;
     using huxerui::agentkit::Id;
     using huxerui::agentkit::ImpactItem;
     using huxerui::agentkit::InputQueued;
@@ -202,11 +217,19 @@ export namespace huxerui::agentkit {
     using huxerui::agentkit::InteractionState;
     using huxerui::agentkit::JsonSchema;
     using huxerui::agentkit::JsonValue;
+    using huxerui::agentkit::MakeBraveWebSearchProvider;
     using huxerui::agentkit::MakeChatCompletionsModel;
+    using huxerui::agentkit::MakeCustomWebFetchProvider;
+    using huxerui::agentkit::MakeCustomWebSearchProvider;
     using huxerui::agentkit::MakeGeminiGenerateContentModel;
     using huxerui::agentkit::MakeGeminiInteractionsModel;
+    using huxerui::agentkit::MakeHttpWebFetchProvider;
     using huxerui::agentkit::MakeMessagesModel;
     using huxerui::agentkit::MakeResponsesModel;
+    using huxerui::agentkit::MakeSearxngWebSearchProvider;
+    using huxerui::agentkit::MakeTavilyWebSearchProvider;
+    using huxerui::agentkit::MakeWebFetchTool;
+    using huxerui::agentkit::MakeWebSearchTool;
     using huxerui::agentkit::McpToolBinder;
     using huxerui::agentkit::McpToolBinding;
     using huxerui::agentkit::McpToolCatalog;
@@ -262,6 +285,7 @@ export namespace huxerui::agentkit {
     using huxerui::agentkit::ModelUsage;
     using huxerui::agentkit::NewCommandId;
     using huxerui::agentkit::Notice;
+    using huxerui::agentkit::Observer;
     using huxerui::agentkit::OperationApproval;
     using huxerui::agentkit::OperationTarget;
     using huxerui::agentkit::PageCursor;
@@ -344,6 +368,7 @@ export namespace huxerui::agentkit {
     using huxerui::agentkit::RunWait;
     using huxerui::agentkit::RuntimeOptions;
     using huxerui::agentkit::ScopeExpansion;
+    using huxerui::agentkit::SearxngWebSearchOptions;
     using huxerui::agentkit::SendInput;
     using huxerui::agentkit::Sequence;
     using huxerui::agentkit::SessionCollaboration;
@@ -404,10 +429,12 @@ export namespace huxerui::agentkit {
     using huxerui::agentkit::SteerRequest;
     using huxerui::agentkit::SteerState;
     using huxerui::agentkit::StoreImage;
+    using huxerui::agentkit::StoreRead;
     using huxerui::agentkit::StoreTransaction;
     using huxerui::agentkit::StoreValue;
     using huxerui::agentkit::StoreWrite;
     using huxerui::agentkit::SubmitGoalEvidence;
+    using huxerui::agentkit::Subscription;
     using huxerui::agentkit::TargetBaseline;
     using huxerui::agentkit::TaskAssignee;
     using huxerui::agentkit::TaskChange;
@@ -416,6 +443,7 @@ export namespace huxerui::agentkit {
     using huxerui::agentkit::TaskExecutionRef;
     using huxerui::agentkit::TaskOutcome;
     using huxerui::agentkit::TaskUpdated;
+    using huxerui::agentkit::TavilyWebSearchOptions;
     using huxerui::agentkit::TextBlock;
     using huxerui::agentkit::TimePoint;
     using huxerui::agentkit::ToolAccessPhase;
@@ -462,6 +490,19 @@ export namespace huxerui::agentkit {
     using huxerui::agentkit::VerificationStatus;
     using huxerui::agentkit::WaitKind;
     using huxerui::agentkit::WaitOptions;
+    using huxerui::agentkit::WebFetchFormat;
+    using huxerui::agentkit::WebFetchProvider;
+    using huxerui::agentkit::WebFetchRequest;
+    using huxerui::agentkit::WebFetchResponse;
+    using huxerui::agentkit::WebFetchTool;
+    using huxerui::agentkit::WebSearchItem;
+    using huxerui::agentkit::WebSearchProvider;
+    using huxerui::agentkit::WebSearchRequest;
+    using huxerui::agentkit::WebSearchResponse;
+    using huxerui::agentkit::WebSearchTool;
+    using huxerui::agentkit::WebSourcesContent;
+    using huxerui::agentkit::WebSourcesContentSchema;
+    using huxerui::agentkit::WebToolsOptions;
     using huxerui::agentkit::WithdrawContext;
     using huxerui::agentkit::WorkRequest;
     using huxerui::agentkit::WorkScope;

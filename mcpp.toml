@@ -8,14 +8,15 @@ repo        = "https://github.com/HuxerUI/Lib-AgentKit"
 description = "AI agent runtime, MCP/tools/skills orchestration, and conversation UI components for HuxerUI"
 
 [package.metadata.huxerui]
-library   = "HuxerUI::AgentKit"
-namespace = "huxerui::agentkit"
-id        = "org.huxerui.lib.agentkit"
-resources = "resources"
+library            = "HuxerUI::AgentKit"
+namespace          = "huxerui::agentkit"
+id                 = "org.huxerui.lib.agentkit"
+resources          = "resources"
+resource_namespace = "huxerui_agentkit"
 
 [dependencies]
 huxerui.huxerui    = "0.9.6"
-huxerui.markdown   = "0.3.1"
+huxerui.markdown   = "0.3.2"
 huxerui.richeditor = "0.1.1"
 nlohmann.json      = "3.12.0"
 
